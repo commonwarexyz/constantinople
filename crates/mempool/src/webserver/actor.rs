@@ -510,6 +510,42 @@ where
     transactions
 }
 
+/// Copies of the transactions of `proposal` that are authenticated by tags, in
+/// the order proposed.
+///
+/// A proposal hands its transactions over, and one that is authenticated by
+/// tags may have to return to the pool, so the pool keeps a copy of it. The
+/// copies are made on `strategy`: a large proposal has tens of thousands, and
+/// the proposer is waiting.
+fn tagged_copies<H, St>(strategy: &St, proposal: &[Candidate<H>]) -> Vec<Candidate<H>>
+where
+    H: Hasher,
+    St: Strategy,
+{
+    strategy.map_collect_vec(
+        proposal
+            .iter()
+            .filter(|candidate| candidate.authenticator.is_some()),
+        Candidate::clone,
+    )
+}
+
+/// Keeps `copies` of proposed transactions until their outcome is known.
+///
+/// A transaction that is proposed again after it returned to the pool is
+/// already kept, and the number of times it returned stands.
+fn keep_tagged<H: Hasher>(tagged: &mut AHashMap<H::Digest, Tagged<H>>, copies: Vec<Candidate<H>>) {
+    tagged.reserve(copies.len());
+    for candidate in copies {
+        tagged
+            .entry(*candidate.transaction.message_digest())
+            .or_insert(Tagged {
+                candidate,
+                returns: 0,
+            });
+    }
+}
+
 /// Applies the outcomes of one finalized block's transactions to the
 /// outstanding proposed batches, recording per-digest outcomes and pruning
 /// `known_digests`.
@@ -950,17 +986,12 @@ where
                         filled,
                         max_propose_bytes,
                     );
-                    for candidate in &batch_txs {
-                        if candidate.authenticator.is_some() {
-                            tagged
-                                .entry(*candidate.transaction.message_digest())
-                                .or_insert_with(|| Tagged {
-                                    candidate: candidate.clone(),
-                                    returns: 0,
-                                });
-                        }
-                    }
+                    // The proposer waits for this reply. The copies it must
+                    // not lose are made on the pool, and they are filed only
+                    // once the reply is on its way.
+                    let copies = tagged_copies(&strategy, &batch_txs);
                     response.send_lossy(batch_txs);
+                    keep_tagged(&mut tagged, copies);
                 }
                 Message::Report(Update::Block(block, acknowledgement)) => {
                     // Only this node's outstanding proposals consume the
@@ -1061,17 +1092,19 @@ where
 mod tests {
     use super::{
         Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, PoolEntry,
-        PoolLane, ProposedBatch, StoredBatchStatus, SubmissionLane, TxStatus,
+        PoolLane, ProposedBatch, StoredBatchStatus, SubmissionLane, Tagged, TxStatus,
         batch_status_from_outcomes, can_admit_submission, executed, ingest_status_from_batch,
-        new_transactions, pop_lane_proposal, pop_proposal, resolve_proposed_batches,
-        status_for_finalized_block, total_bytes_for, tx_status_from_batch,
+        keep_tagged, new_transactions, pop_lane_proposal, pop_proposal, resolve_proposed_batches,
+        status_for_finalized_block, tagged_copies, total_bytes_for, tx_status_from_batch,
     };
+    use crate::Candidate;
     use ahash::{AHashMap, AHashSet};
     use commonware_cryptography::{Signer, ed25519, sha256};
     use commonware_math::algebra::Random;
-    use commonware_parallel::Sequential;
+    use commonware_parallel::{Rayon, Sequential};
     use commonware_runtime::{Runner as _, Supervisor as _};
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, Participant};
+    use constantinople_auth::{Tags, tag_bits};
     use constantinople_primitives::{
         Outcomes, PublicKeyCache, TRANSACTION_NAMESPACE, Transaction, TransactionPublicKey,
     };
@@ -1531,6 +1564,165 @@ mod tests {
             batch_status_from_outcomes(&[dropping], &outcomes),
             Some(StoredBatchStatus::Dropped),
         );
+    }
+
+    /// A transfer by the X25519 account with secret `seed`, with the tags its
+    /// sender would submit to a committee of `validators`.
+    fn tagged_candidate(seed: u64, validators: u32) -> Candidate<sha256::Sha256> {
+        let mut secret = [0u8; 32];
+        secret[..8].copy_from_slice(&seed.to_be_bytes());
+        secret[31] = 1;
+        let sender = constantinople_auth::PrivateKey::from(secret);
+        let transaction = Transaction::new(
+            TransactionPublicKey::x25519(sender.public_key()),
+            TransactionPublicKey::ed25519(ed25519::PrivateKey::from_seed(2).public_key()),
+            NonZeroU64::new(1).expect("non-zero"),
+            0,
+        )
+        .seal_for_mac(&mut sha256::Sha256::default());
+        let bits = tag_bits(validators);
+        let validator = constantinople_auth::PrivateKey::from([9; 32]).public_key();
+        let key = sender
+            .with_validator(TRANSACTION_NAMESPACE, &validator)
+            .expect("validator key is not low order");
+        let mut authenticator = Tags::with_capacity(bits, validators as usize);
+        for index in 0..validators {
+            authenticator.push(&key.tag.tag(
+                Participant::new(index),
+                transaction.message_digest().as_ref(),
+                bits,
+            ));
+        }
+        Candidate {
+            transaction,
+            authenticator: Some(authenticator),
+        }
+    }
+
+    /// The pool keeps a copy of exactly the proposed transactions that are
+    /// authenticated by tags, in the order proposed, whether the copies are
+    /// made on one thread or on a pool.
+    #[test]
+    fn tagged_copies_are_the_tagged_transactions_in_order() {
+        let mut proposal: Vec<Candidate<sha256::Sha256>> = Vec::new();
+        for seed in 0..40u64 {
+            proposal.push(tagged_candidate(seed, 6));
+            if seed % 3 == 0 {
+                proposal.extend(pool_entry(100 + seed, 2, 0).transactions);
+            }
+        }
+        let expected: Vec<_> = proposal
+            .iter()
+            .filter(|candidate| candidate.authenticator.is_some())
+            .collect();
+        assert_eq!(expected.len(), 40);
+
+        let pool = Rayon::new(NZUsize!(4)).expect("pool starts");
+        for copies in [
+            tagged_copies(&Sequential, &proposal),
+            tagged_copies(&pool, &proposal),
+        ] {
+            assert_eq!(copies.len(), expected.len());
+            for (copy, original) in copies.iter().zip(&expected) {
+                assert_eq!(copy.transaction, original.transaction);
+                assert_eq!(copy.authenticator, original.authenticator);
+            }
+        }
+
+        // A proposal of signed transactions keeps nothing.
+        let signed = pool_entry(7, 3, 0).transactions;
+        assert!(tagged_copies(&Sequential, &signed).is_empty());
+    }
+
+    /// A transaction that is proposed again after it returned to the pool
+    /// keeps the number of times it returned.
+    #[test]
+    fn a_transaction_proposed_again_keeps_its_returns() {
+        let first = tagged_candidate(1, 6);
+        let second = tagged_candidate(2, 6);
+        let first_digest = *first.transaction.message_digest();
+        let second_digest = *second.transaction.message_digest();
+        let mut tagged: AHashMap<sha256::Digest, Tagged<sha256::Sha256>> = AHashMap::new();
+
+        keep_tagged(&mut tagged, vec![first.clone()]);
+        assert_eq!(tagged[&first_digest].returns, 0);
+        tagged.get_mut(&first_digest).expect("kept").returns = 2;
+
+        keep_tagged(&mut tagged, vec![first, second.clone()]);
+        assert_eq!(tagged.len(), 2);
+        assert_eq!(tagged[&first_digest].returns, 2);
+        assert_eq!(tagged[&second_digest].returns, 0);
+        assert_eq!(
+            tagged[&second_digest].candidate.authenticator,
+            second.authenticator
+        );
+    }
+
+    /// A proposal hands over every transaction of the pool, tagged or signed,
+    /// each with what its sender submitted.
+    #[test]
+    fn actor_proposes_tagged_and_signed_transactions_together() {
+        commonware_runtime::tokio::Runner::default().start(|context| async move {
+            let mut transactions = vec![tagged_candidate(1, 6), tagged_candidate(2, 6)];
+            transactions.extend(pool_entry(3, 1, 0).transactions);
+            let digests: Vec<_> = transactions
+                .iter()
+                .map(|candidate| *candidate.transaction.message_digest())
+                .collect();
+            let (sender, rx) = mpsc::channel(8);
+            let mailbox = Mailbox::new(sender.clone());
+            let public_key_cache = PublicKeyCache::new(context.child("cache"), NZUsize!(16));
+            let actor = Actor::<_, sha256::Digest, ed25519::PublicKey, sha256::Sha256, _>::new(
+                context,
+                Config {
+                    max_pool_bytes: 4 * total_bytes_for(&transactions),
+                    max_propose_bytes: total_bytes_for(&transactions),
+                    namespace: TRANSACTION_NAMESPACE,
+                    drop_grace_blocks: 3,
+                    strategy: Sequential,
+                    public_key_cache,
+                    admission: None,
+                },
+                mailbox.clone(),
+                ActorReceiver { rx },
+                Arc::new(OnceLock::new()),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _handle = actor.start(listener);
+
+            let result = mailbox
+                .try_ingest("mixed".into(), digests.clone(), transactions.clone())
+                .unwrap();
+            assert!(matches!(result.await.unwrap(), IngestStatus::Accepted));
+
+            let (response, result) = oneshot::channel();
+            sender
+                .send(Message::Propose {
+                    height: 1,
+                    filled: 0,
+                    response,
+                })
+                .await
+                .unwrap();
+            let proposal = result.await.unwrap();
+            assert_eq!(proposal.len(), transactions.len());
+            for (proposed, submitted) in proposal.iter().zip(&transactions) {
+                assert_eq!(proposed.transaction, submitted.transaction);
+                assert_eq!(proposed.authenticator, submitted.authenticator);
+            }
+
+            // The pool is empty now: nothing is proposed twice.
+            let (response, result) = oneshot::channel();
+            sender
+                .send(Message::Propose {
+                    height: 2,
+                    filled: 0,
+                    response,
+                })
+                .await
+                .unwrap();
+            assert!(result.await.unwrap().is_empty());
+        });
     }
 
     fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<sha256::Sha256> {
