@@ -61,6 +61,8 @@ where
 pub struct TransferAccount(pub Account);
 
 impl transfers::Account for TransferAccount {
+    type Amount = u64;
+
     /// The nonce a transfer consumes.
     type Effect = u64;
 
@@ -84,7 +86,7 @@ impl Transfer for PreparedTransfer {
     /// The sender's change consumes the nonce and debits the value, and the recipient's change
     /// credits it. A self-transfer lists its sender twice, so both settle as one change that debits
     /// and credits the value.
-    fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<u64>)> {
+    fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<TransferAccount>)> {
         [
             (
                 &self.sender,

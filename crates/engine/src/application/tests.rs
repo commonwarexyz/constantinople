@@ -12,22 +12,22 @@ use commonware_cryptography::{
 use commonware_cryptography_curve25519::signing as ed25519;
 use commonware_glue::stateful::{
     Application as StatefulApplication, Input,
-    db::{DatabaseSet as _, Merkleized as _, Unmerkleized as _},
+    db::{DatabaseSet as _, Unmerkleized as _},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::full::Config as MmrConfig,
-    qmdb::{any::FixedConfig, keyless::fixed as keyless_fixed},
+    qmdb::{any::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
-use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
-use constantinople_application::consensus::{
-    Application, Databases, FinalizedHookFn, StateSyncTarget, TransactionHistoryTarget,
-};
+use commonware_utils::{NZU16, NZU64, NZUsize};
+use constantinople_application::consensus::{Application, Databases, FinalizedHookFn};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{Account, AccountKey, Nonce, PublicKeyCache};
 use std::sync::{Arc, Mutex};
@@ -50,16 +50,13 @@ type TestBatches =
 async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBatches, TestBlock) {
     let cache = CacheRef::new(NZU16!(16), NZUsize!(4096));
     let state_config = FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "hook-state-merkle-journal".into(),
-            metadata_partition: "hook-state-merkle-metadata".into(),
-            items_per_blob: NZU64!(1024),
-            write_buffer: NZUsize!(4096),
+        merkle: MerkleConfig {
+            partition: "hook-state-merkle-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(4096),
             strategy: Sequential,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "hook-state-log".into(),
             items_per_blob: NZU64!(1024),
             page_cache: cache.clone(),
@@ -69,7 +66,7 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
         translator: EightCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     };
     let transaction_config = keyless_fixed::CompactConfig {
         strategy: Sequential,
@@ -82,7 +79,6 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
         },
-        commit_codec_config: (),
     };
     let dbs = TestDbs::init(
         context.child("dbs"),
@@ -104,14 +100,8 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
         .await
         .expect("merkleize state");
     let transactions = transactions.merkleize().await.expect("merkleize history");
-    let state_target = StateSyncTarget::new(
-        state.root(),
-        non_empty_range!(state.bounds().inactivity_floor, state.bounds().tip.size),
-    );
-    let transaction_target = TransactionHistoryTarget {
-        root: transactions.root(),
-        size: transactions.bounds().tip.size,
-    };
+    let state_target = state.target();
+    let transaction_target = transactions.target();
     let inner = Application::new(
         context.child("app"),
         Sequential,

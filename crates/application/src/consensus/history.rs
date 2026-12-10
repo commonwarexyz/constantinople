@@ -3,18 +3,23 @@
 use super::db::TransactionHistoryTarget;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_storage::mmr;
+use commonware_utils::non_empty_range;
 use constantinople_primitives::SealedBlock;
 
-pub(super) const fn header_range_to_target<D>(
+/// The transaction-history sync target at the end of `range`.
+///
+/// A compact database retains only its last commit, so its target covers that one operation.
+pub(super) fn header_range_to_target<D>(
     root: D,
     range: commonware_utils::range::NonEmptyRange<u64>,
 ) -> TransactionHistoryTarget<D>
 where
     D: Digest,
 {
+    let end = range.end();
     TransactionHistoryTarget {
         root,
-        size: mmr::Location::new(range.end()),
+        range: non_empty_range!(mmr::Location::new(end - 1), mmr::Location::new(end)),
     }
 }
 

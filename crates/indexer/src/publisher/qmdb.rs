@@ -27,12 +27,12 @@ use commonware_storage::{
         any::{
             operation::Operation as AnyOperation,
             unordered::{Operation as UnorderedOperation, Update as UnorderedUpdate},
-            value::FixedEncoding,
         },
         keyless,
+        value::FixedEncoding,
     },
 };
-use commonware_utils::sequence::FixedBytes;
+use commonware_utils::{NZUsize, sequence::FixedBytes};
 use constantinople_application::consensus::{
     FinalizedArtifacts, FinalizedRange, StateOperation as CapturedStateOperation,
     TransactionHistoryOperation,
@@ -47,8 +47,11 @@ use exoware_qmdb::{
         stage_watermark,
     },
 };
-use exoware_sdk::{ClientError, PrefixedStoreClient, StoreClient, StoreWriteBatch, keys::Key};
-use exoware_sql::{BatchWriter, KvSchema};
+use exoware_sdk::{
+    ClientError, PrefixedStoreClient, StoreClient, StoreWriteBatch, StoreWriteBatchUpload as _,
+    keys::Key,
+};
+use exoware_sql::{BatchWriter, KvSchema, PreparedUpload};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::BoxFuture,
@@ -56,6 +59,7 @@ use futures::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -70,10 +74,10 @@ const QUEUE_FORMAT_VERSION: u16 = 1;
 const MAX_BUFFERED_UPLOADS: usize = 64;
 
 // Split byte-heavy SQL chunks to reduce encoding, compression, and transfer time.
-const DATA_REQUEST_BYTES: usize = 3_932_160;
+const DATA_REQUEST_BYTES: NonZeroUsize = NZUsize!(3_932_160);
 
 // Limit serial per-row Store work independently of request bytes.
-const DATA_REQUEST_ROWS: usize = 65_536;
+const DATA_REQUEST_ROWS: NonZeroUsize = NZUsize!(65_536);
 
 // Let a typical large block's chunks overlap without a second request wave.
 const MAX_CONCURRENT_CHUNKS: usize = 64;
@@ -478,11 +482,11 @@ pub enum PublishError {
     #[error("failed to split finalized index data due to {0}")]
     Split(#[from] exoware_sdk::SplitError),
     #[error("failed to configure SQL metadata schema due to {0}")]
-    SqlSchema(String),
+    SqlSchema(datafusion::error::DataFusionError),
     #[error("failed to stage SQL metadata rows due to {0}")]
     Sql(#[from] datafusion::error::DataFusionError),
     #[error("failed to encode SQL metadata row due to {0}")]
-    SqlRow(String),
+    SqlRow(datafusion::error::DataFusionError),
     #[error("invalid durable finalized upload because {reason}")]
     InvalidQueuedUpload { reason: &'static str },
     #[error("finalized block {height} transaction {index} cannot be indexed because {reason}")]
@@ -1088,11 +1092,11 @@ where
     let staging_started = Instant::now();
     let mut sql_writer = sql_schema.batch_writer();
     let sql_rows = metadata_rows.len();
-    let sql = info_span!("indexer.qmdb.prepare.sql_encode", rows = sql_rows)
+    let mut sql = info_span!("indexer.qmdb.prepare.sql_encode", rows = sql_rows)
         .in_scope(|| prepare_sql(&mut sql_writer, metadata_rows))?;
     let mut batch = StoreWriteBatch::new();
     info_span!("indexer.qmdb.prepare.sql_stage", rows = sql_rows)
-        .in_scope(|| sql_writer.stage_flush(&sql, &mut batch))?;
+        .in_scope(|| sql_writer.stage_upload(&mut sql, &mut batch))?;
     let state_end = state.latest_location();
     let transaction_end = transactions.latest_location();
     info_span!("indexer.qmdb.prepare.qmdb_stage").in_scope(|| {
@@ -1240,14 +1244,14 @@ fn account_u64(account: &AccountValue, offset: usize) -> u64 {
 fn prepare_sql(
     writer: &mut BatchWriter,
     rows: Vec<super::SqlRow>,
-) -> Result<exoware_sql::PreparedBatch, PublishError> {
+) -> Result<PreparedUpload, PublishError> {
     for row in rows {
         writer
             .insert(row.table, row.values)
             .map_err(PublishError::SqlRow)?;
     }
     writer
-        .prepare_flush()?
+        .prepare_upload()?
         .ok_or(PublishError::InvalidQueuedUpload {
             reason: "metadata encoder produced no rows",
         })
@@ -1391,7 +1395,7 @@ mod tests {
         telemetry::metrics::{has_metric_value, metric_samples},
     };
     use commonware_storage::merkle::mem::Mem;
-    use commonware_utils::{NZU16, non_empty_range};
+    use commonware_utils::{NZU16, NZU32, non_empty_range};
     use constantinople_engine::{ThresholdScheme, types::EngineCommitment};
     use constantinople_primitives::{Block, Header, Sealable, SignedTransaction};
     use exoware_qmdb::adapter::{Keyless, Unordered};
@@ -1499,8 +1503,8 @@ mod tests {
     #[test]
     fn queue_codec_round_trips_exact_inputs() {
         let state_operations = [
-            StateOperation::CommitFloor(None, Location::new(0)),
-            StateOperation::CommitFloor(None, Location::new(1)),
+            StateOperation::Commit(None, Location::new(0)),
+            StateOperation::Commit(None, Location::new(1)),
         ];
         let transaction_operations = [
             TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -1543,8 +1547,8 @@ mod tests {
     #[test]
     fn uncertified_upload_round_trips() {
         let state_operations = [
-            StateOperation::CommitFloor(None, Location::new(0)),
-            StateOperation::CommitFloor(None, Location::new(1)),
+            StateOperation::Commit(None, Location::new(0)),
+            StateOperation::Commit(None, Location::new(1)),
         ];
         let transaction_operations = [
             TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -1609,8 +1613,8 @@ mod tests {
     #[test]
     fn captured_upload_encodes_like_its_decoded_form() {
         let state_operations = vec![
-            CapturedStateOperation::CommitFloor(None, Location::new(0)),
-            CapturedStateOperation::CommitFloor(None, Location::new(1)),
+            CapturedStateOperation::Commit(None, Location::new(0)),
+            CapturedStateOperation::Commit(None, Location::new(1)),
         ];
         let transaction_operations = vec![
             TransactionHistoryOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -1680,8 +1684,8 @@ mod tests {
             .await
             .expect("publisher connects");
             let state = encode_operations(&[
-                StateOperation::CommitFloor(None, Location::new(0)),
-                StateOperation::CommitFloor(None, Location::new(1)),
+                StateOperation::Commit(None, Location::new(0)),
+                StateOperation::Commit(None, Location::new(1)),
             ]);
             let transactions = encode_operations(&[
                 TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -1757,7 +1761,7 @@ mod tests {
             .expect("connect publisher");
             let state_operations = encode_operations(
                 &(0..=3)
-                    .map(|height| StateOperation::CommitFloor(None, Location::new(height)))
+                    .map(|height| StateOperation::Commit(None, Location::new(height)))
                     .collect::<Vec<_>>(),
             );
             let transaction_operations = encode_operations(
@@ -1812,7 +1816,7 @@ mod tests {
                 .await
                 .expect("open Store");
             let physical = writer_store_client(&store.url, None).expect("build Store client");
-            let client = PrefixedStoreClient::empty(physical.clone());
+            let client = physical.unprefixed();
             let metrics = super::super::StoreCommitMetrics::new(&context);
             let mut batch = StoreWriteBatch::new();
             batch
@@ -1872,7 +1876,7 @@ mod tests {
                 .await
                 .expect("open Store");
             let physical = writer_store_client(&store.url, None).expect("build Store client");
-            let client = PrefixedStoreClient::empty(physical.clone());
+            let client = physical.unprefixed();
             let metrics = super::super::StoreCommitMetrics::new(&context);
             let count = MAX_CONCURRENT_CHUNKS + 2;
             let mut batch = StoreWriteBatch::new();
@@ -1883,7 +1887,7 @@ mod tests {
                     .unwrap();
             }
             let expected = batch.entries().to_vec();
-            let batches = batch.split(1, DATA_REQUEST_BYTES).unwrap();
+            let batches = batch.split(NZUsize!(1), DATA_REQUEST_BYTES).unwrap();
             assert_eq!(batches.len(), count);
             let mut commit = context.spawn(move |context| async move {
                 commit_chunks(context, &physical, &metrics, 1, batches).await
@@ -1955,7 +1959,7 @@ mod tests {
             .expect("connect publisher");
             let state_operations = encode_operations(
                 &(0..=4)
-                    .map(|height| StateOperation::CommitFloor(None, Location::new(height)))
+                    .map(|height| StateOperation::Commit(None, Location::new(height)))
                     .collect::<Vec<_>>(),
             );
             let transaction_operations = encode_operations(
@@ -2104,7 +2108,7 @@ mod tests {
                         .expect("open Store");
                     let physical =
                         writer_store_client(&store.url, None).expect("build Store client");
-                    let client = PrefixedStoreClient::empty(physical.clone());
+                    let client = physical.unprefixed();
                     let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
                     let (publisher, worker) = Publisher::connect(
                         context.child("publisher_task"),
@@ -2119,7 +2123,7 @@ mod tests {
                     .expect("connect publisher");
                     let state_operations = encode_operations(
                         &(0..=3)
-                            .map(|height| StateOperation::CommitFloor(None, Location::new(height)))
+                            .map(|height| StateOperation::Commit(None, Location::new(height)))
                             .collect::<Vec<_>>(),
                     );
                     let transaction_operations = encode_operations(
@@ -2322,12 +2326,12 @@ mod tests {
             let (first_tx, first_rx) = oneshot::channel();
             let (second_tx, second_rx) = oneshot::channel();
             let state_operations = encode_operations(&[
-                StateOperation::CommitFloor(None, Location::new(0)),
-                StateOperation::CommitFloor(None, Location::new(1)),
+                StateOperation::Commit(None, Location::new(0)),
+                StateOperation::Commit(None, Location::new(1)),
                 StateOperation::Delete(
                     AccountKey::try_from(&[7u8; 32][..]).expect("account key has fixed width"),
                 ),
-                StateOperation::CommitFloor(None, Location::new(2)),
+                StateOperation::Commit(None, Location::new(2)),
             ]);
             let transaction_operations = encode_operations(&[
                 TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -2404,7 +2408,7 @@ mod tests {
             let key = publication_target_key(1);
             targets
                 .ingest()
-                .put(&[(&key, &[1; Sha256Digest::SIZE])])
+                .put(&key, &[1; Sha256Digest::SIZE])
                 .await
                 .expect("seed stale target");
             let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
@@ -2442,7 +2446,7 @@ mod tests {
             let metrics = super::super::PublisherMetrics::new(&context);
             let state_operations = encode_operations(
                 &(0..=16)
-                    .map(|location| StateOperation::CommitFloor(None, Location::new(location)))
+                    .map(|location| StateOperation::Commit(None, Location::new(location)))
                     .collect::<Vec<_>>(),
             );
             let transaction_operations = encode_operations(
@@ -2519,7 +2523,7 @@ mod tests {
             .unwrap();
             let state_operations = encode_operations(
                 &(0..=10)
-                    .map(|location| StateOperation::CommitFloor(None, Location::new(location)))
+                    .map(|location| StateOperation::Commit(None, Location::new(location)))
                     .collect::<Vec<_>>(),
             );
             let transaction_operations = encode_operations(
@@ -2568,18 +2572,18 @@ mod tests {
                     (),
                 );
             let expected = upload(3);
-            let state_proof = Box::pin(state.operation_range_checkpoint(
+            let state_proof = Box::pin(state.operation_range_proof(
                 Location::new(9),
                 Location::new(9),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
             .unwrap();
-            let transaction_proof = Box::pin(transactions.operation_range_checkpoint(
+            let transaction_proof = Box::pin(transactions.operation_range_proof(
                 Location::new(9),
                 Location::new(9),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
@@ -2616,10 +2620,10 @@ mod tests {
                 .published()
                 .await
                 .unwrap();
-            let proof = Box::pin(transactions.operation_range_checkpoint(
+            let proof = Box::pin(transactions.operation_range_proof(
                 Location::new(10),
                 Location::new(10),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
@@ -2642,10 +2646,7 @@ mod tests {
                 let state_operations = encode_operations(
                     &(0..end)
                         .map(|location| {
-                            StateOperation::CommitFloor(
-                                None,
-                                Location::new(location.min(state_floor)),
-                            )
+                            StateOperation::Commit(None, Location::new(location.min(state_floor)))
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -2717,8 +2718,8 @@ mod tests {
             let schema = Arc::new(build_meta_schema(sql_meta_client(&store).unwrap()).unwrap());
             let metrics = super::super::PublisherMetrics::new(&context);
             let state_operations = encode_operations(&[
-                StateOperation::CommitFloor(None, Location::new(0)),
-                StateOperation::CommitFloor(None, Location::new(1)),
+                StateOperation::Commit(None, Location::new(0)),
+                StateOperation::Commit(None, Location::new(1)),
             ]);
             let transaction_operations = encode_operations(&[
                 TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -2772,8 +2773,8 @@ mod tests {
             let schema = Arc::new(build_meta_schema(sql_meta_client(&store).unwrap()).unwrap());
             let metrics = super::super::PublisherMetrics::new(&context);
             let state_operations = encode_operations(&[
-                StateOperation::CommitFloor(None, Location::new(0)),
-                StateOperation::CommitFloor(None, Location::new(1)),
+                StateOperation::Commit(None, Location::new(0)),
+                StateOperation::Commit(None, Location::new(1)),
             ]);
             let signer = ed25519::SigningKey::from_seed(7);
             let key = TransactionPublicKey::ed25519(signer.public_key());
@@ -2887,7 +2888,7 @@ mod tests {
             let limit = proposal_mib * 1024 * 1024;
             let mut body = Vec::new();
             let mut body_bytes = 0;
-            let mut state_ops = vec![StateOperation::CommitFloor(None, Location::new(0))];
+            let mut state_ops = vec![StateOperation::Commit(None, Location::new(0))];
             let mut transaction_ops = vec![TransactionOperation::<Sha256>::Commit(
                 None,
                 Location::new(0),
@@ -2931,7 +2932,7 @@ mod tests {
                 ));
                 body.push(transaction);
             }
-            state_ops.push(StateOperation::CommitFloor(None, Location::new(1)));
+            state_ops.push(StateOperation::Commit(None, Location::new(1)));
             transaction_ops.push(TransactionOperation::<Sha256>::Commit(
                 None,
                 Location::new(1),
@@ -3037,11 +3038,11 @@ mod tests {
             };
             let account_key = AccountKey::from_public_key(&key);
             let state_operations = [
-                StateOperation::CommitFloor(None, Location::new(0)),
+                StateOperation::Commit(None, Location::new(0)),
                 StateOperation::Update(UnorderedUpdate(account_key, account(10))),
-                StateOperation::CommitFloor(None, Location::new(1)),
+                StateOperation::Commit(None, Location::new(1)),
                 StateOperation::Update(UnorderedUpdate(account_key, account(9))),
-                StateOperation::CommitFloor(None, Location::new(1)),
+                StateOperation::Commit(None, Location::new(1)),
             ];
             let transaction_operations = [
                 TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
@@ -3132,12 +3133,12 @@ mod tests {
                 let state_tip = Location::new(block.header.state_range.end() - 1);
                 let transaction_tip = Location::new(block.header.transactions_range.end() - 1);
                 assert_eq!(
-                    state.root_at(state_tip).await.expect("state root"),
+                    state.root_at(state_tip, None).await.expect("state root"),
                     block.header.state_root,
                 );
                 assert_eq!(
                     transactions
-                        .root_at(transaction_tip)
+                        .root_at(transaction_tip, None)
                         .await
                         .expect("transaction root"),
                     block.header.transactions_root,
@@ -3146,7 +3147,7 @@ mod tests {
                     let proof = Box::pin(state.operation_range(
                         state_tip,
                         Location::new(location),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
@@ -3163,7 +3164,7 @@ mod tests {
                     let proof = Box::pin(transactions.operation_range(
                         transaction_tip,
                         Location::new(location),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
@@ -3188,7 +3189,7 @@ mod tests {
                     let proof = Box::pin(transactions.operation_range(
                         transaction_tip,
                         Location::new(append_start + offset),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await

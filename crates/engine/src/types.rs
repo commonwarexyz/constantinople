@@ -184,7 +184,7 @@ pub(crate) type MarshaledApp<E, H, P, V, I, St> = Marshaled<
 pub(crate) type ShardsEngine<E, B, M, H, P, V, T> =
     shards::Engine<E, SchemeProvider<P, V>, B, M, ReedSolomon<H>, H, EngineBlock<H, P>, P, T>;
 
-pub(crate) type ShardsMailbox<H, P> = shards::Mailbox<EngineBlock<H, P>, ReedSolomon<H>, H, P>;
+pub(crate) type ShardsMailbox<H, P> = shards::Mailbox<EngineBlock<H, P>, ReedSolomon<H>, H>;
 
 /// Reporter combinator that fans simplex activity to the marshaled
 /// application and an optional external observer.

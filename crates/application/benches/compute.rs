@@ -24,16 +24,18 @@ use commonware_glue::{
     stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
     transfers::{Plan, Selection},
 };
-use commonware_parallel::{Rayon, Strategy as _};
+use commonware_parallel::{Rayon, Strategy as _, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Runner as _,
     buffer::paged::{self, CacheRef},
     tokio,
 };
 use commonware_storage::{
-    journal::contiguous::fixed::Config as FixedJournalConfig,
-    merkle::full::Config as MmrConfig,
-    qmdb::any::{FixedConfig, batch::Slot},
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::fixed::Config as FixedJournalConfig,
+    },
+    qmdb::any::{batch::Slot, unordered::fixed::Config as FixedConfig},
     translator::EightCap,
 };
 use commonware_utils::{NZU64, NZUsize};
@@ -154,7 +156,7 @@ async fn verify(
 
     // One staged read covers every account the plan touches.
     let planned = Instant::now();
-    let (reads, staged) = {
+    let (staged, reads) = {
         let keys: Vec<&AccountKey> = plan.keys().iter().collect();
         batch.stage(&keys).await.expect("staging must succeed")
     };
@@ -226,11 +228,11 @@ async fn propose(
         if !touched.is_empty() {
             let keys: Vec<&AccountKey> = selection.keys()[touched].iter().collect();
             let reads = if let Some(batch) = unstaged.take() {
-                let (reads, next) = batch.stage(&keys).await.expect("staging must succeed");
+                let (next, reads) = batch.stage(&keys).await.expect("staging must succeed");
                 staged = Some(next);
                 reads
             } else {
-                let (_, reads, next) = staged
+                let (next, _, reads) = staged
                     .take()
                     .expect("a staged batch must exist after the first round")
                     .expand(&keys)
@@ -284,16 +286,13 @@ async fn propose(
 /// The state database configuration, with every journal on `cache`.
 fn config(strategy: Rayon, cache: CacheRef) -> FixedConfig<EightCap, Rayon> {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "bench-state-journal".into(),
-            metadata_partition: "bench-state-metadata".into(),
-            items_per_blob: NZU64!(1 << 20),
-            write_buffer: NZUsize!(1 << 20),
+        merkle: MerkleConfig {
+            partition: "bench-state-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(1 << 20),
             strategy,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "bench-state-log".into(),
             items_per_blob: NZU64!(1 << 20),
             page_cache: cache,
@@ -303,7 +302,7 @@ fn config(strategy: Rayon, cache: CacheRef) -> FixedConfig<EightCap, Rayon> {
         translator: EightCap,
         init_cache: Some(NZUsize!(1 << 18)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -452,8 +451,10 @@ fn main() {
                 .collect();
             let fixture_filter = std::env::var("CONSTANTINOPLE_BENCH_FIXTURE").ok();
             let mode_filter = std::env::var("CONSTANTINOPLE_BENCH_MODE").ok();
-            let strategy =
-                Rayon::new(NonZeroUsize::new(workers).expect("worker count")).expect("rayon pool");
+            let strategy = Rayon::new(ThreadPoolBuilder::new(
+                NonZeroUsize::new(workers).expect("worker count"),
+            ))
+            .expect("rayon pool");
             let cache = CacheRef::new(
                 paged::page_size(BLOB_PAGE_SIZE),
                 NonZeroUsize::new(cache_pages).expect("cache pages"),

@@ -283,7 +283,7 @@ mod tests {
             .iter()
             .filter(|row| row.table == TX_META_TABLE)
             .map(|row| {
-                let Some(CellValue::FixedBinary(digest)) = row.values.first() else {
+                let Some(CellValue::FixedSizeBinary(digest)) = row.values.first() else {
                     panic!("tx_meta digest should be fixed binary");
                 };
                 let Some(CellValue::UInt64(location)) = row.values.get(1) else {
@@ -311,7 +311,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(activity.len() >= digests.len());
         for row in activity {
-            let Some(CellValue::FixedBinary(digest)) = row.values.get(4) else {
+            let Some(CellValue::FixedSizeBinary(digest)) = row.values.get(4) else {
                 panic!("tx_activity digest should be fixed binary");
             };
             let Some(CellValue::UInt64(location)) = row.values.get(8) else {
@@ -511,7 +511,7 @@ mod tests {
                     && matches!(row.values.get(3), Some(CellValue::UInt64(0)))
             })
             .expect("sender activity row should be indexed");
-        let Some(CellValue::FixedBinary(account)) = sender.values.first() else {
+        let Some(CellValue::FixedSizeBinary(account)) = sender.values.first() else {
             panic!("sender activity account should be fixed binary");
         };
         assert_eq!(account.as_slice(), expected_account);

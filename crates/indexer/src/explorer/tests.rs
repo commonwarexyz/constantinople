@@ -244,7 +244,7 @@ async fn fixture() -> Fixture {
     let leader = ed25519::SigningKey::from_seed(9).public_key();
 
     // Both QMDB logs start with an initial commit at location zero.
-    let mut state_operations = vec![CapturedStateOperation::CommitFloor(None, Location::new(0))];
+    let mut state_operations = vec![CapturedStateOperation::Commit(None, Location::new(0))];
     let mut transaction_operations = vec![TransactionHistoryOperation::<Sha256>::Commit(
         None,
         Location::new(0),
@@ -313,7 +313,7 @@ async fn fixture() -> Fixture {
                 nonce: Nonce::new(nonce, 0),
             },
         )));
-        state_operations.push(CapturedStateOperation::CommitFloor(None, Location::new(1)));
+        state_operations.push(CapturedStateOperation::Commit(None, Location::new(1)));
 
         // Capture both ranges and seal a header that commits to their roots.
         let state = captured_range(&state_operations, state_start, 0);
@@ -600,12 +600,14 @@ async fn assert_transaction_proof(client: &StoreClient, bundle: &Value, certifie
     assert!(proof.verify::<Sha256>());
     assert_eq!(
         bundle["transactionsProof"],
-        hex(&encode_historical_multi_proof(&proof))
+        hex(&encode_operation_multi_proof(&proof))
     );
 
     // A changed operation or root must fail verification.
     let mut changed = proof.clone();
-    changed.operations[0].1[0] ^= 1;
+    let mut operation = changed.encoded_operations[0].1.to_vec();
+    operation[0] ^= 1;
+    changed.encoded_operations[0].1 = operation.into();
     assert!(!changed.verify::<Sha256>());
     let mut wrong_root = proof;
     wrong_root.ops_root = Digest::EMPTY;

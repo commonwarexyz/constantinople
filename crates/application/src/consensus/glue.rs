@@ -11,7 +11,7 @@ use commonware_glue::stateful::{
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
-use commonware_storage::{mmr, qmdb::sync::Target as AnyTarget, translator::EightCap};
+use commonware_storage::{mmr, qmdb::sync::Target, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::SealedBlock;
@@ -40,13 +40,13 @@ where
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         (
-            AnyTarget::new(
-                block.header.state_root,
-                non_empty_range!(
+            Target {
+                root: block.header.state_root,
+                range: non_empty_range!(
                     mmr::Location::new(block.header.state_range.start()),
                     mmr::Location::new(block.header.state_range.end())
                 ),
-            ),
+            },
             header_range_to_target(
                 block.header.transactions_root,
                 block.header.transactions_range.clone(),

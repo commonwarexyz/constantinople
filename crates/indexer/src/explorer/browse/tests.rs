@@ -119,7 +119,7 @@ impl Fixture {
                 .push(
                     &simplex,
                     &keys::header_by_digest(header.seal()),
-                    &header.encode(),
+                    header.encode(),
                 )
                 .unwrap();
         }
@@ -127,8 +127,8 @@ impl Fixture {
             batch
                 .push(
                     &simplex,
-                    &keys::finalized_by_height(Height::new(height)),
-                    &chain.certificate(height),
+                    &keys::finalization_by_height(Height::new(height)),
+                    chain.certificate(height),
                 )
                 .unwrap();
         }
@@ -201,7 +201,7 @@ impl Chain {
         let mut transactions = Mem::<mmr::Family, Digest>::new();
         append_root(
             &mut state,
-            &[CapturedStateOperation::CommitFloor(None, Location::new(0))],
+            &[CapturedStateOperation::Commit(None, Location::new(0))],
             1,
             0,
         );
@@ -271,7 +271,7 @@ impl Chain {
                     },
                 )));
             }
-            operations.push(CapturedStateOperation::CommitFloor(None, Location::new(0)));
+            operations.push(CapturedStateOperation::Commit(None, Location::new(0)));
             state_end += operations.len() as u64;
             let state_root = append_root(&mut state, &operations, state_end, 0);
             let header = BlockHeader {
@@ -338,13 +338,13 @@ impl Chain {
         let certificate =
             Certificate::decode_cfg(Bytes::copy_from_slice(&response.certificate), &((), ()))
                 .unwrap();
-        assert!(certificate.proof.verify(
+        assert!(certificate.finalization.verify(
             &mut StdRng::from_seed([43; 32]),
             &self.verifier,
             &Sequential
         ));
         assert_eq!(
-            certificate.proof.proposal.payload,
+            certificate.finalization.proposal.payload,
             self.commitments[head as usize - 1]
         );
         assert_eq!(certificate.header.header(), self.header(head));
@@ -594,7 +594,7 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
         1
     );
     let floors = fixture.reads.sql_floors.lock().unwrap().clone();
-    assert!(floors.iter().any(|floor| *floor == Some(sequence)));
+    assert!(floors.contains(&Some(sequence)));
     if let Some(path) = std::env::var_os("EXPLORER_FEED_FIXTURE_PATH") {
         let (_, after_zero) = fixture
             .explorer
@@ -685,7 +685,7 @@ async fn missing_or_wrong_ancestors_and_mismatched_publications_fail_closed() {
         .push(
             &simplex,
             &keys::header_by_digest(chain.header(2).seal()),
-            &chain.header(1).encode(),
+            chain.header(1).encode(),
         )
         .unwrap();
     batch.commit(&fixture.client).await.unwrap();
@@ -699,8 +699,8 @@ async fn missing_or_wrong_ancestors_and_mismatched_publications_fail_closed() {
     batch
         .push(
             &simplex,
-            &keys::finalized_by_height(Height::new(3)),
-            &chain.certificate(2),
+            &keys::finalization_by_height(Height::new(3)),
+            chain.certificate(2),
         )
         .unwrap();
     batch.commit(&fixture.client).await.unwrap();
@@ -742,7 +742,7 @@ async fn oversized_certificates_and_ancestor_headers_are_rejected_before_decodin
     batch
         .push(
             &simplex,
-            &keys::finalized_by_height(Height::new(2)),
+            &keys::finalization_by_height(Height::new(2)),
             certificate,
         )
         .unwrap();

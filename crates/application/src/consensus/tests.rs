@@ -25,11 +25,14 @@ use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::{
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::{Family as _, full::Config as MmrConfig, mem::Mem, mmr},
-    qmdb::{any::FixedConfig, chain::Bounds, keyless::fixed as keyless_fixed},
+    merkle::{Family as _, mem::Mem, mmr},
+    qmdb::{any::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
@@ -55,24 +58,21 @@ type TestDbs = Databases<deterministic::Context, sha256::Sha256, EightCap, Seque
 const TEST_TX_NS: &[u8] = b"constantinople-application-test-transactions";
 
 fn empty_state_target() -> StateSyncTarget<sha256::Digest> {
-    StateSyncTarget::new(
-        sha256::Digest::EMPTY,
-        non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
-    )
+    StateSyncTarget {
+        root: sha256::Digest::EMPTY,
+        range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
+    }
 }
 
 fn state_config(cache: CacheRef) -> FixedConfig<EightCap, Sequential> {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "verify-invalid-state-merkle-journal".into(),
-            metadata_partition: "verify-invalid-state-merkle-metadata".into(),
-            items_per_blob: NZU64!(1024),
-            write_buffer: NZUsize!(4096),
+        merkle: MerkleConfig {
+            partition: "verify-invalid-state-merkle-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(4096),
             strategy: Sequential,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "verify-invalid-state-log".into(),
             items_per_blob: NZU64!(1024),
             page_cache: cache,
@@ -82,7 +82,7 @@ fn state_config(cache: CacheRef) -> FixedConfig<EightCap, Sequential> {
         translator: EightCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -98,17 +98,7 @@ fn transaction_config(cache: CacheRef) -> keyless_fixed::CompactConfig<Sequentia
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
         },
-        commit_codec_config: (),
     }
-}
-
-fn sync_range_from_bounds<D>(
-    bounds: &Bounds<mmr::Family, D>,
-) -> commonware_utils::range::NonEmptyRange<mmr::Location>
-where
-    D: Digest,
-{
-    non_empty_range!(bounds.inactivity_floor, bounds.tip.size)
 }
 
 type TestBlock = SealedBlock<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
@@ -161,11 +151,8 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
         .merkleize()
         .await
         .expect("genesis transactions");
-    let state_target = StateSyncTarget::new(state.root(), sync_range_from_bounds(state.bounds()));
-    let transaction_target = TransactionHistoryTarget {
-        root: transactions.root(),
-        size: transactions.bounds().tip.size,
-    };
+    let state_target = state.target();
+    let transaction_target = transactions.target();
     dbs.apply((state, transactions)).await;
     assert!(dbs.finalize().await.durable().await);
 
@@ -1038,7 +1025,10 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
     let recipient = ed25519::SigningKey::from_seed(8);
     let genesis_target = TransactionHistoryTarget {
         root: sha256::Digest::EMPTY,
-        size: commonware_storage::mmr::Location::new(1),
+        range: non_empty_range!(
+            commonware_storage::mmr::Location::new(0),
+            commonware_storage::mmr::Location::new(1)
+        ),
     };
     let mut header = genesis_block::<sha256::Digest, _, sha256::Sha256>(
         &mut sha256::Sha256::default(),
@@ -1083,7 +1073,10 @@ fn genesis_block_uses_the_initialized_transaction_target() {
     let leader = ed25519::SigningKey::from_seed(11).public_key();
     let target = TransactionHistoryTarget {
         root: sha256::Sha256::hash(&[b"genesis"]),
-        size: commonware_storage::mmr::Location::new(1),
+        range: non_empty_range!(
+            commonware_storage::mmr::Location::new(0),
+            commonware_storage::mmr::Location::new(1)
+        ),
     };
 
     let block = genesis_block::<sha256::Digest, _, sha256::Sha256>(

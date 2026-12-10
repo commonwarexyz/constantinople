@@ -493,8 +493,6 @@ mod tests {
             http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE},
             middleware::{Next, from_fn},
         };
-        use bytes::Bytes;
-        use exoware_sdk::PrefixedStoreClient;
         use exoware_simulator::{AppState, Log as _, RocksStore, Sequence as _, connect_stack};
         use std::sync::{Arc, Mutex};
 
@@ -538,7 +536,7 @@ mod tests {
                 let url = format!("http://{}", listener.local_addr().unwrap());
                 let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
                 let client = crate::store::writer_store_client(&url, Some("write-key")).unwrap();
-                let target = PrefixedStoreClient::empty(client.clone());
+                let target = client.unprefixed();
                 let mut batch = StoreWriteBatch::new();
 
                 // Repetitive values exceed the client's compression threshold and compress well.
@@ -566,7 +564,7 @@ mod tests {
                 let entries = logged
                     .entries
                     .into_iter()
-                    .map(|row| (Bytes::from(row.key), row.value))
+                    .map(|row| (row.key, row.value))
                     .collect::<Vec<_>>();
                 assert_eq!(entries, batch.entries());
                 assert!(engine.get_batch(sequence + 1).await.unwrap().is_none());

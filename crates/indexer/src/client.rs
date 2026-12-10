@@ -49,7 +49,7 @@ pub enum ReadError {
     Simplex(#[from] SimplexError),
     /// SQL metadata schema registration failed.
     #[error("failed to configure SQL metadata schema: {0}")]
-    SqlSchema(String),
+    SqlSchema(datafusion::error::DataFusionError),
     /// The underlying SQL/DataFusion query failed.
     #[error("SQL query error: {0}")]
     Sql(#[from] datafusion::error::DataFusionError),
@@ -130,9 +130,7 @@ impl IndexerClient {
     pub fn try_new(blocks: StoreClient, metadata: StoreClient) -> Result<Self, ReadError> {
         let sql_store = sql_meta_client(&metadata).map_err(ClientError::from)?;
         let sql = SqlContext::new(sql_store.clone());
-        build_meta_schema(sql_store.clone())
-            .map_err(ReadError::SqlSchema)?
-            .register_all(&sql)?;
+        sql.register_schema(build_meta_schema(sql_store.clone()).map_err(ReadError::SqlSchema)?)?;
         Ok(Self {
             blocks: SimplexReader::new(simplex_client(&blocks).map_err(ClientError::from)?),
             targets: publication_target_client(&metadata).map_err(ClientError::from)?,
@@ -403,7 +401,7 @@ impl IndexerClient {
         };
         let sql = self.sql.with_read_session(
             self.sql_store
-                .create_session_with_sequence(target.store_sequence_number),
+                .create_session_with_min_sequence_number(target.store_sequence_number),
         );
         validate_target_block_digest(&sql, height, target.block_digest.as_ref()).await?;
         Ok(Some(TransactionMetadata {
@@ -574,13 +572,13 @@ mod tests {
                         BLOCK_META_TABLE,
                         vec![
                             CellValue::UInt64(block_height),
-                            CellValue::FixedBinary(if block_height == height {
+                            CellValue::FixedSizeBinary(if block_height == height {
                                 block_digest.as_ref().to_vec()
                             } else {
                                 vec![block_height as u8; 32]
                             }),
                             CellValue::UInt64(1),
-                            CellValue::FixedBinary(vec![transactions_tip as u8; 32]),
+                            CellValue::FixedSizeBinary(vec![transactions_tip as u8; 32]),
                             CellValue::UInt64(transactions_tip),
                             CellValue::UInt64(0),
                             CellValue::Timestamp(
@@ -594,7 +592,7 @@ mod tests {
                 .insert(
                     TX_META_TABLE,
                     vec![
-                        CellValue::FixedBinary(digest.as_ref().to_vec()),
+                        CellValue::FixedSizeBinary(digest.as_ref().to_vec()),
                         CellValue::UInt64(qmdb_location),
                         CellValue::Binary(body.clone()),
                         CellValue::UInt64(height),
@@ -626,7 +624,7 @@ mod tests {
             let key = publication_target_key(height);
             targets
                 .ingest()
-                .put(&[(&key, block_digest.as_ref())])
+                .put(&key, block_digest.as_ref())
                 .await
                 .expect("publish exact target");
 

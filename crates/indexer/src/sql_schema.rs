@@ -4,7 +4,10 @@
 //! gets its own row keyed by account and operation location. Transaction rows
 //! record their containing height and QMDB location.
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::{
+    arrow::datatypes::{DataType, TimeUnit},
+    error::Result as DataFusionResult,
+};
 use exoware_sdk::PrefixedStoreClient;
 use exoware_sql::{KvSchema, TableColumnConfig};
 
@@ -81,7 +84,7 @@ pub const ACCOUNT_META_NONCE_BITMAP: &str = "nonce_bitmap";
 pub const ACCOUNT_META_QMDB_LOCATION: &str = "qmdb_location";
 
 /// Build the metadata-store [`KvSchema`] for every SQL table.
-pub fn build_meta_schema(client: PrefixedStoreClient) -> Result<KvSchema, String> {
+pub fn build_meta_schema(client: PrefixedStoreClient) -> DataFusionResult<KvSchema> {
     KvSchema::new(client)
         .table(
             BLOCK_META_TABLE,
@@ -173,7 +176,7 @@ mod tests {
         .expect("sql metadata client");
         let ctx = SqlContext::new(client.clone());
         let schema = build_meta_schema(client).expect("build schema");
-        schema.register_all(&ctx).expect("register");
+        ctx.register_schema(schema).expect("register");
 
         // All tables must be visible to the catalog after registration.
         let tables = ctx

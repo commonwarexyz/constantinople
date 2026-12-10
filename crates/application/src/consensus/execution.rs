@@ -82,10 +82,10 @@ use commonware_consensus::types::Round;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_glue::{
     stateful::db::Merkleized as _,
-    transfers::{Account, Change, Plan, Selection, Transfer},
+    transfers::{Change, Plan, Selection, Transfer},
 };
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, Metrics, Storage, telemetry::traces::TracedExt as _};
+use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::TracedExt as _};
 use commonware_storage::{
     merkle::Family,
     mmr,
@@ -105,7 +105,7 @@ use tracing::{Instrument as _, info_span};
 
 pub(super) struct ProposalExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -126,9 +126,7 @@ impl<D> Transfer for Candidate<D> {
     type Key = AccountKey;
     type Account = TransferAccount;
 
-    fn changes(
-        &self,
-    ) -> impl Iterator<Item = (&AccountKey, Change<<TransferAccount as Account>::Effect>)> {
+    fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<TransferAccount>)> {
         self.0
             .iter()
             .flat_map(|(transfer, _, _)| transfer.changes())
@@ -137,7 +135,7 @@ impl<D> Transfer for Candidate<D> {
 
 pub(super) struct BlockExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -150,7 +148,7 @@ where
 
 impl<E, H, S> BlockExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -171,7 +169,7 @@ pub async fn compute<E, H, S>(
     strategy: &S,
 ) -> (StateStaged<E, H, EightCap, S>, Option<StateSlots>)
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -191,7 +189,7 @@ where
     // One staged QMDB read lets the storage layer sort and batch journal
     // positions, and each key's resolved location is reused when the staged
     // batch merkleizes.
-    let (reads, staged) = {
+    let (staged, reads) = {
         let keys: Vec<&AccountKey> = plan.keys().iter().collect();
         batch
             .stage(&keys)
@@ -220,12 +218,12 @@ pub(super) async fn stage_empty<E, H, S>(
     batch: StateBatch<E, H, EightCap, S>,
 ) -> StateStaged<E, H, EightCap, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
-    let (_, staged) = batch
-        .stage(&[])
+    let (staged, _) = batch
+        .stage(&[] as &[AccountKey])
         .await
         .expect("staging no reads must succeed");
     staged
@@ -315,7 +313,7 @@ pub(super) async fn execute_proposal<E, C, P, H, S, I>(
     input: &mut I,
 ) -> ProposalExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     H: Hasher,
@@ -385,14 +383,14 @@ where
             async {
                 let keys: Vec<&AccountKey> = selection.keys()[touched.clone()].iter().collect();
                 let reads = if let Some(batch) = unstaged.take() {
-                    let (reads, next) = batch
+                    let (next, reads) = batch
                         .stage(&keys)
                         .await
                         .expect("account state loading must succeed");
                     staged = Some(next);
                     reads
                 } else {
-                    let (range, reads, next) = staged
+                    let (next, range, reads) = staged
                         .take()
                         .expect("staged batch exists after the first round")
                         .expand(&keys)
@@ -547,7 +545,7 @@ pub(super) async fn execute_body<E, H, S>(
     body: PreparedBody<H>,
 ) -> Result<BlockExecution<E, H, S>>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -598,7 +596,7 @@ pub(super) async fn apply_prepared_body<E, H, S>(
     strategy: S,
 ) -> Result<db::MerkleizedDatabases<E, H, S>>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -626,7 +624,7 @@ where
     // merkleize failure is a storage failure.
     match db::finalize_execution(staged, slots, ready(transaction_batch)).await {
         Ok(merkleized) => Ok(merkleized),
-        Err(QmdbError::FloorRegressed(..) | QmdbError::FloorBeyondSize(..)) => {
+        Err(QmdbError::FloorRegressed(..) | QmdbError::FloorBeyondCommit(..)) => {
             Err(INVALID_TRANSACTION_FLOOR)
         }
         Err(error) => panic!("database merkleization during replay must succeed: {error:?}"),
@@ -638,7 +636,7 @@ pub(super) fn commitments_match<E, C, P, H, S>(
     execution: &BlockExecution<E, H, S>,
 ) -> bool
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     H: Hasher,
@@ -678,7 +676,7 @@ async fn finalize_child<E, H, S>(
     expect_message: &'static str,
 ) -> BlockExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {

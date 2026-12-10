@@ -41,7 +41,7 @@ where
 
 pub(crate) struct EngineApplication<E, H, P, V, I, St>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     P: PublicKey,
     V: Variant,
@@ -92,7 +92,7 @@ where
 
 impl<E, H, P, V, I, St> EngineApplication<E, H, P, V, I, St>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     P: PublicKey,
     V: Variant,
@@ -111,7 +111,7 @@ where
 
 impl<E, H, P, V, I, St> Clone for EngineApplication<E, H, P, V, I, St>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     P: PublicKey,
     V: Variant,

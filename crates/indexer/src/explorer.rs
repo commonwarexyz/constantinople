@@ -27,12 +27,9 @@ use commonware_cryptography::{
 use commonware_cryptography_curve25519::signing::VerifyingKey;
 use commonware_storage::{
     merkle::{Location, mmr},
-    qmdb::{
-        any::{unordered, value::FixedEncoding},
-        keyless,
-    },
+    qmdb::{any::unordered, keyless, value::FixedEncoding},
 };
-use commonware_utils::sequence::FixedBytes;
+use commonware_utils::{NZU32, NZUsize, sequence::FixedBytes};
 use connectrpc::{ConnectError, ErrorCode};
 use constantinople_engine::{
     ThresholdScheme,
@@ -48,7 +45,7 @@ use datafusion::arrow::{
 use exoware_qmdb::{
     QmdbError,
     adapter::{Keyless, Unordered},
-    proof::{encode_historical_multi_proof, encode_historical_operation_range_proof},
+    proof::{encode_operation_multi_proof, encode_operation_range_proof},
 };
 use exoware_sdk::{ClientError, PrefixedStoreClient, RangeMode, ReadSession, StoreClient};
 use exoware_simplex::{Finalized, keys};
@@ -133,9 +130,7 @@ impl Explorer {
         // Register the metadata tables so hint queries resolve their table names.
         let sql_store = sql_meta_client(client)?;
         let sql = SqlContext::new(sql_store.clone());
-        build_meta_schema(sql_store.clone())
-            .map_err(std::io::Error::other)?
-            .register_all(&sql)?;
+        sql.register_schema(build_meta_schema(sql_store.clone())?)?;
 
         Ok(Self {
             targets: publication_target_client(client)?,
@@ -450,9 +445,9 @@ impl Explorer {
         // Scan the Simplex height index for one certificate in the inclusive
         // bound. Appending a zero byte makes the exclusive end key include
         // `upper`.
-        let session = published.session.with_client(self.simplex.clone());
-        let start = keys::finalized_by_height(Height::new(lower));
-        let mut end = keys::finalized_by_height(Height::new(upper)).to_vec();
+        let session = published.session.with_store(self.simplex.clone());
+        let start = keys::finalization_by_height(Height::new(lower));
+        let mut end = keys::finalization_by_height(Height::new(upper)).to_vec();
         end.push(0);
         let mode = if reverse {
             RangeMode::Reverse
@@ -465,7 +460,7 @@ impl Explorer {
         let Some((key, raw)) = rows.into_iter().next() else {
             return Ok(None);
         };
-        let height = keys::finalized_height_from_key(&key)
+        let height = keys::finalization_height_from_key(&key)
             .ok_or_else(|| Failure::invalid("invalid certificate key"))?
             .get();
 
@@ -506,7 +501,7 @@ impl Explorer {
         // Store state that held the certificate.
         let sql = self
             .sql
-            .with_read_session(session.with_client(self.sql_store.clone()));
+            .with_read_session(session.with_store(self.sql_store.clone()));
         Ok(Some(Anchor {
             raw,
             header,
@@ -543,10 +538,10 @@ impl Explorer {
 
         // Prove that location at the certified tip, reading QMDB at or above
         // the request floor.
-        let proof = Box::pin(self.state.operation_range_checkpoint(
+        let proof = Box::pin(self.state.operation_range_proof(
             Location::new(end - 1),
             Location::new(location),
-            1,
+            NZU32!(1),
             Some(anchor.floor()?),
         ))
         .await?;
@@ -560,15 +555,14 @@ impl Explorer {
                 "account proof does not match certified root",
             ));
         }
-        let operation =
-            StateOperation::decode_cfg(Bytes::copy_from_slice(&proof.encoded_operations[0]), &())?;
+        let operation = StateOperation::decode_cfg(proof.encoded_operations[0].clone(), &())?;
         if !matches!(operation, StateOperation::Update(update) if update.0 == *key) {
             return Err(Failure::invalid(
                 "account proof does not contain requested update",
             ));
         }
 
-        let encoded = encode_historical_operation_range_proof(&proof);
+        let encoded = encode_operation_range_proof(&proof);
         bounded_proof(&encoded)?;
         Ok(Some(AccountProof {
             location,
@@ -717,7 +711,7 @@ impl Explorer {
         // The proof must verify against the certified root and cover exactly
         // the requested locations.
         if proof.ops_root != anchor.header.transactions_root
-            || proof.operations.len() != locations.len()
+            || proof.encoded_operations.len() != locations.len()
             || !proof.verify::<Sha256>()
         {
             return Err(Failure::invalid(
@@ -728,12 +722,12 @@ impl Explorer {
         // Each proven operation must be an append, whose value is the
         // transaction digest.
         let mut digests = BTreeMap::new();
-        for ((location, bytes), expected) in proof.operations.iter().zip(locations) {
+        for ((location, bytes), expected) in proof.encoded_operations.iter().zip(locations) {
             if location.as_u64() != *expected {
                 return Err(Failure::invalid("transaction proof location mismatch"));
             }
             let TransactionOperation::Append(digest) =
-                TransactionOperation::decode_cfg(Bytes::copy_from_slice(bytes), &())?
+                TransactionOperation::decode_cfg(bytes.clone(), &())?
             else {
                 return Err(Failure::invalid(
                     "requested transaction location is not an append",
@@ -742,7 +736,7 @@ impl Explorer {
             digests.insert(*expected, digest);
         }
 
-        let encoded = encode_historical_multi_proof(&proof);
+        let encoded = encode_operation_multi_proof(&proof);
         bounded_proof(&encoded)?;
         Ok((encoded.to_vec(), digests))
     }
@@ -846,7 +840,7 @@ impl Explorer {
             let key_refs = keys.iter().collect::<Vec<_>>();
             let raw = anchor
                 .session
-                .get_many(&key_refs, 128)
+                .get_many(&key_refs, NZUsize!(128))
                 .await?
                 .collect()
                 .await?;
@@ -1002,7 +996,7 @@ async fn transaction(
         .ok_or_else(|| Failure::pending("publication is not ready"))?;
     let sql = explorer
         .sql
-        .with_read_session(published.session.with_client(explorer.sql_store.clone()));
+        .with_read_session(published.session.with_store(explorer.sql_store.clone()));
     let query = format!(
         "SELECT height, qmdb_location FROM tx_meta WHERE tx_digest = X'{}' LIMIT 1",
         hex(digest.as_ref())

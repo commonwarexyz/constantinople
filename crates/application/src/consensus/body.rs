@@ -76,8 +76,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             // Occupy both pool workers so the signature job stays queued
             // behind them until they are released.
-            let pool = Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap());
-            let strategy = Rayon::with_pool(Arc::clone(&pool));
+            let pool = ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap();
             let (entered_tx, entered_rx) = mpsc::channel();
             let mut releases = Vec::new();
             for _ in 0..2 {
@@ -92,6 +91,7 @@ mod tests {
             for _ in 0..2 {
                 entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }
+            let strategy = Rayon::with_pool(Arc::new(pool));
 
             // A lazily decoded transaction defers parsing, so any payload of
             // a valid length gives the job a body to own.
