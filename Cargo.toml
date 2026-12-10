@@ -108,6 +108,7 @@ tempfile = "3"
 derive_more = { version = "2.1.1", default-features = false }
 prometheus-client = { version = "0.25", default-features = false }
 tracing-subscriber = "0.3"
+tracing-opentelemetry = "0.33.0"
 url = "2.5.8"
 
 [profile.samply]

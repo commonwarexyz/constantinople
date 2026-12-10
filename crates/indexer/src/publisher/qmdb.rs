@@ -1,6 +1,7 @@
 //! Finalized SQL and QMDB publication.
 
 use super::{
+    ChildTask,
     block::encode_block_rows,
     sql::{AccountMetaRow, encode_account_meta_row},
 };
@@ -20,7 +21,6 @@ use commonware_cryptography::{
     Digest, Hasher, PublicKey, bls12381::primitives::variant::Variant, sha256::Sha256,
 };
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, Spawner};
 use commonware_storage::{
     merkle::{Family as _, Location, mmr},
     qmdb::{
@@ -66,7 +66,10 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+};
 use tracing::{Instrument as _, Span, debug, info_span, instrument::WithSubscriber as _, warn};
 
 const QUEUE_MAGIC: u32 = 0x4351_5545;
@@ -592,19 +595,18 @@ where
     /// Connect a publisher and spawn its worker. With `require_fresh`, every
     /// remote namespace must be empty.
     ///
-    /// The returned handle resolves once the publisher is dropped and every
-    /// accepted upload has published.
-    pub async fn connect<Cx, S>(
-        context: Cx,
+    /// Must run on a tokio runtime, which also runs the worker and its Store
+    /// requests. The returned handle resolves once the publisher is dropped
+    /// and every accepted upload has published.
+    pub async fn connect<S>(
         store_url: &str,
         api_key: Option<&str>,
         buffer: usize,
         metrics: super::PublisherMetrics,
         strategy: S,
         require_fresh: bool,
-    ) -> Result<(Self, Handle<()>), PublishError>
+    ) -> Result<(Self, JoinHandle<()>), PublishError>
     where
-        Cx: Spawner,
         S: Strategy,
     {
         let store = writer_store_client(store_url, api_key)?;
@@ -630,18 +632,10 @@ where
         let (tx, rx) = mpsc::channel(buffer);
         let has_durable_range = Arc::new(AtomicBool::new(false));
         let worker_durable_range = has_durable_range.clone();
-        let join = context.spawn(move |context| {
-            run_publisher(
-                context,
-                clients,
-                strategy,
-                metrics,
-                worker_durable_range,
-                rx,
-                buffer,
-            )
-            .with_current_subscriber()
-        });
+        let join = tokio::spawn(
+            run_publisher(clients, strategy, metrics, worker_durable_range, rx, buffer)
+                .with_current_subscriber(),
+        );
         let publisher = Self {
             tx,
             admission: Mutex::new(None),
@@ -758,8 +752,7 @@ async fn require_empty_namespace(
     }
 }
 
-async fn run_publisher<Cx, H, P, S>(
-    context: Cx,
+async fn run_publisher<H, P, S>(
     clients: WorkerClients,
     strategy: S,
     metrics: super::PublisherMetrics,
@@ -767,14 +760,13 @@ async fn run_publisher<Cx, H, P, S>(
     mut rx: mpsc::Receiver<PendingUpload<H, P>>,
     max_in_flight: usize,
 ) where
-    Cx: Spawner,
     H: Hasher + Send + Sync + 'static,
     H::Digest: Codec + Send + Sync,
     P: PublicKey + Send + Sync + 'static,
     S: Strategy,
 {
     let mut rx_closed = false;
-    let mut commits = FuturesUnordered::<Handle<PersistedUpload>>::new();
+    let mut commits = FuturesUnordered::<ChildTask<PersistedUpload>>::new();
     let mut pending = VecDeque::new();
     let mut persisted = BTreeMap::new();
     let mut publication = None::<BoxFuture<'static, (usize, u64)>>;
@@ -801,7 +793,6 @@ async fn run_publisher<Cx, H, P, S>(
                     Some(upload) => {
                         pending.push_back(upload.publication);
                         commits.push(spawn_data_commit(
-                            context.child("data"),
                             &clients,
                             strategy.clone(),
                             metrics.clone(),
@@ -825,16 +816,14 @@ async fn run_publisher<Cx, H, P, S>(
     debug!("finalized publisher exiting after channel closure");
 }
 
-fn spawn_data_commit<Cx, H, P, S>(
-    context: Cx,
+fn spawn_data_commit<H, P, S>(
     clients: &WorkerClients,
     strategy: S,
     metrics: super::PublisherMetrics,
     has_durable_range: Arc<AtomicBool>,
     commit: DataCommit<H, P>,
-) -> Handle<PersistedUpload>
+) -> ChildTask<PersistedUpload>
 where
-    Cx: Spawner,
     H: Hasher + Send + Sync + 'static,
     H::Digest: Codec + Send + Sync,
     P: PublicKey + Send + Sync + 'static,
@@ -859,7 +848,7 @@ where
     // Only preparation holds a blocking thread. Store requests and retry
     // backoff stay on the async executor.
     let data_span = info_span!(parent: &block_span, "indexer.qmdb.persist", height);
-    context.spawn(move |context| {
+    ChildTask::spawn(
         async move {
             drop(scheduling_span);
             let prepare_metrics = metrics.clone();
@@ -869,60 +858,51 @@ where
                 "indexer.qmdb.prepare_schedule",
                 height
             );
-            let prepare = context.child("prepare").shared(true).spawn(move |_| {
-                async move {
-                    drop(prepare_scheduling_span);
-                    let _prepare = info_span!(
-                        parent: &prepare_parent,
-                        "indexer.qmdb.prepare",
-                        height
-                    )
-                    .entered();
-                    let started = Instant::now();
-                    prepare_metrics
-                        .prepare_wait_duration
-                        .observe(started.duration_since(enqueued_at).as_secs_f64());
+            let prepare = super::spawn_blocking(move || {
+                drop(prepare_scheduling_span);
+                let _prepare = info_span!(
+                    parent: &prepare_parent,
+                    "indexer.qmdb.prepare",
+                    height
+                )
+                .entered();
+                let started = Instant::now();
+                prepare_metrics
+                    .prepare_wait_duration
+                    .observe(started.duration_since(enqueued_at).as_secs_f64());
 
-                    // Keep both CPU-clock reads on this thread without an intervening await.
-                    let cpu_started = ThreadTime::try_now();
-                    let prepared = prepare_chunks::<H, P, S>(
-                        state_client,
-                        transaction_client,
-                        sql_schema,
-                        strategy,
-                        data,
-                        &prepare_metrics,
-                    )
-                    .expect("finalized data preparation must succeed");
-                    let cpu_elapsed = cpu_started.and_then(|started| started.try_elapsed());
-                    prepare_metrics
-                        .prepare_duration
-                        .observe(started.elapsed().as_secs_f64());
-                    match cpu_elapsed {
-                        Ok(elapsed) => prepare_metrics
-                            .prepare_cpu_duration
-                            .observe(elapsed.as_secs_f64()),
-                        Err(error) => {
-                            warn!(?error, "failed to measure preparation thread CPU time")
-                        }
+                // Keep both CPU-clock reads on this thread without an intervening await.
+                let cpu_started = ThreadTime::try_now();
+                let prepared = prepare_chunks::<H, P, S>(
+                    state_client,
+                    transaction_client,
+                    sql_schema,
+                    strategy,
+                    data,
+                    &prepare_metrics,
+                )
+                .expect("finalized data preparation must succeed");
+                let cpu_elapsed = cpu_started.and_then(|started| started.try_elapsed());
+                prepare_metrics
+                    .prepare_duration
+                    .observe(started.elapsed().as_secs_f64());
+                match cpu_elapsed {
+                    Ok(elapsed) => prepare_metrics
+                        .prepare_cpu_duration
+                        .observe(elapsed.as_secs_f64()),
+                    Err(error) => {
+                        warn!(?error, "failed to measure preparation thread CPU time")
                     }
-                    prepared
                 }
-                .with_current_subscriber()
+                prepared
             });
             let (batches, state, transactions) = prepare
                 .await
                 .expect("finalized index preparation task failed");
             let chunks = batches.len();
-            commit_chunks(
-                context.child("commit"),
-                &store,
-                &metrics.commit,
-                height,
-                batches,
-            )
-            .await
-            .expect("finalized data chunks were rejected");
+            commit_chunks(&store, &metrics.commit, height, batches)
+                .await
+                .expect("finalized data chunks were rejected");
             has_durable_range.store(true, Ordering::Relaxed);
             let persisted_at = Instant::now();
             metrics.chunks_per_block.observe(chunks as f64);
@@ -948,12 +928,11 @@ where
             }
         }
         .instrument(data_span)
-        .with_current_subscriber()
-    })
+        .with_current_subscriber(),
+    )
 }
 
-async fn commit_chunks<Cx: Spawner>(
-    context: Cx,
+async fn commit_chunks(
     store: &StoreClient,
     metrics: &super::StoreCommitMetrics,
     height: u64,
@@ -977,14 +956,14 @@ async fn commit_chunks<Cx: Spawner>(
                 rows = batch.len(),
                 encoded_bytes = batch.encoded_len()
             );
-            context.child("chunk").spawn(move |_| {
+            ChildTask::spawn(
                 async move {
                     super::commit_with_retry(&store, &batch, super::CommitKind::Chunk, &metrics)
                         .await
                 }
                 .instrument(span)
-                .with_current_subscriber()
-            })
+                .with_current_subscriber(),
+            )
         })
         .buffer_unordered(MAX_CONCURRENT_CHUNKS);
 
@@ -1663,17 +1642,19 @@ mod tests {
             let store = crate::test_store::ObservedStore::open("writer-key")
                 .await
                 .expect("spawn observed Store");
-            let (reporter, certificate_uploader) =
-                crate::CertificateReporter::<
-                    Sha256,
-                    ed25519::VerifyingKey,
-                    ThresholdScheme<ed25519::VerifyingKey, MinSig>,
-                >::connect(
-                    context.child("simplex"), &store.url, Some("writer-key"), 2
-                )
-                .expect("certificate reporter connects");
+            let (reporter, certificate_uploader) = crate::CertificateReporter::<
+                Sha256,
+                ed25519::VerifyingKey,
+                ThresholdScheme<ed25519::VerifyingKey, MinSig>,
+            >::connect(
+                &context.child("simplex"),
+                &tokio::runtime::Handle::current(),
+                &store.url,
+                Some("writer-key"),
+                2,
+            )
+            .expect("certificate reporter connects");
             let (publisher, worker) = Publisher::<Sha256, ed25519::VerifyingKey>::connect(
-                context.child("qmdb_publisher"),
                 &store.url,
                 Some("writer-key"),
                 2,
@@ -1749,7 +1730,6 @@ mod tests {
             let physical = writer_store_client(&store.url, None).expect("build Store client");
             let targets = publication_target_client(&physical).expect("target namespace");
             let (publisher, worker) = Publisher::connect(
-                context.child("publisher_task"),
                 &store.url,
                 None,
                 1,
@@ -1826,12 +1806,13 @@ mod tests {
                     Bytes::from_static(b"value"),
                 )
                 .expect("stage row");
-            let mut commit = context.child("commit").spawn(move |context| async move {
-                commit_chunks(context, &physical, &metrics, 1, vec![batch]).await
-            });
+            let mut commit =
+                tokio::spawn(
+                    async move { commit_chunks(&physical, &metrics, 1, vec![batch]).await },
+                );
             let arrived =
                 tokio::time::timeout(Duration::from_secs(5), store.wait_for_ingests(1)).await;
-            let mut probe = context.child("probe").shared(true).spawn(|_| async {});
+            let mut probe = tokio::task::spawn_blocking(|| {});
             let probe_result = tokio::time::timeout(Duration::from_secs(1), &mut probe).await;
             let probe_completed = matches!(&probe_result, Ok(Ok(())));
 
@@ -1889,9 +1870,8 @@ mod tests {
             let expected = batch.entries().to_vec();
             let batches = batch.split(NZUsize!(1), DATA_REQUEST_BYTES).unwrap();
             assert_eq!(batches.len(), count);
-            let mut commit = context.spawn(move |context| async move {
-                commit_chunks(context, &physical, &metrics, 1, batches).await
-            });
+            let mut commit =
+                tokio::spawn(async move { commit_chunks(&physical, &metrics, 1, batches).await });
 
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1946,17 +1926,10 @@ mod tests {
             let physical = writer_store_client(&store.url, None).expect("build Store client");
             let targets = publication_target_client(&physical).expect("target namespace");
             let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
-            let (publisher, worker) = Publisher::connect(
-                context.child("publisher_task"),
-                &store.url,
-                None,
-                3,
-                metrics.clone(),
-                Sequential,
-                false,
-            )
-            .await
-            .expect("connect publisher");
+            let (publisher, worker) =
+                Publisher::connect(&store.url, None, 3, metrics.clone(), Sequential, false)
+                    .await
+                    .expect("connect publisher");
             let state_operations = encode_operations(
                 &(0..=4)
                     .map(|height| StateOperation::Commit(None, Location::new(height)))
@@ -2110,17 +2083,10 @@ mod tests {
                         writer_store_client(&store.url, None).expect("build Store client");
                     let client = physical.unprefixed();
                     let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
-                    let (publisher, worker) = Publisher::connect(
-                        context.child("publisher_task"),
-                        &store.url,
-                        None,
-                        3,
-                        metrics.clone(),
-                        Sequential,
-                        false,
-                    )
-                    .await
-                    .expect("connect publisher");
+                    let (publisher, worker) =
+                        Publisher::connect(&store.url, None, 3, metrics.clone(), Sequential, false)
+                            .await
+                            .expect("connect publisher");
                     let state_operations = encode_operations(
                         &(0..=3)
                             .map(|height| StateOperation::Commit(None, Location::new(height)))
@@ -2199,7 +2165,6 @@ mod tests {
                         )
                         .unwrap();
                     commit_chunks(
-                        context.child("trace_chunks"),
                         &physical,
                         &metrics.commit,
                         9,
@@ -2414,13 +2379,7 @@ mod tests {
             let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
 
             let Err(error) = Publisher::<Sha256, ed25519::VerifyingKey>::connect(
-                context.child("publisher_task"),
-                &url,
-                None,
-                1,
-                metrics,
-                Sequential,
-                true,
+                &url, None, 1, metrics, Sequential, true,
             )
             .await
             else {
@@ -2511,7 +2470,6 @@ mod tests {
             let physical = writer_store_client(&store.url, None).unwrap();
             let targets = publication_target_client(&physical).unwrap();
             let (publisher, worker) = Publisher::connect(
-                context.child("publisher_task"),
                 &store.url,
                 None,
                 3,
@@ -2602,7 +2560,6 @@ mod tests {
             worker.await.expect("publisher drains");
 
             let (restarted, restarted_worker) = Publisher::connect(
-                context.child("restarted_task"),
                 &store.url,
                 None,
                 1,
@@ -3001,17 +2958,9 @@ mod tests {
                 transactions_qmdb_client(&physical).expect("transaction namespace");
             let target_client = publication_target_client(&physical).expect("target namespace");
             let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
-            let (publisher, worker) = Publisher::connect(
-                context.child("publisher_task"),
-                &url,
-                None,
-                2,
-                metrics,
-                Sequential,
-                false,
-            )
-            .await
-            .expect("connect publisher");
+            let (publisher, worker) = Publisher::connect(&url, None, 2, metrics, Sequential, false)
+                .await
+                .expect("connect publisher");
 
             let signer = ed25519::SigningKey::from_seed(7);
             let key = TransactionPublicKey::ed25519(signer.public_key());

@@ -3,7 +3,7 @@
 use crate::{
     config::{LoadedConfig, StartupModeConfig, load_deployer_config, load_local_config},
     indexer::maybe_build_indexer,
-    state_reader::StateDbReader,
+    state_reader::{BridgedAccountReader, serve_account_reads},
 };
 use commonware_codec::Encode;
 use commonware_consensus::{simplex::elector::RoundRobin, types::Epoch};
@@ -24,11 +24,8 @@ use commonware_p2p::{
 };
 use commonware_parallel::Rayon;
 use commonware_runtime::{
-    Quota, Runner as _, Strategizer as _, Supervisor as _,
-    tokio::{
-        telemetry::{self, Logs},
-        tracing::Config as TracesConfig,
-    },
+    Quota, Runner as _, Spawner as _, Strategizer as _, Supervisor as _, iouring,
+    tokio::{telemetry::Logs, tracing::Config as TracesConfig},
 };
 use commonware_stream::{
     cups::{self, Cups},
@@ -57,6 +54,10 @@ use tracing::info;
 
 const MEMPOOL_MAILBOX_SIZE: usize = 65_536;
 
+/// Account lookups queued for the io_uring runtime. Lookups beyond it are
+/// unavailable.
+const ACCOUNT_READ_QUEUE_SIZE: usize = 256;
+
 const STATE_SYNC_APPLY_BATCH_SIZE: NonZeroU64 = NZU64!(1024);
 const PRUNE_CONFIG: PruneConfig = PruneConfig {
     maintenance_interval: NZUsize!(1024),
@@ -72,6 +73,31 @@ const NETWORK_CHANNEL_MAILBOX_BUDGET: usize = 1_024;
 const NETWORK_MAILBOX_SIZE: NonZeroUsize = NZUsize!(1_000);
 
 pub(crate) type CriticalTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `task` on `sidecar` from the first poll until it exits, resuming
+/// its panic, or until the returned future drops.
+fn sidecar_task<F>(sidecar: tokio::runtime::Handle, task: F) -> CriticalTask
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Box::pin(async move {
+        let mut task = AbortOnDrop(sidecar.spawn(task));
+        if let Err(error) = (&mut task.0).await
+            && error.is_panic()
+        {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    })
+}
 
 /// Returns the default finalized-block window before a proposed mempool batch
 /// is marked dropped.
@@ -162,14 +188,26 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         .parent()
         .expect("config file has no parent directory");
     let storage_dir = config_dir.join(&decoded.partition_prefix);
-    let runtime_cfg = commonware_runtime::tokio::Config::new()
+
+    // Consensus, p2p and storage run on the io_uring runtime. HTTP servers and
+    // Store clients need a tokio reactor, so they run on this sidecar runtime.
+    let runtime_cfg = iouring::Config::new()
         .with_storage_directory(storage_dir)
         .with_worker_threads(worker_threads);
-    let runner = commonware_runtime::tokio::Runner::new(runtime_cfg);
+    let sidecar = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .thread_stack_size(runtime_cfg.thread_stack_size())
+        .enable_all()
+        .thread_name("sidecar")
+        .build()
+        .expect("failed to build sidecar tokio runtime");
+    let sidecar_handle = sidecar.handle().clone();
+    let runner = iouring::Runner::new(runtime_cfg);
 
     runner.start(|context| async move {
-        telemetry::init(
+        crate::telemetry::init(
             context.child("telemetry"),
+            sidecar_handle.clone(),
             Logs {
                 level: log_level.parse().expect("bad log_level in config"),
                 json: json_logs,
@@ -287,7 +325,8 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             .map(|(_, view_clock)| view_clock.clone());
         let relayer_observer = relayer_view.map(|(observer, _)| observer);
 
-        let (mempool_mailbox, mempool_receiver) = Mailbox::channel(MEMPOOL_MAILBOX_SIZE);
+        let (mempool_mailbox, mempool_receiver) =
+            Mailbox::channel(MEMPOOL_MAILBOX_SIZE, sidecar_handle.clone());
         let account_reader: Arc<OnceLock<Arc<dyn AccountReader>>> = Arc::new(OnceLock::new());
         let mempool_actor = webserver::Actor::new(
             context.child("mempool"),
@@ -304,12 +343,15 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             account_reader.clone(),
         );
         let is_primary = decoded.share.is_some();
-        let mempool_handle: Pin<Box<dyn Future<Output = ()> + Send>> = if is_primary {
-            let listener = tokio::net::TcpListener::bind(http_listen)
+        let mempool_handle: CriticalTask = if is_primary {
+            // A listener registers with the reactor of the runtime that binds it.
+            let listener = sidecar_handle
+                .spawn(tokio::net::TcpListener::bind(http_listen))
                 .await
+                .expect("mempool HTTP listener bind task failed")
                 .expect("failed to bind mempool HTTP listener");
             info!(%http_listen, "mempool webserver listening");
-            let handle = mempool_actor.start(listener);
+            let handle = mempool_actor.start(listener, sidecar_handle.clone());
             Box::pin(async move {
                 let _ = handle.await;
             })
@@ -317,14 +359,17 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             let view_clock = relayer_view_clock.expect("relayer view clock exists");
             drop(mempool_actor);
             info!(%http_listen, "relayer webserver listening");
-            Box::pin(crate::relayer::serve(crate::relayer::ServerConfig {
-                listen: http_listen,
-                relayer: relayer_config,
-                account_reader: account_reader.clone(),
-                view_clock,
-                strategy: strategy.clone(),
-                max_batch_bytes: transaction_budget,
-            }))
+            sidecar_task(
+                sidecar_handle.clone(),
+                crate::relayer::serve(crate::relayer::ServerConfig {
+                    listen: http_listen,
+                    relayer: relayer_config,
+                    account_reader: account_reader.clone(),
+                    view_clock,
+                    strategy: strategy.clone(),
+                    max_batch_bytes: transaction_budget,
+                }),
+            )
         } else {
             info!("secondary node: skipping mempool webserver");
             drop(mempool_actor);
@@ -347,6 +392,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         let indexer_partition_prefix = decoded.partition_prefix.clone();
         let indexer_handle = maybe_build_indexer(
             context.child("indexer"),
+            sidecar_handle.clone(),
             is_primary,
             indexer,
             &indexer_partition_prefix,
@@ -413,15 +459,21 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         // Install the account reader as soon as the stateful actor attaches
         // its databases. Runs concurrently with engine.start so the HTTP
         // listener can come up immediately; account lookups return 503 until
-        // the cell is populated.
+        // the cell is populated. Lookups from HTTP handlers on the sidecar are
+        // answered on this runtime, which owns the database's storage.
         let subscribe_fut = engine.subscribe_databases_detached();
         let account_reader_setter = account_reader.clone();
-        let _account_reader_setup = tokio::spawn(async move {
-            let db = subscribe_fut.await;
-            let reader: Arc<dyn AccountReader> = Arc::new(StateDbReader::new(db));
-            let _ = account_reader_setter.set(reader);
-            info!("account reader attached");
-        });
+        let (bridged_reader, account_requests) =
+            BridgedAccountReader::channel(ACCOUNT_READ_QUEUE_SIZE);
+        let _account_reader = context
+            .child("account_reader")
+            .spawn(move |context| async move {
+                let db = subscribe_fut.await;
+                let reader: Arc<dyn AccountReader> = Arc::new(bridged_reader);
+                let _ = account_reader_setter.set(reader);
+                info!("account reader attached");
+                serve_account_reads(context, db, account_requests).await;
+            });
 
         info!("starting engine");
         // Primaries report to the local mempool. Secondaries upload index data
@@ -444,6 +496,10 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         )
         .await;
     });
+
+    // The sidecar outlives the io_uring runtime, so its servers and Store
+    // clients stop only after consensus has.
+    drop(sidecar);
 }
 
 async fn wait_for_critical_task_exit<E, M, N>(
@@ -478,7 +534,9 @@ const fn production_sync_config() -> SyncEngineConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_quota, default_mempool_drop_grace_blocks, wait_for_critical_task_exit};
+    use super::{
+        channel_quota, default_mempool_drop_grace_blocks, sidecar_task, wait_for_critical_task_exit,
+    };
     use crate::indexer::indexer_critical_task;
     use commonware_cryptography::Signer as _;
     use commonware_cryptography_curve25519::signing::SigningKey;
@@ -532,6 +590,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sidecar_task_resumes_a_panic() {
+        let task = sidecar_task(tokio::runtime::Handle::current(), async {
+            panic!("sidecar task failed");
+        });
+        let error = tokio::spawn(task)
+            .await
+            .expect_err("the sidecar panic must reach its critical task");
+        assert!(error.is_panic());
+    }
+
+    #[tokio::test]
+    async fn dropped_sidecar_task_aborts_its_task() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut task = sidecar_task(tokio::runtime::Handle::current(), async move {
+            let _alive = alive_tx;
+            let _ = started_tx.send(());
+            pending::<()>().await;
+        });
+
+        // The task starts only once its critical future is polled.
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        started_rx.await.expect("sidecar task starts");
+        drop(task);
+        assert!(
+            alive_rx.await.is_err(),
+            "dropping the critical future aborts the task"
+        );
+    }
+
+    #[tokio::test]
     async fn completed_setup_task_is_not_a_runtime_exit_condition() {
         let setup_task = tokio::spawn(async {});
         setup_task.await.expect("setup task should complete");
@@ -557,14 +646,17 @@ mod tests {
     fn indexer_critical_task_exit_fails_the_runtime() {
         for exiting in 0..2 {
             commonware_runtime::tokio::Runner::default().start(|context| async move {
-                let task = |index: usize| {
-                    context.child("critical").spawn(move |_| async move {
-                        if index != exiting {
-                            pending::<()>().await;
-                        }
-                    })
-                };
-                let indexer_task = indexer_critical_task(task(0), task(1));
+                let cert_task = tokio::spawn(async move {
+                    if exiting != 0 {
+                        pending::<()>().await;
+                    }
+                });
+                let finalized_task = context.child("critical").spawn(move |_| async move {
+                    if exiting != 1 {
+                        pending::<()>().await;
+                    }
+                });
+                let indexer_task = indexer_critical_task(cert_task, finalized_task);
 
                 let runtime = tokio::spawn(wait_for_critical_task_exit(
                     None,

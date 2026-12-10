@@ -13,7 +13,7 @@ use commonware_codec::EncodeSize;
 use commonware_consensus::marshal::Update;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
-use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
+use commonware_runtime::{ContextCell, Handle, Spawner, reschedule, spawn_cell};
 use commonware_utils::{Acknowledgement, channel::fallible::OneshotExt};
 use constantinople_primitives::{LazySignedTransaction, PublicKeyCache, VerifiedTransaction};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::warn;
 
 const MAX_STATUS_ENTRIES: usize = 1_000_000;
+
+/// Messages the event loop handles before it yields to the runtime.
+const MESSAGES_PER_YIELD: usize = 128;
 
 /// Shared cell that lets the mempool answer account lookups once the
 /// validator's state database is attached. The cell is populated after engine
@@ -636,7 +639,7 @@ fn can_admit_submission(
 ///
 /// Create via [`Actor::new`], which consumes the receiver half of a mailbox
 /// created by [`Mailbox::channel`](super::Mailbox::channel). Call
-/// [`Actor::start`] to spawn the event loop and HTTP server on the runtime.
+/// [`Actor::start`] to spawn the event loop and its HTTP server.
 pub struct Actor<E, C, P, H, St>
 where
     E: Spawner,
@@ -659,9 +662,18 @@ where
     account_reader: AccountReaderCell,
 }
 
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl<E, C, P, H, St> Actor<E, C, P, H, St>
 where
-    E: Spawner + Metrics,
+    E: Spawner,
     C: Digest,
     P: PublicKey,
     H: Hasher,
@@ -702,13 +714,19 @@ where
         }
     }
 
-    /// Spawns the actor event loop and HTTP server on the runtime.
-    ///
-    pub fn start(mut self, listener: tokio::net::TcpListener) -> Handle<()> {
-        spawn_cell!(self.context, self.run(listener))
+    /// Spawns the actor event loop on its context, and the HTTP server for
+    /// `listener` on `server`, which must be the tokio runtime that owns
+    /// `listener`. The server stops when the event loop does, and its panic
+    /// fails the event loop.
+    pub fn start(
+        mut self,
+        listener: tokio::net::TcpListener,
+        server: tokio::runtime::Handle,
+    ) -> Handle<()> {
+        spawn_cell!(self.context, self.run(listener, server))
     }
 
-    async fn run(self, listener: tokio::net::TcpListener) {
+    async fn run(self, listener: tokio::net::TcpListener, server: tokio::runtime::Handle) {
         let Self {
             context,
             mailbox,
@@ -734,9 +752,20 @@ where
             ingress_permits: Arc::new(Semaphore::new(http::MAX_CONCURRENT_INGRESS)),
         });
         let app = http::router::<C, P, H, St>(app_state);
-        let _http_handle = context.as_present().child("http").spawn(|_| async {
+        let server = AbortOnDrop(server.spawn(async {
             let _ = axum::serve(listener, app).await;
-        });
+        }));
+        let _http = context
+            .as_present()
+            .child("http")
+            .spawn(move |_| async move {
+                let mut server = server;
+                if let Err(error) = (&mut server.0).await
+                    && error.is_panic()
+                {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+            });
 
         let mut proposed: VecDeque<ProposedBatch<H::Digest>> = VecDeque::new();
         let mut statuses: AHashMap<Arc<str>, StoredBatchStatus<H::Digest>> = AHashMap::new();
@@ -748,7 +777,14 @@ where
             AHashMap::new();
         let mut known_digests: AHashSet<H::Digest> = AHashSet::new();
 
+        let mut handled = 0usize;
         while let Some(message) = rx.recv().await {
+            // Outside a tokio runtime no task budget makes a ready mailbox
+            // yield, so yield here to let other tasks on this worker run.
+            handled += 1;
+            if handled.is_multiple_of(MESSAGES_PER_YIELD) {
+                reschedule().await;
+            }
             match message {
                 Message::Submit {
                     lane,
@@ -937,8 +973,11 @@ mod tests {
     #[should_panic(expected = "pool must leave capacity for background submissions")]
     fn background_requires_capacity_beyond_foreground_reserve() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
-            let (mailbox, receiver) =
-                Mailbox::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::channel(1);
+            let (mailbox, receiver) = Mailbox::<
+                sha256::Digest,
+                ed25519::VerifyingKey,
+                sha256::Sha256,
+            >::channel(1, tokio::runtime::Handle::current());
             let config = Config {
                 max_pool_bytes: 1_000,
                 max_propose_bytes: 1_000,
@@ -1375,7 +1414,7 @@ mod tests {
             let digests: Vec<_> = transactions.iter().map(|tx| *tx.message_digest()).collect();
             let max_propose_bytes = total_bytes_for(&transactions[..1]);
             let (sender, rx) = mpsc::channel(8);
-            let mailbox = Mailbox::new(sender.clone());
+            let mailbox = Mailbox::new(sender.clone(), tokio::runtime::Handle::current());
             let public_key_cache = PublicKeyCache::new(context.child("cache"), NZUsize!(16));
             let actor = Actor::<_, sha256::Digest, ed25519::VerifyingKey, sha256::Sha256, _>::new(
                 context,
@@ -1392,7 +1431,7 @@ mod tests {
                 Arc::new(OnceLock::new()),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let _handle = actor.start(listener);
+            let _handle = actor.start(listener, tokio::runtime::Handle::current());
 
             let result = mailbox
                 .try_submit(

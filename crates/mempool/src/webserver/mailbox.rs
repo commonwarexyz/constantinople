@@ -7,9 +7,12 @@ use commonware_consensus::{Reporter, marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_utils::channel::fallible::AsyncFallibleExt;
 use constantinople_primitives::{Header, LazySignedTransaction, SealedBlock, VerifiedTransaction};
-use tokio::sync::{
-    mpsc::{self, error::TrySendError},
-    oneshot,
+use tokio::{
+    runtime,
+    sync::{
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
 };
 
 /// Opaque receiver handle produced by [`Mailbox::channel`] and consumed by
@@ -69,6 +72,8 @@ where
     H: Hasher,
 {
     sender: mpsc::Sender<Message<C, P, H>>,
+    /// Runs the sends of reports that find the channel full.
+    runtime: runtime::Handle,
 }
 
 impl<C, P, H> Clone for Mailbox<C, P, H>
@@ -80,6 +85,7 @@ where
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            runtime: self.runtime.clone(),
         }
     }
 }
@@ -90,18 +96,22 @@ where
     P: PublicKey,
     H: Hasher,
 {
-    pub(super) const fn new(sender: mpsc::Sender<Message<C, P, H>>) -> Self {
-        Self { sender }
+    pub(super) const fn new(
+        sender: mpsc::Sender<Message<C, P, H>>,
+        runtime: runtime::Handle,
+    ) -> Self {
+        Self { sender, runtime }
     }
 
     /// Creates a new mailbox backed by a bounded channel of the given
     /// capacity, returning the mailbox handle and the receiver half.
+    /// Reports that find the channel full are sent from a task on `runtime`.
     ///
     /// Use this when the mailbox needs to exist before the [`Actor`](super::Actor)
     /// is constructed (e.g. to hand it to consensus as a transaction source).
-    pub fn channel(capacity: usize) -> (Self, ActorReceiver<C, P, H>) {
+    pub fn channel(capacity: usize, runtime: runtime::Handle) -> (Self, ActorReceiver<C, P, H>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (Self::new(tx), ActorReceiver { rx })
+        (Self::new(tx, runtime), ActorReceiver { rx })
     }
 
     /// Non-blocking batch submission for HTTP handlers.
@@ -213,7 +223,7 @@ where
             Ok(()) => Feedback::Ok,
             Err(TrySendError::Full(message)) => {
                 let sender = self.sender.clone();
-                tokio::spawn(async move {
+                self.runtime.spawn(async move {
                     let _ = sender.send(message).await;
                 });
                 Feedback::Backoff

@@ -44,8 +44,8 @@ Constantinople is a high-throughput account-model blockchain example built on to
 
 ## Demo
 
-Generate a local four-validator network with the indexer secondary, relayer,
-spammer, explorer indexer, and explorer:
+Validators require Linux 7.0 or newer. Generate a local four-validator network
+with the indexer secondary, relayer, spammer, explorer indexer, and explorer:
 
 ```sh
 cargo run --bin constantinople-deploy -- generate \

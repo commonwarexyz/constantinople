@@ -134,7 +134,8 @@ pub struct ValidatorConfig {
     pub secondary_validators: Vec<String>,
     /// Logging verbosity.
     pub log_level: String,
-    /// Tokio worker threads.
+    /// Worker threads of the io_uring runtime, and of the tokio runtime for
+    /// HTTP servers and Store clients.
     pub worker_threads: usize,
     /// Rayon threads for parallel verification.
     #[serde(default = "default_rayon_threads")]
@@ -250,7 +251,8 @@ pub struct LoadedConfig {
     pub startup: StartupModeConfig,
     /// Logging verbosity.
     pub log_level: String,
-    /// Tokio worker threads.
+    /// Worker threads of the io_uring runtime, and of the tokio runtime for
+    /// HTTP servers and Store clients.
     pub worker_threads: usize,
     /// Rayon threads for parallel verification.
     pub rayon_threads: usize,

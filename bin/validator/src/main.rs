@@ -6,6 +6,7 @@ mod indexer;
 mod relayer;
 mod run;
 mod state_reader;
+mod telemetry;
 
 use clap::Parser;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
