@@ -25,6 +25,7 @@ commonware-actor.workspace = true
 commonware-allocator.workspace = true
 commonware-p2p.workspace = true
 commonware-glue.workspace = true
+commonware-http = { workspace = true, features = ["tls"] }
 commonware-codec.workspace = true
 commonware-formatting.workspace = true
 commonware-utils.workspace = true
@@ -43,20 +44,27 @@ ahash.workspace = true
 axum.workspace = true
 clap = { workspace = true, features = ["derive", "std"] }
 bytes.workspace = true
-reqwest = { workspace = true, features = ["json"] }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["service"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["full"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
+tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 tracing.workspace = true
 serde_yaml.workspace = true
-tracing-subscriber.workspace = true
-tracing-opentelemetry.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["rt"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 tower = { workspace = true, features = ["util"] }
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "constantinople"

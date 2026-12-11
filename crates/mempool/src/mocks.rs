@@ -2,7 +2,7 @@
 
 use crate::TransactionSource;
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal::Update, types::Round};
+use commonware_consensus::{Reporter, simplex::marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_utils::Acknowledgement;
 use constantinople_primitives::{Header, LazySignedTransaction, VerifiedTransaction};

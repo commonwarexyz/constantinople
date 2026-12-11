@@ -2,8 +2,7 @@ use super::EngineApplication;
 use crate::block::{EngineBlock, EngineCommitment};
 use commonware_consensus::{
     Block as _, CertifiableBlock as _, Handoff, Heightable as _,
-    marshal::ancestry,
-    simplex::types::Context,
+    simplex::{marshal::ancestry, types::Context},
     types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{

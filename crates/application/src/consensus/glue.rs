@@ -4,7 +4,7 @@ use super::{
     Application, FinalizedArtifacts, FinalizedRange, db::Databases, genesis_block_with_parent,
     history::header_range_to_target,
 };
-use commonware_consensus::{Handoff, marshal::ancestry::Ancestry};
+use commonware_consensus::{Handoff, simplex::marshal::ancestry::Ancestry};
 use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme};
 use commonware_glue::stateful::{
     Application as CApplication, Finality, Input as CInput, Proposed, db::DatabaseSet,

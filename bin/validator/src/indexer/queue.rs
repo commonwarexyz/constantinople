@@ -10,7 +10,6 @@ use commonware_cryptography_curve25519::signing::VerifyingKey;
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Supervisor,
     buffer::paged::{self, CacheRef},
-    iouring::Context as RuntimeContext,
 };
 use commonware_storage::{
     Context as StorageContext,
@@ -36,18 +35,25 @@ const FINALIZED_QUEUE_PAGE_CACHE_PAGES: NonZeroUsize = NZUsize!(256);
 const FINALIZED_QUEUE_WRITE_BUFFER: NonZeroUsize = NZUsize!(64 * 1024);
 const CAPTURE_RECEIPT_KEY: U64 = U64::new(0);
 type CaptureMetadata<E> = Metadata<E, U64, LatestCaptureReceipt>;
-pub(super) type FinalizedQueue = queue::Queue<RuntimeContext, FinalizedQueueRecord>;
-pub(super) type FinalizedQueueReader = queue::Reader<RuntimeContext, FinalizedQueueRecord>;
+pub(super) type FinalizedQueue<E> = queue::Queue<E, FinalizedQueueRecord>;
+pub(super) type FinalizedQueueReader<E> = queue::Reader<E, FinalizedQueueRecord>;
 
 // Storage mutations take the queue by value. A failed or canceled mutation
 // drops it, which ends the reader so the consumer forces restart recovery.
-#[derive(Clone)]
-pub(super) struct FinalizedQueueWriter {
-    queue: Arc<Mutex<Option<FinalizedQueue>>>,
+pub(super) struct FinalizedQueueWriter<E: StorageContext> {
+    queue: Arc<Mutex<Option<FinalizedQueue<E>>>>,
 }
 
-impl FinalizedQueueWriter {
-    pub(super) fn new(queue: FinalizedQueue) -> Self {
+impl<E: StorageContext> Clone for FinalizedQueueWriter<E> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+impl<E: StorageContext> FinalizedQueueWriter<E> {
+    pub(super) fn new(queue: FinalizedQueue<E>) -> Self {
         Self {
             queue: Arc::new(Mutex::new(Some(queue))),
         }
@@ -170,7 +176,7 @@ impl Read for FinalizedQueueRecord {
     }
 }
 
-pub(super) struct FinalizedReceiptStore<E: StorageContext = RuntimeContext> {
+pub(super) struct FinalizedReceiptStore<E: StorageContext> {
     metadata: Mutex<Option<CaptureMetadata<E>>>,
 }
 
@@ -218,10 +224,10 @@ impl<E: StorageContext + Supervisor> FinalizedReceiptStore<E> {
     }
 }
 
-pub(super) async fn init_finalized_queue(
-    context: RuntimeContext,
+pub(super) async fn init_finalized_queue<E: StorageContext>(
+    context: E,
     partition_prefix: &str,
-) -> (FinalizedQueue, FinalizedQueueReader) {
+) -> (FinalizedQueue<E>, FinalizedQueueReader<E>) {
     let page_cache = CacheRef::new(FINALIZED_QUEUE_PAGE_SIZE, FINALIZED_QUEUE_PAGE_CACHE_PAGES);
     let config = queue::Config {
         partition: format!("{partition_prefix}-finalized-index-records"),
@@ -241,8 +247,8 @@ pub(super) async fn init_finalized_queue(
 ///
 /// Records are tiny, so a restart with a deep backlog recovers without
 /// touching a payload.
-pub(super) async fn scan_finalized_queue_records(
-    reader: &mut FinalizedQueueReader,
+pub(super) async fn scan_finalized_queue_records<E: StorageContext>(
+    reader: &mut FinalizedQueueReader<E>,
 ) -> Vec<(u64, FinalizedQueueRecord)> {
     let mut records: Vec<(u64, FinalizedQueueRecord)> = Vec::new();
     loop {
@@ -274,8 +280,8 @@ pub(super) async fn scan_finalized_queue_records(
 /// checksum. A blob without a record is left over from a crash between a payload
 /// sync and its record commit, or from a deletion that failed or never ran after
 /// its section pruned, and is removed here.
-pub(super) async fn sweep_finalized_payloads(
-    payloads: &FinalizedPayloads,
+pub(super) async fn sweep_finalized_payloads<E: StorageContext>(
+    payloads: &FinalizedPayloads<E>,
     records: &[(u64, FinalizedQueueRecord)],
 ) {
     let on_disk = payloads

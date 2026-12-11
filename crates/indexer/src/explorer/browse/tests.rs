@@ -18,8 +18,10 @@ use axum::{
 };
 use commonware_codec::Encode;
 use commonware_consensus::{
-    marshal::coding::types::coding_config_for_participants,
-    simplex::types::{Context as SimplexContext, Finalization, Finalize, Proposal},
+    simplex::{
+        marshal::coding::types::coding_config_for_participants,
+        types::{Context as SimplexContext, Finalization, Finalize, Proposal},
+    },
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{Committable as _, Digest as _, Digested, Signer as _};

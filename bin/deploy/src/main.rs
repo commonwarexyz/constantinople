@@ -120,7 +120,7 @@ pub(crate) struct GenerateArgs {
     /// Logging verbosity (e.g. info, debug, trace).
     #[arg(long, default_value = "info")]
     log_level: String,
-    /// Worker threads per validator for its io_uring and tokio runtimes.
+    /// Worker threads per validator for its io_uring runtime.
     #[arg(long, default_value_t = 2)]
     worker_threads: usize,
     /// Rayon threads per validator for parallel verification.
@@ -132,8 +132,12 @@ pub(crate) struct GenerateArgs {
     /// Override engine Rayon threads for the indexer secondary.
     #[arg(long)]
     indexer_rayon_threads: Option<NonZeroUsize>,
-    /// Rayon threads reserved for index publication.
-    #[arg(long, default_value_t = default_publisher_rayon_threads())]
+    /// Rayon threads reserved for index publication. At least two.
+    #[arg(
+        long,
+        default_value_t = default_publisher_rayon_threads(),
+        value_parser = parse_publisher_rayon_threads
+    )]
     indexer_publisher_rayon_threads: NonZeroUsize,
     /// Capacity of each node's decompressed secp256r1 (WebAuthn) public key cache.
     #[arg(long, default_value_t = DEFAULT_PUBLIC_KEY_CACHE_SIZE)]
@@ -420,6 +424,22 @@ fn parse_accounts_jitter(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
+/// Validators reject fewer indexer Rayon threads, since a one-thread pool
+/// runs every job on the calling runtime worker.
+const MIN_PUBLISHER_RAYON_THREADS: usize = 2;
+
+fn parse_publisher_rayon_threads(value: &str) -> Result<NonZeroUsize, String> {
+    let parsed = value
+        .parse::<NonZeroUsize>()
+        .map_err(|error| format!("invalid thread count: {error}"))?;
+    if parsed.get() < MIN_PUBLISHER_RAYON_THREADS {
+        return Err(format!(
+            "indexer publisher Rayon threads must be at least {MIN_PUBLISHER_RAYON_THREADS}"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn parse_sampling_rate(value: &str) -> Result<f64, String> {
     let parsed = value
         .parse::<f64>()
@@ -466,7 +486,7 @@ pub(crate) struct ValidatorConfig {
     secondary_validators: Vec<String>,
     /// Logging verbosity.
     log_level: String,
-    /// Worker threads of the io_uring and tokio runtimes.
+    /// Worker threads of the io_uring runtime.
     worker_threads: usize,
     /// Rayon threads for parallel verification.
     rayon_threads: usize,
@@ -630,7 +650,7 @@ const fn default_spammer_rayon_threads() -> usize {
 }
 
 const fn default_publisher_rayon_threads() -> NonZeroUsize {
-    NZUsize!(2)
+    NZUsize!(MIN_PUBLISHER_RAYON_THREADS)
 }
 
 fn main() -> ExitCode {
@@ -1498,6 +1518,34 @@ mod tests {
         };
 
         super::validate_generate_args(&generate);
+    }
+
+    #[test]
+    fn indexer_publisher_rayon_threads_must_be_at_least_two() {
+        let parse = |threads: &str| {
+            Cli::try_parse_from([
+                "constantinople-deploy",
+                "generate",
+                "--validators",
+                "4",
+                "--output-dir",
+                "out",
+                "--indexer-publisher-rayon-threads",
+                threads,
+                "local",
+            ])
+        };
+        for threads in ["0", "1"] {
+            let error = parse(threads)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {threads} indexer publisher threads"));
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        }
+        let cli = parse("2").expect("two threads parse");
+        let Command::Generate(generate) = cli.command else {
+            panic!("generate command")
+        };
+        assert_eq!(generate.indexer_publisher_rayon_threads.get(), 2);
     }
 
     fn proposal_args(validators: u32, budget: usize) -> super::GenerateArgs {

@@ -5,8 +5,8 @@
 //!
 //! # Architecture
 //!
-//! - **HTTP handlers** (axum) run on tokio worker threads, decoding and
-//!   verifying transactions in parallel.
+//! - **HTTP handlers** (an axum router served by `commonware_http`) run as
+//!   runtime tasks and verify transactions on the strategy's pool.
 //! - **Actor** owns byte-bounded foreground and background FIFO pools and processes submit,
 //!   propose, and report messages from a single channel.
 //! - **Mailbox** is the cloneable handle that implements
@@ -17,6 +17,8 @@ use derive_more::Display;
 
 mod account_reader;
 pub use account_reader::{AccountReader, AccountsUnavailable};
+
+pub mod admission;
 
 mod actor;
 pub use actor::{Actor, Config, TxStatus};
@@ -44,17 +46,11 @@ pub enum SubmitError {
     InternalServerError,
     /// HTTP transport error.
     #[display("http error: {_0}")]
-    Http(reqwest::Error),
+    Http(Box<dyn std::error::Error + Send + Sync>),
     /// Failed to parse the response body.
     #[display("invalid response: {_0}")]
     InvalidResponse(serde_json::Error),
     /// The server returned an unexpected status code.
     #[display("unexpected status {_0}")]
     Unexpected(u16),
-}
-
-impl From<reqwest::Error> for SubmitError {
-    fn from(error: reqwest::Error) -> Self {
-        Self::Http(error)
-    }
 }

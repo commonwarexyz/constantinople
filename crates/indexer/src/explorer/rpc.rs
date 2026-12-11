@@ -44,7 +44,9 @@ impl proto::ExplorerService for Service {
         _ctx: RequestContext,
         request: ServiceRequest<'_, proto::GetAccountRequest>,
     ) -> ServiceResult<proto::ProofBundle> {
-        connectrpc::Response::ok(account(&self.explorer, request.to_owned_message()).await?)
+        connectrpc::Response::ok(
+            Box::pin(account(&self.explorer, request.to_owned_message())).await?,
+        )
     }
 
     async fn get_block(

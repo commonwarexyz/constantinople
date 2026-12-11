@@ -5,15 +5,20 @@
 //! consensus layer via the [`Mailbox`].
 
 use super::{
-    AccountReader, ActorReceiver, Mailbox, http,
+    AccountReader, ActorReceiver, Mailbox,
+    admission::BodyBudget,
+    http,
     mailbox::{Message, SubmissionLane},
 };
 use ahash::{AHashMap, AHashSet};
 use commonware_codec::EncodeSize;
-use commonware_consensus::marshal::Update;
+use commonware_consensus::simplex::marshal::Update;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
-use commonware_runtime::{ContextCell, Handle, Spawner, reschedule, spawn_cell};
+use commonware_runtime::{
+    ContextCell, Handle, Listener, Metrics, MonotonicClock, RecvSome, Shutdown, Spawner,
+    reschedule, spawn_cell,
+};
 use commonware_utils::{Acknowledgement, channel::fallible::OneshotExt};
 use constantinople_primitives::{LazySignedTransaction, PublicKeyCache, VerifiedTransaction};
 use serde::{Deserialize, Serialize};
@@ -30,6 +35,10 @@ const MAX_STATUS_ENTRIES: usize = 1_000_000;
 
 /// Messages the event loop handles before it yields to the runtime.
 const MESSAGES_PER_YIELD: usize = 128;
+
+/// Most callers that wait on one pending batch at once. Waiters whose callers
+/// left, such as requests that timed out, do not count.
+const MAX_WAITERS_PER_BATCH: usize = 64;
 
 /// Shared cell that lets the mempool answer account lookups once the
 /// validator's state database is attached. The cell is populated after engine
@@ -310,6 +319,19 @@ fn remember_status<D>(
         expired.push(expired_batch_id);
     }
     expired
+}
+
+/// Registers `waiter` for a pending batch after dropping waiters whose
+/// callers left. Drops `waiter` instead when the batch already has
+/// [`MAX_WAITERS_PER_BATCH`] live waiters.
+fn register_waiter(
+    waiters: &mut Vec<oneshot::Sender<TxStatus>>,
+    waiter: oneshot::Sender<TxStatus>,
+) {
+    waiters.retain(|waiter| !waiter.is_closed());
+    if waiters.len() < MAX_WAITERS_PER_BATCH {
+        waiters.push(waiter);
+    }
 }
 
 fn send_pending_waiters<D>(
@@ -662,15 +684,6 @@ where
     account_reader: AccountReaderCell,
 }
 
-/// Aborts a task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 impl<E, C, P, H, St> Actor<E, C, P, H, St>
 where
     E: Spawner,
@@ -715,18 +728,25 @@ where
     }
 
     /// Spawns the actor event loop on its context, and the HTTP server for
-    /// `listener` on `server`, which must be the tokio runtime that owns
-    /// `listener`. The server stops when the event loop does, and its panic
-    /// fails the event loop.
-    pub fn start(
-        mut self,
-        listener: tokio::net::TcpListener,
-        server: tokio::runtime::Handle,
-    ) -> Handle<()> {
-        spawn_cell!(self.context, self.run(listener, server))
+    /// `listener` as a child of the event loop. The server stops when the
+    /// event loop does, and a server failure panics.
+    pub fn start<L>(mut self, listener: L) -> Handle<()>
+    where
+        E: Metrics + MonotonicClock,
+        L: Listener,
+        L::Sink: Shutdown,
+        L::Stream: RecvSome,
+    {
+        spawn_cell!(self.context, self.run(listener))
     }
 
-    async fn run(self, listener: tokio::net::TcpListener, server: tokio::runtime::Handle) {
+    async fn run<L>(self, listener: L)
+    where
+        E: Metrics + MonotonicClock,
+        L: Listener,
+        L::Sink: Shutdown,
+        L::Stream: RecvSome,
+    {
         let Self {
             context,
             mailbox,
@@ -750,22 +770,13 @@ where
             public_key_cache,
             account_reader,
             ingress_permits: Arc::new(Semaphore::new(http::MAX_CONCURRENT_INGRESS)),
+            body_budget: BodyBudget::for_max_request(http::max_request_bytes(max_propose_bytes)),
         });
         let app = http::router::<C, P, H, St>(app_state);
-        let server = AbortOnDrop(server.spawn(async {
-            let _ = axum::serve(listener, app).await;
-        }));
         let _http = context
             .as_present()
             .child("http")
-            .spawn(move |_| async move {
-                let mut server = server;
-                if let Err(error) = (&mut server.0).await
-                    && error.is_panic()
-                {
-                    std::panic::resume_unwind(error.into_panic());
-                }
-            });
+            .spawn(move |context| http::serve(context, listener, app));
 
         let mut proposed: VecDeque<ProposedBatch<H::Digest>> = VecDeque::new();
         let mut statuses: AHashMap<Arc<str>, StoredBatchStatus<H::Digest>> = AHashMap::new();
@@ -803,7 +814,10 @@ where
                             if let Some(status) = tx_status_from_batch(status) {
                                 let _ = result.send(status);
                             } else {
-                                pending_waiters.entry(batch_id).or_default().push(result);
+                                register_waiter(
+                                    pending_waiters.entry(batch_id).or_default(),
+                                    result,
+                                );
                             }
                         }
                         continue;
@@ -846,10 +860,10 @@ where
                         &mut pending_waiters,
                     );
                     if let Some(result) = result {
-                        pending_waiters
-                            .entry(Arc::clone(&batch_id))
-                            .or_default()
-                            .push(result);
+                        register_waiter(
+                            pending_waiters.entry(Arc::clone(&batch_id)).or_default(),
+                            result,
+                        );
                     }
                     if let Some(ingest_result) = ingest_result {
                         let _ = ingest_result.send(IngestStatus::Accepted);
@@ -944,10 +958,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, PoolEntry,
-        PoolLane, ProposedBatch, StoredBatchStatus, SubmissionLane, TxStatus,
-        batch_status_from_outcomes, can_admit_submission, ingest_status_from_batch, new_entry,
-        pop_lane_proposal, pop_proposal, resolve_proposed_batches, status_for_finalized_block,
+        super::mailbox::Overflow, Actor, ActorReceiver, Config, DigestOutcome, IngestStatus,
+        MAX_WAITERS_PER_BATCH, Mailbox, Message, PoolEntry, PoolLane, ProposedBatch,
+        StoredBatchStatus, SubmissionLane, TxStatus, batch_status_from_outcomes,
+        can_admit_submission, ingest_status_from_batch, new_entry, pop_lane_proposal, pop_proposal,
+        register_waiter, resolve_proposed_batches, status_for_finalized_block,
     };
     use ahash::{AHashMap, AHashSet};
     use commonware_codec::EncodeSize as _;
@@ -955,7 +970,7 @@ mod tests {
     use commonware_cryptography_curve25519::signing as ed25519;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, Supervisor as _};
+    use commonware_runtime::{Network as _, Runner as _, Supervisor as _};
     use commonware_utils::NZUsize;
     use constantinople_primitives::{
         LazySignedTransaction, PublicKeyCache, TRANSACTION_NAMESPACE, Transaction,
@@ -972,12 +987,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "pool must leave capacity for background submissions")]
     fn background_requires_capacity_beyond_foreground_reserve() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let (mailbox, receiver) = Mailbox::<
                 sha256::Digest,
                 ed25519::VerifyingKey,
                 sha256::Sha256,
-            >::channel(1, tokio::runtime::Handle::current());
+            >::channel(1, context.child("mailbox"));
             let config = Config {
                 max_pool_bytes: 1_000,
                 max_propose_bytes: 1_000,
@@ -998,6 +1013,31 @@ mod tests {
                 Arc::new(OnceLock::new()),
             );
         });
+    }
+
+    #[test]
+    fn closed_waiters_are_pruned_and_live_waiters_bounded() {
+        let mut waiters = Vec::new();
+
+        // Callers that time out and retry leave closed waiters behind.
+        for _ in 0..(3 * MAX_WAITERS_PER_BATCH) {
+            let (waiter, receiver) = oneshot::channel();
+            register_waiter(&mut waiters, waiter);
+            drop(receiver);
+        }
+        assert!(waiters.len() <= 1);
+
+        // Live waiters are kept up to the bound.
+        let receivers: Vec<_> = (0..(MAX_WAITERS_PER_BATCH + 1))
+            .map(|_| {
+                let (waiter, receiver) = oneshot::channel();
+                register_waiter(&mut waiters, waiter);
+                receiver
+            })
+            .collect();
+        assert_eq!(waiters.len(), MAX_WAITERS_PER_BATCH);
+        assert!(waiters.iter().all(|waiter| !waiter.is_closed()));
+        drop(receivers);
     }
 
     #[test]
@@ -1409,13 +1449,14 @@ mod tests {
 
     #[test]
     fn actor_drops_oversized_batches_without_retaining_digests() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let transactions = signed_transactions(1, 2);
             let digests: Vec<_> = transactions.iter().map(|tx| *tx.message_digest()).collect();
             let max_propose_bytes = total_bytes_for(&transactions[..1]);
             let (sender, rx) = mpsc::channel(8);
-            let mailbox = Mailbox::new(sender.clone(), tokio::runtime::Handle::current());
+            let mailbox = Mailbox::new(sender.clone(), Overflow::new(context.child("mailbox")));
             let public_key_cache = PublicKeyCache::new(context.child("cache"), NZUsize!(16));
+            let listener_context = context.child("listener");
             let actor = Actor::<_, sha256::Digest, ed25519::VerifyingKey, sha256::Sha256, _>::new(
                 context,
                 Config {
@@ -1430,8 +1471,11 @@ mod tests {
                 ActorReceiver { rx },
                 Arc::new(OnceLock::new()),
             );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let _handle = actor.start(listener, tokio::runtime::Handle::current());
+            let listener = listener_context
+                .bind("127.0.0.1:8080".parse().unwrap())
+                .await
+                .unwrap();
+            let _handle = actor.start(listener);
 
             let result = mailbox
                 .try_submit(
