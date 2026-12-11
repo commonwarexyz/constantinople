@@ -11,11 +11,12 @@ use crate::{config::IndexerConfig, run::CriticalTask};
 use budget::{FINALIZED_UPLOAD_AMPLIFICATION, FINALIZED_UPLOAD_BUDGET_QUANTUM_BYTES, UploadBudget};
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256::Sha256};
 use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_macros::select;
 use commonware_parallel::Rayon;
 use commonware_runtime::{
-    Clock as _, Handle, Spawner as _, Strategizer as _, Supervisor as _,
-    iouring::Context as RuntimeContext,
+    Handle, Listener, MonotonicClock, Network, RecvSome, Resolver, Shutdown, Spawner, Strategizer,
 };
+use commonware_storage::Context as StorageContext;
 use constantinople_application::consensus::FinalizedHookFn;
 use constantinople_engine::{
     ThresholdScheme,
@@ -59,29 +60,36 @@ type EngineCertReporter =
 type EnginePublisher = Publisher<Sha256, VerifyingKey>;
 type EngineQueuedUpload = QueuedFinalizedUpload<Sha256, VerifyingKey, MinSig>;
 type EngineCapturedUpload = CapturedFinalizedUpload<Sha256, VerifyingKey, MinSig>;
-type FinalizedPayloads = PayloadStore<RuntimeContext>;
+type FinalizedPayloads<E> = PayloadStore<E>;
 type EngineFinalizationReader = FinalizationReader<Sha256, VerifyingKey, MinSig>;
 type ValidatorFinalizedHook =
     FinalizedHookFn<EngineCommitment<Sha256, VerifyingKey>, Sha256, VerifyingKey>;
 
+/// Runtime services the indexer uses: storage for its queue and payloads, the
+/// network for its Store clients, timers, tasks and a Rayon pool.
+pub(crate) trait IndexerContext:
+    StorageContext
+    + Spawner
+    + Strategizer
+    + MonotonicClock
+    + Resolver
+    + Network<Listener: Listener<Sink: Shutdown, Stream: RecvSome>>
+{
+}
+
+impl<T> IndexerContext for T where
+    T: StorageContext
+        + Spawner
+        + Strategizer
+        + MonotonicClock
+        + Resolver
+        + Network<Listener: Listener<Sink: Shutdown, Stream: RecvSome>>
+{
+}
+
 /// Saturating conversion for gauge increments and decrements.
 fn metric_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// Runs CPU work on the sidecar's blocking pool, resuming its panic.
-async fn run_blocking<T>(
-    sidecar: &tokio::runtime::Handle,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T
-where
-    T: Send + 'static,
-{
-    match sidecar.spawn_blocking(work).await {
-        Ok(value) => value,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => panic!("sidecar blocking task failed. {error}"),
-    }
 }
 
 /// Bundle of indexer state that needs to outlive engine startup.
@@ -108,10 +116,9 @@ fn validate_capture_progress(captured_height: u64, processed_height: u64) {
 }
 
 /// Connects the indexer publisher once and shares it across uploads.
-struct LazyPublisher {
-    context: RuntimeContext,
-    /// Runs the connection, the publisher's worker and its Store requests.
-    sidecar: tokio::runtime::Handle,
+struct LazyPublisher<E: IndexerContext> {
+    /// Parent of each connection: its Store client, connections and worker.
+    context: E,
     store_url: String,
     api_key: Option<String>,
     buffer: usize,
@@ -121,10 +128,9 @@ struct LazyPublisher {
     publisher: Mutex<Option<Arc<EnginePublisher>>>,
 }
 
-impl LazyPublisher {
+impl<E: IndexerContext> LazyPublisher<E> {
     fn new(
-        context: RuntimeContext,
-        sidecar: tokio::runtime::Handle,
+        context: E,
         store_url: String,
         api_key: Option<String>,
         buffer: usize,
@@ -135,7 +141,6 @@ impl LazyPublisher {
         let metrics = PublisherMetrics::new(&context);
         Self {
             context,
-            sidecar,
             store_url,
             api_key,
             buffer,
@@ -154,42 +159,19 @@ impl LazyPublisher {
             return publisher.clone();
         }
         loop {
-            let store_url = self.store_url.clone();
-            let api_key = self.api_key.clone();
-            let buffer = self.buffer;
-            let metrics = self.metrics.clone();
-            let strategy = self.strategy.clone();
-            let require_fresh = self.require_fresh;
-            let connect = self.sidecar.spawn(
-                async move {
-                    EnginePublisher::connect(
-                        &store_url,
-                        api_key.as_deref(),
-                        buffer,
-                        metrics,
-                        strategy,
-                        require_fresh,
-                    )
-                    .await
-                }
-                .in_current_span(),
-            );
-            let connect = connect.await.unwrap_or_else(|error| {
-                panic!("indexer publisher connection task failed. {error}")
-            });
+            let connect = EnginePublisher::connect(
+                self.context.child("connection"),
+                &self.store_url,
+                self.api_key.as_deref(),
+                self.buffer,
+                self.metrics.clone(),
+                self.strategy.clone(),
+                self.require_fresh,
+            )
+            .await;
             match connect {
-                Ok((publisher, worker)) => {
-                    // The sidecar keeps a panicking task to itself. Resuming the
-                    // worker's panic here fails the validator as a runtime task would.
-                    self.context
-                        .child("publisher_worker")
-                        .spawn(move |_| async move {
-                            if let Err(error) = worker.await
-                                && error.is_panic()
-                            {
-                                std::panic::resume_unwind(error.into_panic());
-                            }
-                        });
+                // The worker is a runtime task, so its panic fails the validator.
+                Ok((publisher, _worker)) => {
                     let publisher = Arc::new(publisher);
                     *slot = Some(publisher.clone());
                     return publisher;
@@ -209,16 +191,15 @@ impl LazyPublisher {
     }
 }
 
-// A panic in the finalized index uploader already fails the runtime. The
-// Simplex uploader runs on the sidecar, which keeps its panic, so this fails the
-// runtime when either task panics, returns or is aborted, any of which would
-// otherwise stop indexing without a restart.
+// A panic in either uploader already fails the runtime. This also fails it
+// when either task returns or is aborted, which would otherwise stop indexing
+// without a restart.
 pub(crate) fn indexer_critical_task(
-    cert_join: tokio::task::JoinHandle<()>,
+    cert_join: Handle<()>,
     finalized_join: Handle<()>,
 ) -> CriticalTask {
     Box::pin(async move {
-        let (task, result) = tokio::select! {
+        let (task, result) = select! {
             result = cert_join => (
                 "Simplex certificate uploader",
                 result.map_err(|error| error.to_string()),
@@ -237,11 +218,10 @@ pub(crate) fn indexer_critical_task(
 
 /// Build the indexer wiring iff the secondary validator opted in.
 ///
-/// Store clients and their workers run on `sidecar`. Queue storage and
-/// upload scheduling run on `context`.
-pub(crate) async fn maybe_build_indexer(
-    context: RuntimeContext,
-    sidecar: tokio::runtime::Handle,
+/// Store clients, their workers, queue storage and upload scheduling run on
+/// `context`, and CPU work on the indexer's own Rayon pool.
+pub(crate) async fn maybe_build_indexer<E: IndexerContext>(
+    context: E,
     is_primary: bool,
     indexer: Option<IndexerConfig>,
     partition_prefix: &str,
@@ -280,9 +260,13 @@ pub(crate) async fn maybe_build_indexer(
     );
     let upload_metrics = FinalizedUploadMetrics::new(&context.child("finalized_upload"));
     let capture_metrics = FinalizedCaptureMetrics::new(&context.child("finalized_capture"));
+
+    // Capture, payload decoding and upload preparation are CPU work, so they
+    // run on the indexer's own pool rather than on runtime workers.
+    let strategy = context.strategy(cfg.publisher_rayon_threads);
     let (cert_reporter, cert_join) = EngineCertReporter::connect(
-        &context.child("simplex_upload"),
-        &sidecar,
+        context.child("simplex_upload"),
+        strategy.clone(),
         &cfg.store_url,
         cfg.api_key.as_deref(),
         max_active_uploads,
@@ -308,14 +292,12 @@ pub(crate) async fn maybe_build_indexer(
     // nothing was ever captured. That validation completes before the engine
     // can deliver a block to capture.
     let require_fresh = receipt.is_none();
-    let strategy = context.strategy(cfg.publisher_rayon_threads);
     let publisher = Arc::new(LazyPublisher::new(
         context.child("publisher"),
-        sidecar.clone(),
         cfg.store_url,
         cfg.api_key,
         max_active_uploads,
-        strategy,
+        strategy.clone(),
         require_fresh,
     ));
     if require_fresh {
@@ -329,7 +311,7 @@ pub(crate) async fn maybe_build_indexer(
     let finalizations = Arc::new(OnceLock::new());
     let traces = CaptureTraces::default();
     let finalized_producer = FinalizedUploadProducer {
-        sidecar: sidecar.clone(),
+        strategy: strategy.clone(),
         writer: queue_writer.clone(),
         payloads: payloads.clone(),
         receipt: Arc::new(Mutex::new(receipt)),
@@ -338,7 +320,7 @@ pub(crate) async fn maybe_build_indexer(
         traces: traces.clone(),
     };
     let consumer = FinalizedUploadConsumer {
-        sidecar,
+        strategy,
         publisher,
         cert_reporter,
         writer: queue_writer,
@@ -361,7 +343,9 @@ pub(crate) async fn maybe_build_indexer(
     }))
 }
 
-fn indexer_finalized_hook(finalized_producer: FinalizedUploadProducer) -> ValidatorFinalizedHook {
+fn indexer_finalized_hook<E: StorageContext>(
+    finalized_producer: FinalizedUploadProducer<E>,
+) -> ValidatorFinalizedHook {
     Arc::new(move |block, artifacts| {
         let height = block.header.height;
         let trace = block_span(height, "finalization");
@@ -388,15 +372,6 @@ mod tests {
     use commonware_utils::NZUsize;
     use std::time::Duration;
 
-    /// A tokio runtime for the indexer's Store clients.
-    fn sidecar() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("sidecar runtime builds")
-    }
-
     #[test]
     fn startup_allows_fresh_capture_and_acknowledgement_replay() {
         validate_capture_progress(0, 0);
@@ -422,8 +397,7 @@ mod tests {
 
     #[test]
     fn only_fresh_startup_waits_for_the_publisher_connection() {
-        let sidecar = sidecar();
-        commonware_runtime::iouring::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let indexer = IndexerConfig {
                 store_url: "http://127.0.0.1:1".to_string(),
                 api_key: None,
@@ -438,7 +412,6 @@ mod tests {
                     Duration::from_millis(500),
                     Box::pin(maybe_build_indexer(
                         context.child("fresh"),
-                        sidecar.handle().clone(),
                         false,
                         Some(indexer.clone()),
                         "fresh",
@@ -456,7 +429,6 @@ mod tests {
                     Duration::from_secs(2),
                     Box::pin(maybe_build_indexer(
                         context.child("restart"),
-                        sidecar.handle().clone(),
                         false,
                         Some(indexer),
                         "restart",
@@ -471,8 +443,7 @@ mod tests {
 
     #[test]
     fn invalid_indexer_url_fails_secondary_startup() {
-        let sidecar = sidecar();
-        commonware_runtime::iouring::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let indexer = IndexerConfig {
                 store_url: "http://invalid host".to_string(),
                 api_key: None,
@@ -485,7 +456,6 @@ mod tests {
                     Duration::from_secs(2),
                     Box::pin(maybe_build_indexer(
                         context.child("indexer"),
-                        sidecar.handle().clone(),
                         false,
                         Some(indexer),
                         "test",
@@ -502,8 +472,7 @@ mod tests {
 
     #[test]
     fn invalid_indexer_api_key_fails_secondary_startup() {
-        let sidecar = sidecar();
-        commonware_runtime::iouring::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let indexer = IndexerConfig {
                 store_url: "http://127.0.0.1:1".to_string(),
                 api_key: Some("invalid\nkey".to_string()),
@@ -516,7 +485,6 @@ mod tests {
                     Duration::from_secs(2),
                     Box::pin(maybe_build_indexer(
                         context.child("indexer"),
-                        sidecar.handle().clone(),
                         false,
                         Some(indexer),
                         "test",

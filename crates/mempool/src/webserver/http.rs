@@ -3,28 +3,38 @@
 use super::{
     Mailbox,
     actor::{AccountReaderCell, IngestStatus},
+    admission::{BodyBudget, BodyPermit, admit_body},
     mailbox::SubmissionLane,
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{Method, StatusCode, header::CONTENT_TYPE},
+    middleware::from_fn_with_state,
     routing::{get, post},
 };
 use commonware_codec::{Copying, Decode, DecodeExt, EncodeSize, FixedSize, RangeCfg};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_formatting::from_hex;
+use commonware_http::server;
 use commonware_parallel::Strategy;
-use commonware_runtime::telemetry::traces::TracedExt as _;
+use commonware_runtime::{
+    Listener, Metrics, MonotonicClock, RecvSome, Shutdown, Spawner,
+    telemetry::traces::TracedExt as _,
+};
 use commonware_utils::sys_rng;
 use constantinople_primitives::{
     Account, Nonce, PublicKeyCache, SignedTransaction, TransactionPublicKey, TransactionSignature,
     VerifiedTransaction, verify_transactions,
 };
+use hyper_util::service::TowerToHyperService;
 use std::{fmt::Display, sync::Arc};
 use tokio::sync::{Semaphore, oneshot};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::{
+    catch_panic::CatchPanicLayer,
+    cors::{Any, CorsLayer},
+};
 use tracing::info_span;
 
 /// Maximum bytes needed to encode the batch-length prefix.
@@ -54,6 +64,32 @@ const MIN_U64_VARINT_BYTES: usize = 1;
 /// cannot release it while the job runs.
 pub(super) const MAX_CONCURRENT_INGRESS: usize = 1;
 
+/// Maximum open HTTP connections. A blocking submission holds its connection
+/// until its batch resolves, so this bounds concurrent waiting submitters.
+const MAX_CONNECTIONS: usize = 1024;
+
+/// Serves `router` on `listener` until the runtime stops.
+///
+/// # Panics
+///
+/// Panics if the server fails, so the validator stops rather than running
+/// without its mempool API.
+pub(super) async fn serve<E, L>(context: E, listener: L, router: Router)
+where
+    E: Spawner + Metrics + MonotonicClock,
+    L: Listener,
+    L::Sink: Shutdown,
+    L::Stream: RecvSome,
+{
+    let config = server::Config {
+        max_connections: MAX_CONNECTIONS,
+        ..server::Config::default()
+    };
+    server::serve(context, listener, config, TowerToHyperService::new(router))
+        .await
+        .expect("mempool HTTP server failed");
+}
+
 /// Shared state for HTTP handlers.
 pub(super) struct AppState<C, P, H, St>
 where
@@ -69,6 +105,8 @@ where
     pub public_key_cache: PublicKeyCache,
     pub account_reader: AccountReaderCell,
     pub ingress_permits: Arc<Semaphore>,
+    /// Bounds the request bodies held at once.
+    pub body_budget: BodyBudget,
 }
 
 type SharedState<C, P, H, St> = Arc<AppState<C, P, H, St>>;
@@ -98,11 +136,14 @@ where
         .route("/transactions/{batch_id}", get(fetch_status::<C, P, H, St>))
         .route("/account/{public_key}", get(fetch_account::<C, P, H, St>))
         .layer(DefaultBodyLimit::max(max_request_bytes))
+        .layer(from_fn_with_state(state.body_budget.clone(), admit_body))
         .layer(cors)
+        // A panic while handling one request fails only that request.
+        .layer(CatchPanicLayer::new())
         .with_state(state)
 }
 
-const fn max_request_bytes(max_batch_bytes: usize) -> usize {
+pub(super) const fn max_request_bytes(max_batch_bytes: usize) -> usize {
     max_batch_bytes.saturating_add(MAX_BATCH_LENGTH_PREFIX_BYTES)
 }
 
@@ -144,6 +185,7 @@ fn ok_json<T: serde::Serialize>(value: &T) -> (StatusCode, String) {
 /// - `503 Service Unavailable` if the pool is full.
 async fn submit_batch<C, P, H, St>(
     State(state): State<SharedState<C, P, H, St>>,
+    Extension(admission): Extension<BodyPermit>,
     body: Bytes,
 ) -> (StatusCode, String)
 where
@@ -152,7 +194,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    submit_in_lane(state, body, SubmissionLane::Foreground).await
+    submit_in_lane(state, admission, body, SubmissionLane::Foreground).await
 }
 
 /// Accepts a verified transaction batch without waiting for finalization.
@@ -163,6 +205,7 @@ where
 /// transaction digests locally from the batch they signed.
 async fn ingest_batch<C, P, H, St>(
     State(state): State<SharedState<C, P, H, St>>,
+    Extension(admission): Extension<BodyPermit>,
     body: Bytes,
 ) -> (StatusCode, String)
 where
@@ -171,7 +214,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    let batch = match verify_body::<P, H, _>(&state, body).await {
+    let batch = match verify_body::<P, H, _>(&state, admission, body).await {
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
@@ -194,6 +237,7 @@ where
 /// Accepts a batch through the background lane and waits for its outcome.
 async fn submit_background_batch<C, P, H, St>(
     State(state): State<SharedState<C, P, H, St>>,
+    Extension(admission): Extension<BodyPermit>,
     body: Bytes,
 ) -> (StatusCode, String)
 where
@@ -202,11 +246,12 @@ where
     H: Hasher,
     St: Strategy,
 {
-    submit_in_lane(state, body, SubmissionLane::Background).await
+    submit_in_lane(state, admission, body, SubmissionLane::Background).await
 }
 
 async fn submit_in_lane<C, P, H, St>(
     state: SharedState<C, P, H, St>,
+    admission: BodyPermit,
     body: Bytes,
     lane: SubmissionLane,
 ) -> (StatusCode, String)
@@ -216,7 +261,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    let batch = match verify_body::<P, H, _>(&state, body).await {
+    let batch = match verify_body::<P, H, _>(&state, admission, body).await {
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
@@ -246,6 +291,7 @@ where
 
 async fn verify_body<P, H, St>(
     state: &AppState<impl Digest, P, H, St>,
+    admission: BodyPermit,
     body: Bytes,
 ) -> Result<VerifiedBatch<H>, StatusCode>
 where
@@ -278,6 +324,8 @@ where
     let strategy = state.strategy.clone();
     let job = move || {
         let _permit = permit;
+        // The body's reservation lasts as long as the job holds the body.
+        let _admission = admission;
         let batch_id = H::hash(&[body.as_ref()]).to_string();
 
         let decode = info_span!(
@@ -449,21 +497,29 @@ mod tests {
             TxStatus,
             mailbox::{Message, SubmissionLane},
         },
-        AppState, MAX_CONCURRENT_INGRESS, PublicKeyCache, Semaphore, router,
+        AccountReaderCell, AppState, BodyBudget, MAX_CONCURRENT_INGRESS, PublicKeyCache, Semaphore,
+        router,
     };
+    use crate::webserver::{AccountReader, AccountsUnavailable};
     use axum::{
-        body::Body,
+        body::{Body, Bytes},
         http::{Method, Request, StatusCode, header},
     };
     use commonware_codec::Encode;
     use commonware_cryptography::{Signer, sha256};
     use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_formatting::hex;
+    use commonware_http::client::{self, Client};
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Metrics, Runner as _};
+    use commonware_runtime::{
+        Clock as _, Metrics, Network as _, Runner as _, Spawner, Supervisor as _, deterministic,
+    };
     use commonware_utils::NZUsize;
-    use constantinople_primitives::{Transaction, TransactionPublicKey};
+    use constantinople_primitives::{Account, Transaction, TransactionPublicKey};
     use core::num::NonZeroU64;
-    use std::sync::Arc;
+    use futures::future::{BoxFuture, FutureExt as _};
+    use http_body_util::Full;
+    use std::{sync::Arc, time::Duration};
     use tokio::sync::mpsc;
     use tower::ServiceExt;
 
@@ -472,18 +528,36 @@ mod tests {
     type TestMessage = Message<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
 
     fn test_router_with_receiver(
-        context: impl Metrics,
+        context: impl Spawner + Metrics,
         max_batch_bytes: usize,
     ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
+        test_router_parts(
+            context,
+            max_batch_bytes,
+            Arc::new(std::sync::OnceLock::new()),
+            None,
+        )
+    }
+
+    fn test_router_parts(
+        context: impl Spawner + Metrics,
+        max_batch_bytes: usize,
+        account_reader: AccountReaderCell,
+        body_budget: Option<BodyBudget>,
+    ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
         let (sender, receiver) = mpsc::channel(1);
+        let overflow = super::super::mailbox::Overflow::new(context.child("mailbox"));
         let state = Arc::new(AppState {
-            mailbox: super::super::mailbox::Mailbox::new(sender, tokio::runtime::Handle::current()),
+            mailbox: super::super::mailbox::Mailbox::new(sender, overflow),
             namespace: HTTP_TEST_NAMESPACE,
             max_batch_bytes,
             strategy: Sequential,
             public_key_cache: PublicKeyCache::new(context, NZUsize!(16)),
-            account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
+            account_reader,
             ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
+            body_budget: body_budget.unwrap_or_else(|| {
+                BodyBudget::for_max_request(super::max_request_bytes(max_batch_bytes))
+            }),
         });
 
         (
@@ -492,7 +566,7 @@ mod tests {
         )
     }
 
-    fn test_router(context: impl Metrics, max_batch_bytes: usize) -> axum::Router {
+    fn test_router(context: impl Spawner + Metrics, max_batch_bytes: usize) -> axum::Router {
         test_router_with_receiver(context, max_batch_bytes).0
     }
 
@@ -511,8 +585,9 @@ mod tests {
 
     #[test]
     fn verified_transaction_does_not_retain_request_body() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
-            let (app, mut receiver) = test_router_with_receiver(context, 4 * 1024 * 1024);
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
+            let (app, mut receiver) =
+                test_router_with_receiver(context.child("router"), 4 * 1024 * 1024);
             let body: Arc<[u8]> = signed_body(128).as_ref().into();
             let owner = Arc::downgrade(&body);
             let request = Request::builder()
@@ -520,10 +595,9 @@ mod tests {
                 .uri("/transactions")
                 .body(Body::from(bytes::Bytes::from_owner(body)))
                 .expect("request should build");
-            let request_task =
-                tokio::spawn(
-                    async move { app.oneshot(request).await.expect("router should respond") },
-                );
+            let request_task = context.child("request").spawn(move |_| async move {
+                app.oneshot(request).await.expect("router should respond")
+            });
 
             let Message::Submit {
                 mut transactions,
@@ -555,7 +629,7 @@ mod tests {
 
     #[test]
     fn router_accepts_requests_above_axum_default_limit() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let app = test_router(context, 4 * 1024 * 1024);
             let request = Request::builder()
                 .method("POST")
@@ -571,7 +645,7 @@ mod tests {
 
     #[test]
     fn router_rejects_malformed_length_prefix_without_panicking() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let app = test_router(context, 4 * 1024 * 1024);
             let request = Request::builder()
                 .method("POST")
@@ -588,17 +662,17 @@ mod tests {
 
     #[test]
     fn background_endpoint_routes_blocking_submission() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
-            let (app, mut receiver) = test_router_with_receiver(context, 4 * 1024 * 1024);
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
+            let (app, mut receiver) =
+                test_router_with_receiver(context.child("router"), 4 * 1024 * 1024);
             let request = Request::builder()
                 .method("POST")
                 .uri("/transactions/background")
                 .body(Body::from(signed_body(1)))
                 .expect("request should build");
-            let request_task =
-                tokio::spawn(
-                    async move { app.oneshot(request).await.expect("router should respond") },
-                );
+            let request_task = context.child("request").spawn(move |_| async move {
+                app.oneshot(request).await.expect("router should respond")
+            });
 
             let message = receiver.recv().await.expect("submission should arrive");
             match message {
@@ -625,7 +699,7 @@ mod tests {
 
     #[test]
     fn router_allows_explorer_account_preflight() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::deterministic::Runner::default().start(|context| async move {
             let app = test_router(context, 4 * 1024 * 1024);
             let request = Request::builder()
                 .method(Method::OPTIONS)
@@ -642,6 +716,117 @@ mod tests {
                 response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
                 Some(&header::HeaderValue::from_static("*")),
             );
+        });
+    }
+
+    /// An account reader whose lookups panic.
+    struct PanickingReader;
+
+    impl AccountReader for PanickingReader {
+        fn get<'a>(
+            &'a self,
+            _: TransactionPublicKey,
+        ) -> BoxFuture<'a, Result<Option<Account>, AccountsUnavailable>> {
+            async { panic!("account lookup failed") }.boxed()
+        }
+    }
+
+    fn request(method: Method, uri: String, body: Bytes) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Full::new(body))
+            .expect("request should build")
+    }
+
+    #[test]
+    fn handler_panic_fails_only_its_request() {
+        deterministic::Runner::default().start(|context| async move {
+            let account_reader: AccountReaderCell = Arc::new(std::sync::OnceLock::new());
+            let reader: Arc<dyn AccountReader> = Arc::new(PanickingReader);
+            assert!(account_reader.set(reader).is_ok());
+            let (app, _receiver) = test_router_parts(
+                context.child("router"),
+                4 * 1024 * 1024,
+                account_reader,
+                None,
+            );
+            let address: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+            let listener = context.bind(address).await.expect("bind");
+            context
+                .child("http")
+                .spawn(move |context| super::serve(context, listener, app));
+            let client =
+                Client::<_, Full<Bytes>>::new(context.child("client"), client::Config::default())
+                    .expect("client");
+
+            // The panicking lookup fails its own request with a 500.
+            let key = TransactionPublicKey::ed25519(ed25519::SigningKey::from_seed(1).public_key());
+            let lookup = request(
+                Method::GET,
+                format!("http://{address}/account/{}", hex(&key.encode())),
+                Bytes::new(),
+            );
+            let response = client.request(lookup).await.expect("lookup response");
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+            // The server and runtime keep serving later requests.
+            let submit = request(
+                Method::POST,
+                format!("http://{address}/transactions"),
+                Bytes::from_static(b"not a batch"),
+            );
+            let response = client.request(submit).await.expect("submit response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        });
+    }
+
+    #[test]
+    fn exhausted_body_budget_rejects_before_reading() {
+        deterministic::Runner::default().start(|context| async move {
+            let max_batch_bytes = 4 * 1024 * 1024;
+            let max_request = super::max_request_bytes(max_batch_bytes);
+            let (app, _receiver) = test_router_parts(
+                context.child("router"),
+                max_batch_bytes,
+                Arc::new(std::sync::OnceLock::new()),
+                Some(BodyBudget::new(max_request, max_request)),
+            );
+            let post = |length: usize, body: Body| {
+                Request::builder()
+                    .method("POST")
+                    .uri("/transactions")
+                    .header(header::CONTENT_LENGTH, length)
+                    .body(body)
+                    .expect("request should build")
+            };
+
+            // A slow upload of a maximum-size body holds the whole budget.
+            let stalled = post(
+                max_request,
+                Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>()),
+            );
+            let upload = app.clone();
+            let stalled = context
+                .child("upload")
+                .spawn(move |_| async move { upload.oneshot(stalled).await });
+            context.sleep(Duration::from_millis(10)).await;
+
+            let response = app
+                .clone()
+                .oneshot(post(11, Body::from("not a batch")))
+                .await
+                .expect("router should respond");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            // Dropping the stalled upload returns its reservation.
+            stalled.abort();
+            context.sleep(Duration::from_millis(10)).await;
+            let response = app
+                .oneshot(post(11, Body::from("not a batch")))
+                .await
+                .expect("router should respond");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         });
     }
 }

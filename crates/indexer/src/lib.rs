@@ -30,5 +30,5 @@ pub use client::{FinalizedPublicationTarget, IndexerClient, ReadError, Transacti
 pub use publisher::{CertificateReporter, Publisher};
 pub use store::{
     StoreClient, StoreClientBuildError, StoreReadinessError, require_store_ready, store_client,
-    writer_store_client,
+    writer_store_client_on,
 };

@@ -29,6 +29,7 @@ commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-cryptography-curve25519.workspace = true
 commonware-deployer.workspace = true
+commonware-http.workspace = true
 commonware-parallel.workspace = true
 commonware-runtime.workspace = true
 prometheus-client.workspace = true
@@ -38,7 +39,6 @@ commonware-utils.workspace = true
 # Exoware
 exoware-qmdb.workspace = true
 exoware-sdk.workspace = true
-exoware-server.workspace = true
 exoware-simplex.workspace = true
 exoware-simulator = { workspace = true, optional = true }
 exoware-sql.workspace = true
@@ -49,7 +49,17 @@ datafusion.workspace = true
 # Other
 cpu-time.workspace = true
 ahash.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = [
+  "form",
+  "http1",
+  "json",
+  "matched-path",
+  "original-uri",
+  "query",
+  "tokio",
+  "tower-log",
+  "tracing",
+] }
 bytes.workspace = true
 buffa.workspace = true
 connectrpc.workspace = true
@@ -76,6 +86,7 @@ commonware-coding.workspace = true
 commonware-glue.workspace = true
 commonware-math.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
+exoware-server.workspace = true
 exoware-simulator.workspace = true
 rand.workspace = true
 tempfile.workspace = true

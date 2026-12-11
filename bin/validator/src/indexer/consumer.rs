@@ -1,27 +1,28 @@
 //! Retains queued payloads until both remote durability and local pruning permit deletion.
 
 use super::{
-    DURATION_BUCKETS, EngineCertReporter, EngineQueuedUpload, FinalizedPayloads, LazyPublisher,
+    DURATION_BUCKETS, EngineCertReporter, EngineQueuedUpload, FinalizedPayloads, IndexerContext,
+    LazyPublisher,
     budget::{UploadBudget, UploadCharge, UploadReservation},
     payloads::PayloadDescriptor,
     queue::{
         FinalizedQueueReader, FinalizedQueueRecord, FinalizedQueueWriter, FinalizedReceiptStore,
         LatestCaptureReceipt, pruned_record_boundary,
     },
-    run_blocking,
     traces::CaptureTraces,
 };
 use bytes::Bytes;
 use commonware_codec::Decode as _;
+use commonware_parallel::Rayon;
 use commonware_runtime::{
-    Clock, Handle, Metrics, Spawner as _, Supervisor as _,
-    iouring::Context as RuntimeContext,
+    Clock, Handle, Metrics,
     telemetry::metrics::{Histogram, HistogramExt as _, MetricsExt as _},
 };
-use commonware_storage::queue;
+use commonware_storage::{Context as StorageContext, queue};
 use constantinople_indexer::publisher::{
     certificate::CertificateUploaderStopped,
     qmdb::{PublishError, QueuedFinalizedUploadCfg},
+    spawn_cpu,
 };
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::SystemTime};
@@ -87,14 +88,15 @@ impl FinalizedUploadMetrics {
     }
 }
 
-pub(super) struct FinalizedUploadConsumer {
-    pub(super) sidecar: tokio::runtime::Handle,
-    pub(super) publisher: Arc<LazyPublisher>,
+pub(super) struct FinalizedUploadConsumer<E: IndexerContext> {
+    /// Decodes queued payloads.
+    pub(super) strategy: Rayon,
+    pub(super) publisher: Arc<LazyPublisher<E>>,
     pub(super) cert_reporter: EngineCertReporter,
-    pub(super) writer: FinalizedQueueWriter,
-    pub(super) reader: FinalizedQueueReader,
-    pub(super) payloads: FinalizedPayloads,
-    pub(super) receipt_store: FinalizedReceiptStore,
+    pub(super) writer: FinalizedQueueWriter<E>,
+    pub(super) reader: FinalizedQueueReader<E>,
+    pub(super) payloads: FinalizedPayloads<E>,
+    pub(super) receipt_store: FinalizedReceiptStore<E>,
     pub(super) max_active: usize,
     pub(super) budget: UploadBudget,
     pub(super) metrics: FinalizedUploadMetrics,
@@ -143,10 +145,10 @@ impl PendingQueuedUpload {
     }
 }
 
-impl FinalizedUploadConsumer {
-    pub(super) async fn run(self, context: RuntimeContext) {
+impl<E: IndexerContext> FinalizedUploadConsumer<E> {
+    pub(super) async fn run(self, context: E) {
         let Self {
-            sidecar,
+            strategy,
             publisher,
             cert_reporter,
             writer,
@@ -184,7 +186,7 @@ impl FinalizedUploadConsumer {
                         let pending = waiting.take().expect("waiting upload exists");
                         active.push(spawn_upload(
                             &context,
-                            &sidecar,
+                            &strategy,
                             publisher.clone(),
                             cert_reporter.clone(),
                             &payloads,
@@ -252,7 +254,7 @@ impl FinalizedUploadConsumer {
                 Some(reservation) => {
                     active.push(spawn_upload(
                         &context,
-                        &sidecar,
+                        &strategy,
                         publisher.clone(),
                         cert_reporter.clone(),
                         &payloads,
@@ -286,9 +288,9 @@ async fn next_completed_upload(
         .expect("finalized index upload task failed")
 }
 
-async fn try_read_finalized_queue_entry(
+async fn try_read_finalized_queue_entry<E: StorageContext>(
     clock: &impl Clock,
-    reader: &mut FinalizedQueueReader,
+    reader: &mut FinalizedQueueReader<E>,
     metrics: &FinalizedUploadMetrics,
 ) -> Result<Option<(u64, FinalizedQueueRecord)>, queue::Error> {
     let started = clock.current();
@@ -312,12 +314,12 @@ async fn try_read_finalized_queue_entry(
     clippy::too_many_arguments,
     reason = "the consumer loop destructures its state, so each piece is passed separately"
 )]
-async fn prune_finalized_queue(
+async fn prune_finalized_queue<E: StorageContext + commonware_runtime::Supervisor>(
     clock: &impl Clock,
-    reader: &FinalizedQueueReader,
-    writer: &FinalizedQueueWriter,
-    payloads: &FinalizedPayloads,
-    receipt_store: &FinalizedReceiptStore,
+    reader: &FinalizedQueueReader<E>,
+    writer: &FinalizedQueueWriter<E>,
+    payloads: &FinalizedPayloads<E>,
+    receipt_store: &FinalizedReceiptStore<E>,
     metrics: &FinalizedUploadMetrics,
     retained: &mut BTreeMap<u64, RetainedUpload>,
     payload_floor: &mut u64,
@@ -413,12 +415,12 @@ async fn prune_finalized_queue(
     clippy::too_many_arguments,
     reason = "the consumer loop destructures its state, so each piece is passed separately"
 )]
-fn spawn_upload(
-    context: &RuntimeContext,
-    sidecar: &tokio::runtime::Handle,
-    publisher: Arc<LazyPublisher>,
+fn spawn_upload<E: IndexerContext>(
+    context: &E,
+    strategy: &Rayon,
+    publisher: Arc<LazyPublisher<E>>,
     cert_reporter: EngineCertReporter,
-    payloads: &FinalizedPayloads,
+    payloads: &FinalizedPayloads<E>,
     metrics: &FinalizedUploadMetrics,
     admission_turn: &mut Option<oneshot::Receiver<()>>,
     pending: PendingQueuedUpload,
@@ -437,7 +439,7 @@ fn spawn_upload(
         .admission_wait
         .observe_between(admission_started, context.current());
     let height = record.height();
-    let sidecar = sidecar.clone();
+    let strategy = strategy.clone();
     let payloads = payloads.clone();
     let metrics = metrics.clone();
     let (admitted_tx, admitted_rx) = oneshot::channel();
@@ -455,9 +457,9 @@ fn spawn_upload(
                 .await;
 
             // Decoding is CPU work over hundreds of thousands of operations, so it
-            // runs on the sidecar's blocking pool instead of a runtime worker.
+            // runs on the indexer's pool instead of a runtime worker.
             let upload =
-                decode_finalized_payload(&context, &sidecar, height, bytes, &metrics).await;
+                decode_finalized_payload(&context, &strategy, height, bytes, &metrics).await;
             trace.record(
                 "block_digest",
                 tracing::field::display(upload.block().seal()),
@@ -559,8 +561,8 @@ async fn release_reservation_after_uploads(
 ///
 /// This panics on failure. The record committed only after the payload was
 /// synced, so a mismatch is corruption rather than an expected state.
-async fn read_finalized_payload(
-    payloads: &FinalizedPayloads,
+async fn read_finalized_payload<E: StorageContext>(
+    payloads: &FinalizedPayloads<E>,
     height: u64,
     descriptor: PayloadDescriptor,
 ) -> Bytes {
@@ -573,8 +575,8 @@ async fn read_finalized_payload(
 }
 
 async fn decode_finalized_payload(
-    context: &RuntimeContext,
-    sidecar: &tokio::runtime::Handle,
+    context: &impl Clock,
+    strategy: &Rayon,
     height: u64,
     bytes: Bytes,
     metrics: &FinalizedUploadMetrics,
@@ -583,7 +585,7 @@ async fn decode_finalized_payload(
     let scheduled = context.current();
     let parent = Span::current();
     let queued = info_span!(parent: &parent, "indexer.payload.decode_schedule", height);
-    run_blocking(sidecar, move || {
+    spawn_cpu(strategy, bytes.len(), move || {
         drop(queued);
         let _span =
             info_span!(parent: &parent, "indexer.payload.decode", height, bytes = bytes.len())
@@ -614,29 +616,30 @@ mod tests {
         },
         CertificateUploaderStopped, FinalizedPayloads, FinalizedQueueReader, FinalizedQueueRecord,
         FinalizedQueueWriter, FinalizedReceiptStore, FinalizedUploadMetrics, PublishError,
-        RetainedUpload, RuntimeContext, UploadBudget, prune_finalized_queue,
-        release_reservation_after_uploads,
+        RetainedUpload, UploadBudget, prune_finalized_queue, release_reservation_after_uploads,
     };
     use bytes::Bytes;
-    use commonware_runtime::{Runner as _, Supervisor as _};
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use std::collections::BTreeMap;
     use tokio::sync::oneshot;
     use tracing::Span;
 
+    type TestContext = deterministic::Context;
+
     struct PruneFixture {
-        writer: FinalizedQueueWriter,
-        reader: FinalizedQueueReader,
-        payloads: FinalizedPayloads,
-        receipt_store: FinalizedReceiptStore,
+        writer: FinalizedQueueWriter<TestContext>,
+        reader: FinalizedQueueReader<TestContext>,
+        payloads: FinalizedPayloads<TestContext>,
+        receipt_store: FinalizedReceiptStore<TestContext>,
         metrics: FinalizedUploadMetrics,
         retained: BTreeMap<u64, RetainedUpload>,
-        context: RuntimeContext,
+        context: TestContext,
     }
 
     impl PruneFixture {
         /// Commit one full section plus one record, each with a payload, and
         /// read the full section.
-        async fn new(context: &RuntimeContext, name: &str) -> Self {
+        async fn new(context: &TestContext, name: &str) -> Self {
             let (mut queue, mut reader) = init_finalized_queue(context.child("queue"), name).await;
             let payloads = PayloadStore::new(context.child("payloads"), format!("{name}-payloads"));
             let section = FINALIZED_QUEUE_ITEMS_PER_SECTION.get();
@@ -713,7 +716,7 @@ mod tests {
 
     #[test]
     fn restart_sweeps_payloads_left_after_durable_prune() {
-        commonware_runtime::iouring::Runner::default().start(|context| async move {
+        deterministic::Runner::default().start(|context| async move {
             let section = FINALIZED_QUEUE_ITEMS_PER_SECTION.get();
             let mut fixture = PruneFixture::new(&context, "sweep").await;
             let mut payload_floor = 0;
@@ -783,7 +786,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "finalized queue record at height 1 has a 0-byte payload")]
     fn restart_rejects_a_payload_left_empty_by_a_missing_read() {
-        commonware_runtime::iouring::Runner::default().start(|context| async move {
+        deterministic::Runner::default().start(|context| async move {
             let payloads = PayloadStore::new(context.child("payloads"), "emptied-payloads".into());
             let payload = payloads
                 .write(1, Bytes::from_static(b"payload"))
@@ -805,7 +808,7 @@ mod tests {
 
     #[test]
     fn restart_after_a_failed_queue_sync_recovers_from_the_queue_tail() {
-        commonware_runtime::iouring::Runner::default().start(|context| async move {
+        deterministic::Runner::default().start(|context| async move {
             let section = FINALIZED_QUEUE_ITEMS_PER_SECTION.get();
             let mut fixture = PruneFixture::new(&context, "failed-sync").await;
             let mut payload_floor = 0;

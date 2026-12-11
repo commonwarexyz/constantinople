@@ -20,8 +20,9 @@ pub mod qmdb;
 pub mod sql;
 
 pub use certificate::CertificateReporter;
+use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Metrics,
+    Clock, Metrics,
     telemetry::metrics::{
         Counter, EncodeLabelSet, Gauge, Histogram, MetricsExt as _, Registered, raw,
     },
@@ -31,47 +32,62 @@ pub use qmdb::Publisher;
 pub use sql::SqlRow;
 use std::{
     future::Future,
-    pin::Pin,
-    task::{Context, Poll},
     time::{Duration, Instant},
-};
-use tokio::{
-    task::{JoinError, JoinHandle},
-    time::sleep,
 };
 use tracing::{Instrument as _, dispatcher, field, info_span, warn};
 
-/// A task spawned for its parent that aborts when its handle drops, as a
-/// Commonware runtime aborts a task's children when the task exits.
-struct ChildTask<T>(JoinHandle<T>);
-
-impl<T: Send + 'static> ChildTask<T> {
-    fn spawn(future: impl Future<Output = T> + Send + 'static) -> Self {
-        Self(tokio::spawn(future))
-    }
-}
-
-impl<T> Future for ChildTask<T> {
-    type Output = Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
-    }
-}
-
-impl<T> Drop for ChildTask<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Runs `work` on the tokio blocking pool under the caller's tracing subscriber.
-async fn spawn_blocking<T>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, JoinError>
+/// Runs CPU-bound `work` on `strategy` under the caller's tracing subscriber.
+///
+/// `len` sizes the job for the strategy's choice between running it inline
+/// and handing it to its pool, so similar `len` at a call site must mean
+/// similar cost. A panic in `work` resumes where the returned future is
+/// awaited.
+#[track_caller]
+pub fn spawn_cpu<St, F, T>(
+    strategy: &St,
+    len: usize,
+    work: F,
+) -> impl Future<Output = T> + Send + 'static + use<St, F, T>
 where
+    St: Strategy,
+    F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
     let subscriber = dispatcher::get_default(Clone::clone);
-    tokio::task::spawn_blocking(move || dispatcher::with_default(&subscriber, work)).await
+    strategy.spawn(len, move |_| dispatcher::with_default(&subscriber, work))
+}
+
+/// Runs one job per worker of `strategy`'s pool at once and reports whether
+/// all of them ran together within two seconds, which shows that no worker is
+/// held by other work.
+#[cfg(test)]
+pub(crate) async fn pool_workers_are_free<St: Strategy>(strategy: &St, workers: usize) -> bool {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let jobs: Vec<_> = (0..workers)
+        .map(|_| {
+            let arrived = arrived.clone();
+            spawn_cpu(strategy, 1 << 20, move || {
+                arrived.fetch_add(1, Ordering::SeqCst);
+                while arrived.load(Ordering::SeqCst) < workers {
+                    if Instant::now() > deadline {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+                true
+            })
+        })
+        .collect();
+    futures::future::join_all(jobs)
+        .await
+        .into_iter()
+        .all(|together| together)
 }
 
 // Resolve the subsecond differences between preparation and Store commits.
@@ -287,9 +303,10 @@ impl PublisherMetrics {
     }
 }
 
-/// Retries transient Store failures until the batch commits.
-/// Individual requests are bounded by the Store client deadline.
+/// Retries transient Store failures until the batch commits, backing off on
+/// `clock`. Individual requests are bounded by the Store client deadline.
 pub(crate) async fn commit_with_retry(
+    clock: &impl Clock,
     client: &StoreClient,
     batch: &StoreWriteBatch,
     kind: CommitKind,
@@ -302,6 +319,7 @@ pub(crate) async fn commit_with_retry(
         let start = Instant::now();
         metrics.in_flight.inc();
         let result = retry_store_commit(
+            clock,
             |attempt| {
                 let labels = labels.clone();
                 async move {
@@ -363,6 +381,7 @@ pub(crate) async fn commit_with_retry(
 }
 
 async fn retry_store_commit<F>(
+    clock: &impl Clock,
     mut commit: impl FnMut(u32) -> F,
     what: &'static str,
     rows: usize,
@@ -392,7 +411,8 @@ where
                     attempt, rows, what, "store batch commit failed, retrying"
                 );
                 let backoff = retry_backoff(attempt);
-                sleep(backoff)
+                clock
+                    .sleep(backoff)
                     .instrument(info_span!(
                         "store_commit_backoff",
                         attempt,
@@ -507,7 +527,7 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{Runner as _, telemetry::metrics::has_metric_value};
+    use commonware_runtime::{Runner as _, deterministic, telemetry::metrics::has_metric_value};
     use exoware_sdk::{ConnectError, Key};
     use tokio::time::timeout;
 
@@ -573,7 +593,9 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}", listener.local_addr().unwrap());
                 let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-                let client = crate::store::writer_store_client(&url, Some("write-key")).unwrap();
+                let client =
+                    crate::store::writer_store_client_on(&context, &url, Some("write-key"))
+                        .unwrap();
                 let target = client.unprefixed();
                 let mut batch = StoreWriteBatch::new();
 
@@ -587,9 +609,10 @@ mod tests {
                         )
                         .unwrap();
                 }
-                let sequence = commit_with_retry(&client, &batch, CommitKind::Chunk, &metrics)
-                    .await
-                    .unwrap();
+                let sequence =
+                    commit_with_retry(&context, &client, &batch, CommitKind::Chunk, &metrics)
+                        .await
+                        .unwrap();
                 assert_eq!(sequence, 1);
                 assert_eq!(engine.current_sequence(), 1);
                 let logged = engine
@@ -673,7 +696,7 @@ mod tests {
                 batch.entries()[0].0.len() + 200 + 8 + batch.entries()[1].0.len() + 5 + 6;
             assert_eq!(batch.encoded_len(), expected_bytes);
             for kind in [CommitKind::Chunk, CommitKind::Barrier, CommitKind::Simplex] {
-                commit_with_retry(&client, &batch, kind, &metrics)
+                commit_with_retry(&context, &client, &batch, kind, &metrics)
                     .await
                     .expect("commit succeeds");
                 assert_commit_samples(&context.encode(), kind, 2, expected_bytes);
@@ -706,7 +729,7 @@ mod tests {
             let app = Router::new().fallback(move || {
                 let attempts = observed_attempts.clone();
                 async move {
-                    sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                         put_error_response(ConnectError::unavailable("retry"))
                     } else {
@@ -720,7 +743,7 @@ mod tests {
             let client = crate::store::store_client(&url, None).expect("client builds");
             let metrics = StoreCommitMetrics::new(&context);
             let batch = commit_batch(&client);
-            let error = commit_with_retry(&client, &batch, CommitKind::Chunk, &metrics)
+            let error = commit_with_retry(&context, &client, &batch, CommitKind::Chunk, &metrics)
                 .await
                 .expect_err("Store rejects commit");
 
@@ -773,7 +796,7 @@ mod tests {
 
             timeout(
                 Duration::from_millis(25),
-                commit_with_retry(&client, &batch, CommitKind::Chunk, &metrics),
+                commit_with_retry(&context, &client, &batch, CommitKind::Chunk, &metrics),
             )
             .await
             .expect_err("stalled commit is cancelled");
@@ -798,137 +821,168 @@ mod tests {
         });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn store_retry_recovers_from_transient_failure() {
-        let start = tokio::time::Instant::now();
-        let mut attempts = 0;
-        let sequence = retry_store_commit(
-            |_| {
-                attempts += 1;
-                std::future::ready(if attempts == 1 {
-                    Err(ClientError::Rpc(Box::new(ConnectError::unavailable(
-                        "busy",
-                    ))))
-                } else {
-                    Ok(17)
-                })
-            },
-            "test",
-            1,
-        )
-        .await
-        .expect("transient failure should recover");
+    #[test]
+    fn store_retry_recovers_from_transient_failure() {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let mut attempts = 0;
+            let sequence = retry_store_commit(
+                &context,
+                |_| {
+                    attempts += 1;
+                    std::future::ready(if attempts == 1 {
+                        Err(ClientError::Rpc(Box::new(ConnectError::unavailable(
+                            "busy",
+                        ))))
+                    } else {
+                        Ok(17)
+                    })
+                },
+                "test",
+                1,
+            )
+            .await
+            .expect("transient failure should recover");
 
-        assert_eq!(attempts, 2);
-        assert_eq!(sequence, 17);
-        assert_eq!(start.elapsed(), Duration::from_millis(200));
+            assert_eq!(attempts, 2);
+            assert_eq!(sequence, 17);
+            assert_eq!(
+                context.current().duration_since(start).unwrap(),
+                Duration::from_millis(200)
+            );
+        });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn store_retry_stops_on_nonretryable_error() {
-        let start = tokio::time::Instant::now();
-        let mut attempts = 0;
-        let error = retry_store_commit(
-            |_| {
-                attempts += 1;
-                std::future::ready(Err(ClientError::WireFormat("reject".to_string())))
-            },
-            "test",
-            1,
-        )
-        .await
-        .expect_err("deterministic failure must stop");
+    #[test]
+    fn store_retry_stops_on_nonretryable_error() {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let mut attempts = 0;
+            let error = retry_store_commit(
+                &context,
+                |_| {
+                    attempts += 1;
+                    std::future::ready(Err(ClientError::WireFormat("reject".to_string())))
+                },
+                "test",
+                1,
+            )
+            .await
+            .expect_err("deterministic failure must stop");
 
-        assert_eq!(attempts, 1);
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        assert!(matches!(error, ClientError::WireFormat(message) if message == "reject"));
+            assert_eq!(attempts, 1);
+            assert_eq!(
+                context.current().duration_since(start).unwrap(),
+                Duration::ZERO
+            );
+            assert!(matches!(error, ClientError::WireFormat(message) if message == "reject"));
+        });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn store_retry_recovers_after_repeated_overload() {
-        let start = tokio::time::Instant::now();
-        let mut attempts = 0;
-        let sequence = retry_store_commit(
-            |attempt| {
-                attempts = attempt;
-                std::future::ready(if attempt <= 8 {
-                    Err(ClientError::Rpc(Box::new(
-                        ConnectError::resource_exhausted("busy"),
-                    )))
-                } else {
-                    Ok(17)
-                })
-            },
-            "test",
-            1,
-        )
-        .await
-        .expect("overload should recover without restarting");
+    #[test]
+    fn store_retry_recovers_after_repeated_overload() {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let mut attempts = 0;
+            let sequence = retry_store_commit(
+                &context,
+                |attempt| {
+                    attempts = attempt;
+                    std::future::ready(if attempt <= 8 {
+                        Err(ClientError::Rpc(Box::new(
+                            ConnectError::resource_exhausted("busy"),
+                        )))
+                    } else {
+                        Ok(17)
+                    })
+                },
+                "test",
+                1,
+            )
+            .await
+            .expect("overload should recover without restarting");
 
-        assert_eq!(attempts, 9);
-        assert_eq!(sequence, 17);
-        assert_eq!(start.elapsed(), Duration::from_secs(11));
+            assert_eq!(attempts, 9);
+            assert_eq!(sequence, 17);
+            assert_eq!(
+                context.current().duration_since(start).unwrap(),
+                Duration::from_secs(11)
+            );
+        });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn store_retry_recovers_after_repeated_request_timeouts() {
-        let start = tokio::time::Instant::now();
-        let sequence = retry_store_commit(
-            |attempt| async move {
-                if attempt <= 3 {
-                    sleep(Duration::from_secs(30)).await;
-                    Err(ClientError::Rpc(Box::new(ConnectError::deadline_exceeded(
-                        "request timed out",
-                    ))))
-                } else {
-                    Ok(17)
-                }
-            },
-            "test",
-            1,
-        )
-        .await
-        .expect("request timeouts should not impose an overall deadline");
+    #[test]
+    fn store_retry_recovers_after_repeated_request_timeouts() {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let clock = &context;
+            let sequence = retry_store_commit(
+                &context,
+                |attempt| async move {
+                    if attempt <= 3 {
+                        clock.sleep(Duration::from_secs(30)).await;
+                        Err(ClientError::Rpc(Box::new(ConnectError::deadline_exceeded(
+                            "request timed out",
+                        ))))
+                    } else {
+                        Ok(17)
+                    }
+                },
+                "test",
+                1,
+            )
+            .await
+            .expect("request timeouts should not impose an overall deadline");
 
-        assert_eq!(sequence, 17);
-        assert_eq!(start.elapsed(), Duration::from_millis(91_400));
+            assert_eq!(sequence, 17);
+            assert_eq!(
+                context.current().duration_since(start).unwrap(),
+                Duration::from_millis(91_400)
+            );
+        });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn store_retry_preserves_put_too_large_without_retrying() {
-        use exoware_sdk::{
-            google::rpc::ErrorInfo,
-            limits::{INGEST_ERROR_DOMAIN, PUT_TOO_LARGE_REASON},
-            with_error_info_detail,
-        };
+    #[test]
+    fn store_retry_preserves_put_too_large_without_retrying() {
+        deterministic::Runner::default().start(|context| async move {
+            use exoware_sdk::{
+                google::rpc::ErrorInfo,
+                limits::{INGEST_ERROR_DOMAIN, PUT_TOO_LARGE_REASON},
+                with_error_info_detail,
+            };
 
-        let info = ErrorInfo {
-            domain: INGEST_ERROR_DOMAIN.to_string(),
-            reason: PUT_TOO_LARGE_REASON.to_string(),
-            metadata: [("entries", "2000001"), ("max_entries", "2000000")]
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-            ..Default::default()
-        };
-        let start = tokio::time::Instant::now();
-        let mut attempts = 0;
-        let error = retry_store_commit(
-            |_| {
-                attempts += 1;
-                std::future::ready(Err(ClientError::Rpc(Box::new(with_error_info_detail(
-                    ConnectError::invalid_argument("too large"),
-                    info.clone(),
-                )))))
-            },
-            "test",
-            1,
-        )
-        .await
-        .expect_err("oversized batch must fail immediately");
+            let info = ErrorInfo {
+                domain: INGEST_ERROR_DOMAIN.to_string(),
+                reason: PUT_TOO_LARGE_REASON.to_string(),
+                metadata: [("entries", "2000001"), ("max_entries", "2000000")]
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            let start = context.current();
+            let mut attempts = 0;
+            let error = retry_store_commit(
+                &context,
+                |_| {
+                    attempts += 1;
+                    std::future::ready(Err(ClientError::Rpc(Box::new(with_error_info_detail(
+                        ConnectError::invalid_argument("too large"),
+                        info.clone(),
+                    )))))
+                },
+                "test",
+                1,
+            )
+            .await
+            .expect_err("oversized batch must fail immediately");
 
-        assert_eq!(attempts, 1);
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        assert!(error.put_too_large().is_some());
+            assert_eq!(attempts, 1);
+            assert_eq!(
+                context.current().duration_since(start).unwrap(),
+                Duration::ZERO
+            );
+            assert!(error.put_too_large().is_some());
+        });
     }
 }

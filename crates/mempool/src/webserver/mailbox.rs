@@ -5,14 +5,14 @@ use crate::TransactionSource;
 use commonware_actor::Feedback;
 use commonware_consensus::{Reporter, simplex::marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_runtime::Spawner;
 use commonware_utils::channel::fallible::AsyncFallibleExt;
 use constantinople_primitives::{Header, LazySignedTransaction, SealedBlock, VerifiedTransaction};
-use tokio::{
-    runtime,
-    sync::{
-        mpsc::{self, error::TrySendError},
-        oneshot,
-    },
+use futures::future::BoxFuture;
+use std::sync::Arc;
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot,
 };
 
 /// Opaque receiver handle produced by [`Mailbox::channel`] and consumed by
@@ -64,6 +64,23 @@ where
     Report(Update<SealedBlock<C, P, H>>),
 }
 
+/// Spawns the sends of reports that find the channel full.
+#[derive(Clone)]
+pub(super) struct Overflow(Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>);
+
+impl Overflow {
+    /// Runs each overflow send in its own task, a child of `context`.
+    pub(super) fn new<E: Spawner>(context: E) -> Self {
+        Self(Arc::new(move |send| {
+            drop(context.child("report_overflow").spawn(move |_| send));
+        }))
+    }
+
+    fn spawn(&self, send: BoxFuture<'static, ()>) {
+        (self.0)(send);
+    }
+}
+
 /// Handle to the mempool actor, used by HTTP handlers and the consensus layer.
 pub struct Mailbox<C, P, H>
 where
@@ -72,8 +89,7 @@ where
     H: Hasher,
 {
     sender: mpsc::Sender<Message<C, P, H>>,
-    /// Runs the sends of reports that find the channel full.
-    runtime: runtime::Handle,
+    overflow: Overflow,
 }
 
 impl<C, P, H> Clone for Mailbox<C, P, H>
@@ -85,7 +101,7 @@ where
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
-            runtime: self.runtime.clone(),
+            overflow: self.overflow.clone(),
         }
     }
 }
@@ -96,22 +112,20 @@ where
     P: PublicKey,
     H: Hasher,
 {
-    pub(super) const fn new(
-        sender: mpsc::Sender<Message<C, P, H>>,
-        runtime: runtime::Handle,
-    ) -> Self {
-        Self { sender, runtime }
+    pub(super) const fn new(sender: mpsc::Sender<Message<C, P, H>>, overflow: Overflow) -> Self {
+        Self { sender, overflow }
     }
 
     /// Creates a new mailbox backed by a bounded channel of the given
     /// capacity, returning the mailbox handle and the receiver half.
-    /// Reports that find the channel full are sent from a task on `runtime`.
+    /// Reports that find the channel full are sent from tasks spawned as
+    /// children of `context`, which must outlive the mailbox's reporters.
     ///
     /// Use this when the mailbox needs to exist before the [`Actor`](super::Actor)
     /// is constructed (e.g. to hand it to consensus as a transaction source).
-    pub fn channel(capacity: usize, runtime: runtime::Handle) -> (Self, ActorReceiver<C, P, H>) {
+    pub fn channel<E: Spawner>(capacity: usize, context: E) -> (Self, ActorReceiver<C, P, H>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (Self::new(tx, runtime), ActorReceiver { rx })
+        (Self::new(tx, Overflow::new(context)), ActorReceiver { rx })
     }
 
     /// Non-blocking batch submission for HTTP handlers.
@@ -223,12 +237,68 @@ where
             Ok(()) => Feedback::Ok,
             Err(TrySendError::Full(message)) => {
                 let sender = self.sender.clone();
-                self.runtime.spawn(async move {
+                self.overflow.spawn(Box::pin(async move {
                     let _ = sender.send(message).await;
-                });
+                }));
                 Feedback::Backoff
             }
             Err(TrySendError::Closed(_)) => Feedback::Closed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mailbox, Message};
+    use commonware_actor::Feedback;
+    use commonware_consensus::{
+        Reporter as _,
+        simplex::marshal::Update,
+        types::{Height, Round},
+    };
+    use commonware_cryptography::{Hasher as _, sha256};
+    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+
+    type TestMailbox = Mailbox<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+
+    fn tip(
+        height: u64,
+    ) -> Update<
+        constantinople_primitives::SealedBlock<
+            sha256::Digest,
+            ed25519::VerifyingKey,
+            sha256::Sha256,
+        >,
+    > {
+        Update::Tip(
+            Round::default(),
+            Height::new(height),
+            sha256::Sha256::hash(&[b"tip".as_slice()]),
+        )
+    }
+
+    #[test]
+    fn reports_that_find_the_channel_full_are_sent_in_order_later() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut mailbox, mut receiver) = TestMailbox::channel(1, context.child("mailbox"));
+
+            // The first report fills the channel, so the second backs off.
+            assert_eq!(mailbox.report(tip(1)), Feedback::Ok);
+            assert_eq!(mailbox.report(tip(2)), Feedback::Backoff);
+
+            // The backed-off report arrives once the channel has room.
+            for expected in 1..=2 {
+                match receiver.rx.recv().await {
+                    Some(Message::Report(Update::Tip(_, height, _))) => {
+                        assert_eq!(height.get(), expected);
+                    }
+                    _ => panic!("expected tip report {expected}"),
+                }
+            }
+
+            drop(receiver);
+            assert_eq!(mailbox.report(tip(3)), Feedback::Closed);
+        });
     }
 }

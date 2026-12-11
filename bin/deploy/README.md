@@ -32,16 +32,17 @@ Use the generator's `--state-page-cache-bytes` and `--history-page-cache-bytes`
 options to override these budgets, including for local clusters. Existing YAML
 configs with explicit cache budgets retain those values.
 
-`--worker-threads` sets the workers of each node's io_uring runtime and of the
-tokio runtime beside it, and `--rayon-threads` sets its engine Rayon pool. Use `--indexer-worker-threads` and `--indexer-rayon-threads` to override
+`--worker-threads` sets the workers of each node's io_uring runtime, and
+`--rayon-threads` sets its engine Rayon pool. Use `--indexer-worker-threads` and `--indexer-rayon-threads` to override
 those counts for the indexer secondary in either deployment mode.
-`--indexer-publisher-rayon-threads` sizes its separate publication pool and defaults
-to `2`. The generated indexer YAML stores this as `indexer.publisher_rayon_threads`.
+`--indexer-publisher-rayon-threads` sizes its separate publication pool, defaults
+to `2` and must be at least `2`. The generated indexer YAML stores this as
+`indexer.publisher_rayon_threads`.
 
 `deploy.sh` sets these counts for its own topology. HTTP servers and Store
-clients run on the tokio runtime. QMDB preparation and Simplex block encoding
-and staging use its blocking pool. Store requests run on its async workers,
-including transport encoding and compression.
+clients run on the io_uring runtime's workers, including Store transport
+encoding and compression. Indexer capture, payload decoding, QMDB preparation
+and Simplex block encoding and staging use the publication pool.
 Leave CPU headroom for both pools. Thread counts do not pin threads to
 particular cores.
 

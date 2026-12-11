@@ -7,12 +7,13 @@
 //! commitment-tagged header so height/latest verification does not fetch the
 //! full body.
 
-use super::ChildTask;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use commonware_consensus::{Block, Heightable, simplex, types::Height};
 use commonware_cryptography::{Digestible, Hasher, PublicKey, certificate::Scheme};
+use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Metrics as RuntimeMetrics,
+    Clock, Handle, Metrics as RuntimeMetrics, MonotonicClock, Network, RecvSome, Resolver,
+    Shutdown, SinkOf, Spawner, StreamOf,
     telemetry::metrics::{Gauge, Histogram, MetricsExt as _},
 };
 use constantinople_engine::types::{EngineBlock, EngineCommitment, EngineHeader};
@@ -20,11 +21,7 @@ use exoware_sdk::{StoreWriteBatch, StoreWriteBatchUpload};
 use exoware_simplex::{Finalized, PreparedUpload, SimplexWriter};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::time::Instant;
-use tokio::{
-    runtime,
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument as _, Span, debug, info_span, instrument::WithSubscriber as _};
 
 /// Cloneable handle to the background uploader for finalized Simplex blocks.
@@ -128,38 +125,52 @@ where
     P: PublicKey,
     S: Scheme,
 {
-    /// Build a reporter and its background uploader, which runs on `runtime`
-    /// with its Store requests. Metrics register on `context`.
-    pub fn connect(
-        context: &impl RuntimeMetrics,
-        runtime: &runtime::Handle,
+    /// Build a reporter and its background uploader, a task of `context` that
+    /// prepares uploads on `strategy`. The Store client, its connections and
+    /// the metrics also belong to `context`.
+    pub fn connect<E, T>(
+        context: E,
+        strategy: T,
         store_url: &str,
         api_key: Option<&str>,
         max_in_flight: usize,
-    ) -> Result<(Self, JoinHandle<()>), crate::StoreClientBuildError>
+    ) -> Result<(Self, Handle<()>), crate::StoreClientBuildError>
     where
         H: Hasher + Send + Sync + 'static,
         P: PublicKey + Send + Sync + 'static,
         S: Scheme + Send + Sync + 'static,
         S::Certificate: Send + Sync,
+        E: Network + Resolver + Spawner + MonotonicClock + RuntimeMetrics,
+        SinkOf<E>: Shutdown,
+        StreamOf<E>: RecvSome,
+        T: Strategy,
     {
         assert!(
             max_in_flight > 0,
             "Simplex upload concurrency must be positive"
         );
-        let store_client = crate::store::writer_store_client(store_url, api_key)?;
+        let store_client =
+            crate::store::writer_store_client_on(&context.child("store"), store_url, api_key)?;
         let client = SimplexWriter::new(
             crate::namespaces::simplex_client(&store_client)
                 .expect("simplex namespace prefix must be valid"),
         );
         let (tx, rx) = mpsc::channel(max_in_flight);
-        let metrics = SimplexUploadMetrics::new(context);
-        let commit_metrics = super::StoreCommitMetrics::new(context);
+        let metrics = SimplexUploadMetrics::new(&context);
+        let commit_metrics = super::StoreCommitMetrics::new(&context);
         let uploader_metrics = metrics.clone();
-        let join = runtime.spawn(
-            run_uploader::<H, P, S>(client, rx, max_in_flight, commit_metrics, uploader_metrics)
-                .with_current_subscriber(),
-        );
+        let join = context.spawn(move |context| {
+            run_uploader::<_, H, P, S, T>(
+                context,
+                client,
+                strategy,
+                rx,
+                max_in_flight,
+                commit_metrics,
+                uploader_metrics,
+            )
+            .with_current_subscriber()
+        });
         Ok((Self { tx, metrics }, join))
     }
 
@@ -254,8 +265,10 @@ where
     }
 }
 
-async fn run_uploader<H, P, S>(
+async fn run_uploader<E, H, P, S, T>(
+    context: E,
     client: SimplexWriter,
+    strategy: T,
     mut rx: mpsc::Receiver<QueuedUpload<H, P, S>>,
     max_in_flight: usize,
     commit_metrics: super::StoreCommitMetrics,
@@ -265,8 +278,10 @@ async fn run_uploader<H, P, S>(
     P: PublicKey + Send + Sync + 'static,
     S: Scheme + Send + Sync + 'static,
     S::Certificate: Send + Sync,
+    E: Spawner + Clock,
+    T: Strategy,
 {
-    let mut uploads = FuturesUnordered::<ChildTask<()>>::new();
+    let mut uploads = FuturesUnordered::<Handle<()>>::new();
     let mut rx_open = true;
 
     // Each upload carries its own block and finalization, so uploads share no
@@ -284,7 +299,9 @@ async fn run_uploader<H, P, S>(
                         metrics.observe_dequeued(&upload);
                         spawn_upload(
                             &mut uploads,
+                            &context,
                             &client,
+                            &strategy,
                             &commit_metrics,
                             &metrics,
                             upload,
@@ -298,9 +315,11 @@ async fn run_uploader<H, P, S>(
     debug!("simplex certificate uploader task exiting after channel closure");
 }
 
-fn spawn_upload<H, P, S>(
-    uploads: &mut FuturesUnordered<ChildTask<()>>,
+fn spawn_upload<E, H, P, S, T>(
+    uploads: &mut FuturesUnordered<Handle<()>>,
+    context: &E,
     client: &SimplexWriter,
+    strategy: &T,
     commit_metrics: &super::StoreCommitMetrics,
     metrics: &SimplexUploadMetrics,
     upload: QueuedUpload<H, P, S>,
@@ -309,11 +328,14 @@ fn spawn_upload<H, P, S>(
     P: PublicKey + Send + Sync + 'static,
     S: Scheme + Send + Sync + 'static,
     S::Certificate: Send + Sync,
+    E: Spawner + Clock,
+    T: Strategy,
 {
     let client = client.clone();
+    let strategy = strategy.clone();
     let commit_metrics = commit_metrics.clone();
     let metrics = metrics.clone();
-    uploads.push(ChildTask::spawn(
+    uploads.push(context.child("upload").spawn(move |context| {
         async move {
             let QueuedUpload {
                 block,
@@ -327,17 +349,19 @@ fn spawn_upload<H, P, S>(
             let prepare_client = client.clone();
             let prepare_parent = parent.clone();
 
-            // Release the blocking thread before waiting for Store persistence.
-            let (prepared, batch, body_bytes) = super::spawn_blocking(move || {
+            // Preparation is CPU work, so it runs on the strategy's pool and
+            // releases it before waiting for Store persistence.
+            let work_size = block.body.encode_size();
+            let (prepared, batch, body_bytes) = super::spawn_cpu(&strategy, work_size, move || {
                 drop(prepare_wait);
                 prepare_and_stage_upload(&prepare_client, &block, finalization, &prepare_parent)
             })
-            .await
-            .expect("Simplex preparation task failed");
+            .await;
             metrics.body_bytes.observe(body_bytes as f64);
 
             let receipt = async {
                 let seq = super::commit_with_retry(
+                    &context,
                     client.store().client(),
                     &batch,
                     super::CommitKind::Simplex,
@@ -367,8 +391,8 @@ fn spawn_upload<H, P, S>(
                 "indexer uploaded simplex data"
             );
         }
-        .with_current_subscriber(),
-    ));
+        .with_current_subscriber()
+    }));
 }
 
 fn prepare_and_stage_upload<H, P, S>(
@@ -562,8 +586,10 @@ mod tests {
     };
     use commonware_cryptography_curve25519::signing as ed25519;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, Supervisor as _, telemetry::metrics::has_metric_value};
-    use commonware_utils::{NZU16, non_empty_range};
+    use commonware_runtime::{
+        Runner as _, Strategizer as _, Supervisor as _, telemetry::metrics::has_metric_value,
+    };
+    use commonware_utils::{NZU16, NZUsize, non_empty_range};
     use constantinople_engine::ThresholdScheme;
     use constantinople_primitives::{
         Block, Header, Sealable, TRANSACTION_NAMESPACE, Transaction, TransactionPublicKey,
@@ -582,17 +608,16 @@ mod tests {
     #[test]
     fn finalized_block_completion_implies_exact_persistence() {
         commonware_runtime::tokio::Runner::new(
-            commonware_runtime::tokio::Config::default()
-                .with_worker_threads(1)
-                .with_max_blocking_threads(1),
+            commonware_runtime::tokio::Config::default().with_worker_threads(1),
         )
         .start(|context| async move {
             let store = crate::test_store::GatedIngestStore::open(0..1)
                 .await
                 .expect("spawn gated Store");
+            let strategy = context.strategy(NZUsize!(2));
             let (reporter, uploader) = TestReporter::connect(
-                &context.child("metrics"),
-                &tokio::runtime::Handle::current(),
+                context.child("metrics"),
+                strategy.clone(),
                 &store.url,
                 None,
                 1,
@@ -620,9 +645,8 @@ mod tests {
             let mut wait = Box::pin(completion.wait());
             let arrived =
                 tokio::time::timeout(Duration::from_secs(5), store.wait_for_ingests(1)).await;
-            let mut probe = tokio::task::spawn_blocking(|| {});
-            let probe_result = tokio::time::timeout(Duration::from_secs(1), &mut probe).await;
-            let probe_completed = matches!(&probe_result, Ok(Ok(())));
+            // Preparation has released the pool while the Store holds the commit.
+            let pool_free = super::super::pool_workers_are_free(&strategy, 2).await;
             assert!(
                 tokio::time::timeout(Duration::from_millis(10), wait.as_mut())
                     .await
@@ -633,21 +657,14 @@ mod tests {
             let persisted = tokio::time::timeout(Duration::from_secs(5), wait).await;
             if persisted.is_err() {
                 uploader.abort();
-                probe.abort();
             }
             persisted
-                .expect("upload must not deadlock the blocking pool")
+                .expect("upload must complete after the Store releases it")
                 .expect("finalized block upload completes");
-            if probe_result.is_err() {
-                let drained = tokio::time::timeout(Duration::from_secs(5), &mut probe).await;
-                if drained.is_err() {
-                    uploader.abort();
-                    probe.abort();
-                }
-                drained
-                    .expect("probe must not deadlock the blocking pool")
-                    .expect("probe completes after persistence");
-            }
+            assert!(
+                pool_free,
+                "Store waits must not hold the strategy's workers"
+            );
 
             let client = SimplexReader::new(
                 crate::namespaces::simplex_client(
@@ -701,10 +718,6 @@ mod tests {
             uploader.await.expect("uploader exits cleanly");
             store.shutdown().await;
             arrived.expect("upload reaches Store");
-            assert!(
-                probe_completed,
-                "Store waits must not occupy the blocking pool"
-            );
         });
     }
 
@@ -714,14 +727,9 @@ mod tests {
             let (server, url) = exoware_simulator::open_temp()
                 .await
                 .expect("spawn simulator");
-            let (reporter, uploader) = TestReporter::connect(
-                &context.child("metrics"),
-                &tokio::runtime::Handle::current(),
-                &url,
-                None,
-                1,
-            )
-            .expect("reporter connects");
+            let (reporter, uploader) =
+                TestReporter::connect(context.child("metrics"), Sequential, &url, None, 1)
+                    .expect("reporter connects");
             let block = test_block(1);
             let digest = *block.seal();
 
@@ -764,8 +772,8 @@ mod tests {
     fn publish_finalized_block_reports_stopped_uploader() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let (reporter, uploader) = TestReporter::connect(
-                &context.child("metrics"),
-                &tokio::runtime::Handle::current(),
+                context.child("metrics"),
+                Sequential,
                 "http://127.0.0.1:1",
                 None,
                 1,
@@ -789,8 +797,8 @@ mod tests {
     fn finalized_block_completion_reports_stopped_uploader() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let (reporter, uploader) = TestReporter::connect(
-                &context.child("metrics"),
-                &tokio::runtime::Handle::current(),
+                context.child("metrics"),
+                Sequential,
                 "http://127.0.0.1:1",
                 None,
                 1,
@@ -819,8 +827,8 @@ mod tests {
                 .await
                 .expect("spawn observed Store");
             let (reporter, uploader) = TestReporter::connect(
-                &context.child("metrics"),
-                &tokio::runtime::Handle::current(),
+                context.child("metrics"),
+                Sequential,
                 &store.url,
                 Some("writer-key"),
                 1,
@@ -874,13 +882,24 @@ mod tests {
                 .expect("simplex namespace"),
             );
             let (tx, rx) = mpsc::channel(2);
-            let uploader = tokio::spawn(run_uploader::<
-                Sha256,
-                ed25519::VerifyingKey,
-                ThresholdScheme<ed25519::VerifyingKey, MinSig>,
-            >(
-                client, rx, 2, commit_metrics, metrics.clone()
-            ));
+            let uploader_metrics = metrics.clone();
+            let uploader = context.child("uploader").spawn(move |context| {
+                run_uploader::<
+                    _,
+                    Sha256,
+                    ed25519::VerifyingKey,
+                    ThresholdScheme<ed25519::VerifyingKey, MinSig>,
+                    _,
+                >(
+                    context,
+                    client,
+                    Sequential,
+                    rx,
+                    2,
+                    commit_metrics,
+                    uploader_metrics,
+                )
+            });
             let first_block = test_block(1);
             let first_finalization = test_finalization(&first_block);
             let second_block = test_block(2);

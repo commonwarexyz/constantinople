@@ -3,10 +3,11 @@
 mod cli;
 mod config;
 mod indexer;
+#[cfg(test)]
+mod io_uring_tests;
 mod relayer;
 mod run;
 mod state_reader;
-mod telemetry;
 
 use clap::Parser;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};

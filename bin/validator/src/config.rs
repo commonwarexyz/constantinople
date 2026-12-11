@@ -22,8 +22,12 @@ pub(crate) const fn default_rayon_threads() -> usize {
     2
 }
 
+/// Fewest indexer Rayon threads. A one-thread strategy runs every job inline on
+/// the calling runtime worker.
+pub(crate) const MIN_PUBLISHER_RAYON_THREADS: usize = 2;
+
 pub(crate) const fn default_publisher_rayon_threads() -> NonZeroUsize {
-    NZUsize!(2)
+    NZUsize!(MIN_PUBLISHER_RAYON_THREADS)
 }
 
 pub(crate) const fn default_metrics_port() -> u16 {
@@ -74,7 +78,8 @@ pub struct IndexerConfig {
     /// API key used by the writer Store clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Rayon threads reserved for index publication.
+    /// Rayon threads reserved for index publication, capture and payload
+    /// decoding. At least two, so CPU work leaves the runtime's workers.
     #[serde(default = "default_publisher_rayon_threads")]
     pub publisher_rayon_threads: NonZeroUsize,
     /// Caps concurrent uploads after byte admission.
@@ -134,8 +139,7 @@ pub struct ValidatorConfig {
     pub secondary_validators: Vec<String>,
     /// Logging verbosity.
     pub log_level: String,
-    /// Worker threads of the io_uring runtime, and of the tokio runtime for
-    /// HTTP servers and Store clients.
+    /// Worker threads of the io_uring runtime.
     pub worker_threads: usize,
     /// Rayon threads for parallel verification.
     #[serde(default = "default_rayon_threads")]
@@ -251,8 +255,7 @@ pub struct LoadedConfig {
     pub startup: StartupModeConfig,
     /// Logging verbosity.
     pub log_level: String,
-    /// Worker threads of the io_uring runtime, and of the tokio runtime for
-    /// HTTP servers and Store clients.
+    /// Worker threads of the io_uring runtime.
     pub worker_threads: usize,
     /// Rayon threads for parallel verification.
     pub rayon_threads: usize,
@@ -382,6 +385,12 @@ fn decode_with_network(
     }
     if config.indexer.is_some() && config.relayer.is_some() {
         panic!("relayer and indexer configs cannot be enabled on the same secondary");
+    }
+    if let Some(indexer) = &config.indexer {
+        assert!(
+            indexer.publisher_rayon_threads.get() >= MIN_PUBLISHER_RAYON_THREADS,
+            "indexer publisher_rayon_threads must be at least {MIN_PUBLISHER_RAYON_THREADS}"
+        );
     }
     let genesis_leader = decode_public_key("genesis_leader", &config.genesis_leader);
     let listen_bind: SocketAddr = format!("0.0.0.0:{}", config.listen_port)
@@ -589,7 +598,7 @@ mod tests {
     };
     use commonware_cryptography_curve25519::signing as ed25519;
     use commonware_formatting::hex;
-    use commonware_utils::{N3f1, TryCollect};
+    use commonware_utils::{N3f1, NZUsize, TryCollect};
     use std::{
         collections::BTreeMap,
         fs,
@@ -847,6 +856,26 @@ mod tests {
         assert_eq!(
             decode_proposal_config(&cluster, minimum).max_propose_bytes,
             minimum
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "indexer publisher_rayon_threads must be at least 2")]
+    fn rejects_single_threaded_indexer_pool() {
+        let cluster = Cluster::new(2, 1);
+        let mut config = cluster.secondary_config(0, StartupModeConfig::MarshalSync, Vec::new());
+        config.indexer = Some(IndexerConfig {
+            publisher_rayon_threads: NZUsize!(1),
+            ..indexer_config("http://127.0.0.1:8090")
+        });
+        super::decode_with_network(
+            config,
+            "127.0.0.1:9100".parse().unwrap(),
+            cluster.primary_keys.clone(),
+            cluster.secondary_keys,
+            Vec::new(),
+            None,
+            false,
         );
     }
 

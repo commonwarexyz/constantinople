@@ -1,9 +1,19 @@
+use commonware_http::{
+    client::Connector,
+    rt::{Executor, Timer},
+};
+use commonware_runtime::{
+    MonotonicClock, Network, RecvSome, Resolver, Shutdown, SinkOf, Spawner, StreamOf,
+};
 pub use exoware_sdk::{ClientBuildError as StoreClientBuildError, StoreClient};
 use exoware_sdk::{
     ClientError, ConnectRequestCompression, RetryConfig, StoreClientBuilder,
-    transport::BalancedHttp2Config,
+    transport::{BalancedHttp2Config, Runtime},
 };
 use std::time::Duration;
+
+/// Bounds DNS resolution and every TCP connection attempt to the Store.
+const STORE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Failure from the adapter's startup readiness check.
 #[derive(Debug, thiserror::Error)]
@@ -29,15 +39,46 @@ pub fn store_client(
 }
 
 /// Balances uploads across connections and compresses large writer batches.
-/// Writer RPCs use the SDK's 30-second deadline.
-pub fn writer_store_client(
+/// Writer RPCs use the SDK's 30-second deadline. Requests run on the ambient
+/// tokio runtime, so only tests against tokio-bound Stores use it.
+#[cfg(test)]
+pub(crate) fn writer_store_client(
     url: &str,
     api_key: Option<&str>,
 ) -> Result<StoreClient, StoreClientBuildError> {
+    writer_store_client_builder(url, api_key).build()
+}
+
+/// Builds a writer Store client whose connections, connection tasks,
+/// deadlines and retry backoff run on `context`. It balances uploads across
+/// HTTP/2 connections and compresses large batches.
+///
+/// `context` supervises the client's connection tasks, so it must outlive
+/// the client.
+pub fn writer_store_client_on<E>(
+    context: &E,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<StoreClient, StoreClientBuildError>
+where
+    E: Network + Resolver + Spawner + MonotonicClock,
+    SinkOf<E>: Shutdown,
+    StreamOf<E>: RecvSome,
+{
+    let runtime = Runtime::new(
+        Executor::new(context.child("executor")),
+        Timer::new(context.child("timer")),
+        Connector::new(context.child("connector"), STORE_CONNECT_TIMEOUT),
+    );
+    writer_store_client_builder(url, api_key)
+        .runtime(runtime)
+        .build()
+}
+
+fn writer_store_client_builder(url: &str, api_key: Option<&str>) -> StoreClientBuilder {
     store_client_builder(url, api_key)
         .balanced_http2_transport(BalancedHttp2Config::default())
         .connect_request_compression(ConnectRequestCompression::Zstd { level: -1 })
-        .build()
 }
 
 fn store_client_builder(url: &str, api_key: Option<&str>) -> StoreClientBuilder {
@@ -411,5 +452,53 @@ mod tests {
             .expect_err("closed address should fail");
 
         assert!(matches!(error, StoreReadinessError::Probe(_)));
+    }
+
+    /// The Exoware simulator is tokio-bound, so it runs on its own thread while
+    /// the writer client runs on the io_uring runtime, which must never enter
+    /// a tokio runtime.
+    #[test]
+    fn writer_put_runs_on_io_uring_without_tokio() {
+        use commonware_runtime::{Runner as _, Supervisor as _, iouring};
+        use exoware_sdk::{StoreWriteBatch, keys::Key};
+
+        let (url_tx, url_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let simulator = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("simulator runtime");
+            runtime.block_on(async move {
+                let (server, url) = exoware_simulator::open_temp()
+                    .await
+                    .expect("spawn simulator");
+                url_tx.send(url).expect("send simulator URL");
+                let _ = stop_rx.await;
+                server.abort();
+            });
+        });
+        let url = url_rx.recv().expect("simulator URL");
+
+        iouring::Runner::default().start(|context| async move {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let store = super::writer_store_client_on(&context.child("store"), &url, None)
+                .expect("writer client builds");
+            let mut batch = StoreWriteBatch::new();
+            batch
+                .push(
+                    &store.unprefixed(),
+                    &Key::from_static(b"io-uring"),
+                    Bytes::from_static(b"value"),
+                )
+                .expect("stage row");
+            let sequence = batch.commit(&store).await.expect("put commits");
+            assert!(sequence > 0);
+            assert!(tokio::runtime::Handle::try_current().is_err());
+        });
+
+        let _ = stop_tx.send(());
+        simulator.join().expect("simulator thread");
     }
 }

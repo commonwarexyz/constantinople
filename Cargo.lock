@@ -1283,7 +1283,7 @@ dependencies = [
 [[package]]
 name = "commonware-actor"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1296,7 +1296,7 @@ dependencies = [
 [[package]]
 name = "commonware-allocator"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "cc",
  "commonware-macros",
@@ -1306,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "commonware-broadcast"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "commonware-actor",
  "commonware-codec",
@@ -1322,7 +1322,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1340,7 +1340,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1351,7 +1351,7 @@ dependencies = [
 [[package]]
 name = "commonware-coding"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1367,7 +1367,7 @@ dependencies = [
 [[package]]
 name = "commonware-conformance"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "commonware-conformance-macros",
  "commonware-formatting",
@@ -1381,7 +1381,7 @@ dependencies = [
 [[package]]
 name = "commonware-conformance-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1391,7 +1391,7 @@ dependencies = [
 [[package]]
 name = "commonware-consensus"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1424,7 +1424,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1467,7 +1467,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-curve25519"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1487,7 +1487,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-fn-dsa"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1504,7 +1504,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-ml-dsa"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "aws-lc-rs",
@@ -1524,7 +1524,7 @@ dependencies = [
 [[package]]
 name = "commonware-deployer"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1534,7 +1534,7 @@ dependencies = [
 [[package]]
 name = "commonware-formatting"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "commonware-macros",
  "const-hex",
@@ -1543,7 +1543,7 @@ dependencies = [
 [[package]]
 name = "commonware-glue"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "ahash",
  "bytes",
@@ -1569,9 +1569,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-http"
+version = "2026.11.0"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "commonware-macros",
+ "commonware-runtime",
+ "commonware-utils",
+ "futures",
+ "futures-timer",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "opentelemetry",
+ "opentelemetry-http",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "rustls",
+ "thiserror",
+ "tower-service",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "commonware-invariants"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "commonware-formatting",
@@ -1584,7 +1615,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "commonware-macros-impl",
  "tokio",
@@ -1593,7 +1624,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros-impl"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1605,7 +1636,7 @@ dependencies = [
 [[package]]
 name = "commonware-math"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1620,7 +1651,7 @@ dependencies = [
 [[package]]
 name = "commonware-p2p"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "commonware-actor",
@@ -1645,7 +1676,7 @@ dependencies = [
 [[package]]
 name = "commonware-parallel"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1660,7 +1691,7 @@ dependencies = [
 [[package]]
 name = "commonware-resolver"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -1681,7 +1712,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -1722,7 +1753,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1733,7 +1764,7 @@ dependencies = [
 [[package]]
 name = "commonware-storage"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -1757,7 +1788,7 @@ dependencies = [
 [[package]]
 name = "commonware-stream"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "arbitrary",
  "commonware-codec",
@@ -1774,7 +1805,7 @@ dependencies = [
 [[package]]
 name = "commonware-utils"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=e8bfa4cdecfadded8605f8d6993818bdb3fae98c#e8bfa4cdecfadded8605f8d6993818bdb3fae98c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5#10e4f99ccc347fb4aa0fd16d46d63009c8b13ca5"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -2052,6 +2083,7 @@ dependencies = [
  "commonware-cryptography-curve25519",
  "commonware-deployer",
  "commonware-glue",
+ "commonware-http",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",
@@ -2104,6 +2136,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-curve25519",
  "commonware-formatting",
+ "commonware-http",
  "commonware-math",
  "commonware-parallel",
  "commonware-runtime",
@@ -2113,8 +2146,9 @@ dependencies = [
  "criterion",
  "derive_more",
  "futures",
+ "http-body-util",
+ "hyper-util",
  "rand 0.10.2",
- "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -2192,6 +2226,7 @@ dependencies = [
  "commonware-deployer",
  "commonware-formatting",
  "commonware-glue",
+ "commonware-http",
  "commonware-macros",
  "commonware-p2p",
  "commonware-parallel",
@@ -2205,16 +2240,20 @@ dependencies = [
  "constantinople-mempool",
  "constantinople-primitives",
  "futures",
- "reqwest",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "serde_yaml",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http 0.6.11",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
 ]
 
@@ -4054,9 +4093,9 @@ dependencies = [
 
 [[package]]
 name = "http-body"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1efedce1fb8e6913f23e0c92de8e62cd5b772a67e7b3946df930a62566c93184"
+checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
 dependencies = [
  "bytes",
  "http",
@@ -4064,9 +4103,9 @@ dependencies = [
 
 [[package]]
 name = "http-body-util"
-version = "0.1.3"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b021d93e26becf5dc7e1b75b1bed1fd93124b374ceb73f43d4d4eafec896a64a"
+checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
 dependencies = [
  "bytes",
  "futures-core",
@@ -5964,8 +6003,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "serde",
- "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -6121,9 +6158,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.41"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b92b125634d9b795e7beca796cc790df15a7fb38323bf3196fda83292d06b1f"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -6185,9 +6222,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -7050,10 +7087,12 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
 ]
 

@@ -3,18 +3,20 @@
 use super::{
     DURATION_BUCKETS, EngineCapturedUpload, EngineFinalizationReader, FinalizedPayloads,
     queue::{FinalizedQueueRecord, FinalizedQueueWriter, LatestCaptureReceipt},
-    run_blocking,
     traces::CaptureTraces,
 };
-use commonware_codec::Encode;
+use commonware_codec::{Encode, EncodeSize as _};
 use commonware_cryptography::sha256::Sha256;
 use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_parallel::Rayon;
 use commonware_runtime::{
     Metrics,
     telemetry::metrics::{Histogram, MetricsExt as _},
 };
+use commonware_storage::Context as StorageContext;
 use constantinople_application::consensus::FinalizedArtifacts;
 use constantinople_engine::types::EngineBlock;
+use constantinople_indexer::publisher::spawn_cpu;
 use std::{
     sync::{Arc, OnceLock},
     time::Instant,
@@ -68,18 +70,32 @@ enum CapturePosition {
     Next,
 }
 
-#[derive(Clone)]
-pub(super) struct FinalizedUploadProducer {
-    pub(super) sidecar: tokio::runtime::Handle,
-    pub(super) writer: FinalizedQueueWriter,
-    pub(super) payloads: FinalizedPayloads,
+pub(super) struct FinalizedUploadProducer<E: StorageContext> {
+    /// Runs capture construction and encoding.
+    pub(super) strategy: Rayon,
+    pub(super) writer: FinalizedQueueWriter<E>,
+    pub(super) payloads: FinalizedPayloads<E>,
     pub(super) receipt: Arc<Mutex<Option<LatestCaptureReceipt>>>,
     pub(super) capture_metrics: FinalizedCaptureMetrics,
     pub(super) finalizations: Arc<OnceLock<EngineFinalizationReader>>,
     pub(super) traces: CaptureTraces,
 }
 
-impl FinalizedUploadProducer {
+impl<E: StorageContext> Clone for FinalizedUploadProducer<E> {
+    fn clone(&self) -> Self {
+        Self {
+            strategy: self.strategy.clone(),
+            writer: self.writer.clone(),
+            payloads: self.payloads.clone(),
+            receipt: self.receipt.clone(),
+            capture_metrics: self.capture_metrics.clone(),
+            finalizations: self.finalizations.clone(),
+            traces: self.traces.clone(),
+        }
+    }
+}
+
+impl<E: StorageContext> FinalizedUploadProducer<E> {
     pub(super) async fn enqueue(
         self,
         block: EngineBlock<Sha256, VerifyingKey>,
@@ -122,11 +138,12 @@ impl FinalizedUploadProducer {
             .finalization_lookup
             .observe(started.elapsed().as_secs_f64());
 
-        // Await the CPU work on the sidecar's blocking pool so runtime workers
-        // stay available while capture ordering is preserved.
+        // Await the CPU work on the indexer's pool so runtime workers stay
+        // available while capture ordering is preserved.
         let construct_started = Instant::now();
         let construct_span = info_span!("indexer.capture.construct", height);
-        let (receipt, encoded) = run_blocking(&self.sidecar, move || {
+        let work_size = block.body.encode_size();
+        let (receipt, encoded) = spawn_cpu(&self.strategy, work_size, move || {
             construct_span.in_scope(|| {
                 let upload = info_span!("indexer.capture.artifacts", height)
                     .in_scope(|| {

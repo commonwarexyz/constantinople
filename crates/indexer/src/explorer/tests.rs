@@ -87,9 +87,9 @@ struct FixtureStore {
     client: StoreClient,
     router: Router,
     publisher: Publisher<Sha256, VerifyingKey>,
-    worker: tokio::task::JoinHandle<()>,
+    worker: commonware_runtime::Handle<()>,
     reporter: CertificateReporter<Sha256, VerifyingKey, Scheme>,
-    reporter_worker: tokio::task::JoinHandle<()>,
+    reporter_worker: commonware_runtime::Handle<()>,
 }
 
 impl FixtureStore {
@@ -100,6 +100,7 @@ impl FixtureStore {
         let client = writer_store_client(&store.url, Some("explorer-fixture")).unwrap();
         let router = router(&client, None).unwrap();
         let (publisher, worker) = Publisher::connect(
+            context.child("publisher"),
             &store.url,
             Some("explorer-fixture"),
             4,
@@ -111,8 +112,8 @@ impl FixtureStore {
         .unwrap();
         let (reporter, reporter_worker) =
             CertificateReporter::<Sha256, VerifyingKey, Scheme>::connect(
-                &context.child("certificates"),
-                &tokio::runtime::Handle::current(),
+                context.child("certificates"),
+                Sequential,
                 &store.url,
                 Some("explorer-fixture"),
                 4,
