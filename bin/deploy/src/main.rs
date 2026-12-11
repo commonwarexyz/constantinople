@@ -120,13 +120,13 @@ pub(crate) struct GenerateArgs {
     /// Logging verbosity (e.g. info, debug, trace).
     #[arg(long, default_value = "info")]
     log_level: String,
-    /// Tokio worker threads per validator runtime.
+    /// Worker threads per validator for its io_uring and tokio runtimes.
     #[arg(long, default_value_t = 2)]
     worker_threads: usize,
     /// Rayon threads per validator for parallel verification.
     #[arg(long, default_value_t = 2)]
     rayon_threads: usize,
-    /// Override Tokio worker threads for the indexer secondary.
+    /// Override worker threads for the indexer secondary.
     #[arg(long)]
     indexer_worker_threads: Option<NonZeroUsize>,
     /// Override engine Rayon threads for the indexer secondary.
@@ -466,7 +466,7 @@ pub(crate) struct ValidatorConfig {
     secondary_validators: Vec<String>,
     /// Logging verbosity.
     log_level: String,
-    /// Tokio worker threads.
+    /// Worker threads of the io_uring and tokio runtimes.
     worker_threads: usize,
     /// Rayon threads for parallel verification.
     rayon_threads: usize,

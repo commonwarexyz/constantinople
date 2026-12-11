@@ -31,10 +31,48 @@ pub use qmdb::Publisher;
 pub use sql::SqlRow;
 use std::{
     future::Future,
+    pin::Pin,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::time::sleep;
-use tracing::{Instrument as _, field, info_span, warn};
+use tokio::{
+    task::{JoinError, JoinHandle},
+    time::sleep,
+};
+use tracing::{Instrument as _, dispatcher, field, info_span, warn};
+
+/// A task spawned for its parent that aborts when its handle drops, as a
+/// Commonware runtime aborts a task's children when the task exits.
+struct ChildTask<T>(JoinHandle<T>);
+
+impl<T: Send + 'static> ChildTask<T> {
+    fn spawn(future: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(tokio::spawn(future))
+    }
+}
+
+impl<T> Future for ChildTask<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for ChildTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `work` on the tokio blocking pool under the caller's tracing subscriber.
+async fn spawn_blocking<T>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, JoinError>
+where
+    T: Send + 'static,
+{
+    let subscriber = dispatcher::get_default(Clone::clone);
+    tokio::task::spawn_blocking(move || dispatcher::with_default(&subscriber, work)).await
+}
 
 // Resolve the subsecond differences between preparation and Store commits.
 const COMMIT_DURATION_BUCKETS: [f64; 27] = [

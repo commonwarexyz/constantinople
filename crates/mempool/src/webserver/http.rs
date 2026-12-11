@@ -378,7 +378,8 @@ where
 /// - `200 OK` and account JSON if the account exists.
 /// - `404 Not Found` if the account has not been written.
 /// - `400 Bad Request` if the path is not a valid public key hex string.
-/// - `503 Service Unavailable` if the state database has not been attached yet.
+/// - `503 Service Unavailable` if the state database has not been attached yet
+///   or the account state cannot be read.
 async fn fetch_account<C, P, H, St>(
     State(state): State<SharedState<C, P, H, St>>,
     Path(public_key): Path<String>,
@@ -404,10 +405,11 @@ where
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     };
 
-    reader.get(public_key).await.map_or_else(
-        || (StatusCode::NOT_FOUND, String::new()),
-        |account| ok_json(&AccountResponse::from(account)),
-    )
+    match reader.get(public_key).await {
+        Ok(Some(account)) => ok_json(&AccountResponse::from(account)),
+        Ok(None) => (StatusCode::NOT_FOUND, String::new()),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -475,7 +477,7 @@ mod tests {
     ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
         let (sender, receiver) = mpsc::channel(1);
         let state = Arc::new(AppState {
-            mailbox: super::super::mailbox::Mailbox::new(sender),
+            mailbox: super::super::mailbox::Mailbox::new(sender, tokio::runtime::Handle::current()),
             namespace: HTTP_TEST_NAMESPACE,
             max_batch_bytes,
             strategy: Sequential,

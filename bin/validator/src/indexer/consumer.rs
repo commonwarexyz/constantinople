@@ -8,14 +8,15 @@ use super::{
         FinalizedQueueReader, FinalizedQueueRecord, FinalizedQueueWriter, FinalizedReceiptStore,
         LatestCaptureReceipt, pruned_record_boundary,
     },
+    run_blocking,
     traces::CaptureTraces,
 };
 use bytes::Bytes;
 use commonware_codec::Decode as _;
 use commonware_runtime::{
     Clock, Handle, Metrics, Spawner as _, Supervisor as _,
+    iouring::Context as RuntimeContext,
     telemetry::metrics::{Histogram, HistogramExt as _, MetricsExt as _},
-    tokio::Context as RuntimeContext,
 };
 use commonware_storage::queue;
 use constantinople_indexer::publisher::{
@@ -87,6 +88,7 @@ impl FinalizedUploadMetrics {
 }
 
 pub(super) struct FinalizedUploadConsumer {
+    pub(super) sidecar: tokio::runtime::Handle,
     pub(super) publisher: Arc<LazyPublisher>,
     pub(super) cert_reporter: EngineCertReporter,
     pub(super) writer: FinalizedQueueWriter,
@@ -144,6 +146,7 @@ impl PendingQueuedUpload {
 impl FinalizedUploadConsumer {
     pub(super) async fn run(self, context: RuntimeContext) {
         let Self {
+            sidecar,
             publisher,
             cert_reporter,
             writer,
@@ -181,6 +184,7 @@ impl FinalizedUploadConsumer {
                         let pending = waiting.take().expect("waiting upload exists");
                         active.push(spawn_upload(
                             &context,
+                            &sidecar,
                             publisher.clone(),
                             cert_reporter.clone(),
                             &payloads,
@@ -248,6 +252,7 @@ impl FinalizedUploadConsumer {
                 Some(reservation) => {
                     active.push(spawn_upload(
                         &context,
+                        &sidecar,
                         publisher.clone(),
                         cert_reporter.clone(),
                         &payloads,
@@ -410,6 +415,7 @@ async fn prune_finalized_queue(
 )]
 fn spawn_upload(
     context: &RuntimeContext,
+    sidecar: &tokio::runtime::Handle,
     publisher: Arc<LazyPublisher>,
     cert_reporter: EngineCertReporter,
     payloads: &FinalizedPayloads,
@@ -431,6 +437,7 @@ fn spawn_upload(
         .admission_wait
         .observe_between(admission_started, context.current());
     let height = record.height();
+    let sidecar = sidecar.clone();
     let payloads = payloads.clone();
     let metrics = metrics.clone();
     let (admitted_tx, admitted_rx) = oneshot::channel();
@@ -448,8 +455,9 @@ fn spawn_upload(
                 .await;
 
             // Decoding is CPU work over hundreds of thousands of operations, so it
-            // runs on the blocking pool instead of a runtime worker.
-            let upload = decode_finalized_payload(&context, height, bytes, &metrics).await;
+            // runs on the sidecar's blocking pool instead of a runtime worker.
+            let upload =
+                decode_finalized_payload(&context, &sidecar, height, bytes, &metrics).await;
             trace.record(
                 "block_digest",
                 tracing::field::display(upload.block().seal()),
@@ -566,6 +574,7 @@ async fn read_finalized_payload(
 
 async fn decode_finalized_payload(
     context: &RuntimeContext,
+    sidecar: &tokio::runtime::Handle,
     height: u64,
     bytes: Bytes,
     metrics: &FinalizedUploadMetrics,
@@ -574,27 +583,22 @@ async fn decode_finalized_payload(
     let scheduled = context.current();
     let parent = Span::current();
     let queued = info_span!(parent: &parent, "indexer.payload.decode_schedule", height);
-    context
-        .child("decode")
-        .shared(true)
-        .spawn(move |context| async move {
-            drop(queued);
-            let _span =
-                info_span!(parent: &parent, "indexer.payload.decode", height, bytes = bytes.len())
-                    .entered();
-            metrics
-                .decode_schedule_wait
-                .observe_between(scheduled, context.current());
-            let started = context.current();
-            let upload =
-                EngineQueuedUpload::decode_cfg(bytes, &QueuedFinalizedUploadCfg::default());
-            metrics.decode.observe_between(started, context.current());
-            upload.unwrap_or_else(|error| {
-                panic!("failed to decode finalized index payload at height {height}. {error}")
-            })
+    run_blocking(sidecar, move || {
+        drop(queued);
+        let _span =
+            info_span!(parent: &parent, "indexer.payload.decode", height, bytes = bytes.len())
+                .entered();
+        let started = SystemTime::now();
+        metrics
+            .decode_schedule_wait
+            .observe_between(scheduled, started);
+        let upload = EngineQueuedUpload::decode_cfg(bytes, &QueuedFinalizedUploadCfg::default());
+        metrics.decode.observe_between(started, SystemTime::now());
+        upload.unwrap_or_else(|error| {
+            panic!("failed to decode finalized index payload at height {height}. {error}")
         })
-        .await
-        .expect("finalized index payload decode task failed")
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -709,7 +713,7 @@ mod tests {
 
     #[test]
     fn restart_sweeps_payloads_left_after_durable_prune() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::iouring::Runner::default().start(|context| async move {
             let section = FINALIZED_QUEUE_ITEMS_PER_SECTION.get();
             let mut fixture = PruneFixture::new(&context, "sweep").await;
             let mut payload_floor = 0;
@@ -779,7 +783,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "finalized queue record at height 1 has a 0-byte payload")]
     fn restart_rejects_a_payload_left_empty_by_a_missing_read() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::iouring::Runner::default().start(|context| async move {
             let payloads = PayloadStore::new(context.child("payloads"), "emptied-payloads".into());
             let payload = payloads
                 .write(1, Bytes::from_static(b"payload"))
@@ -801,7 +805,7 @@ mod tests {
 
     #[test]
     fn restart_after_a_failed_queue_sync_recovers_from_the_queue_tail() {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+        commonware_runtime::iouring::Runner::default().start(|context| async move {
             let section = FINALIZED_QUEUE_ITEMS_PER_SECTION.get();
             let mut fixture = PruneFixture::new(&context, "failed-sync").await;
             let mut payload_floor = 0;

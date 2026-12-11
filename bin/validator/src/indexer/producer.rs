@@ -3,15 +3,15 @@
 use super::{
     DURATION_BUCKETS, EngineCapturedUpload, EngineFinalizationReader, FinalizedPayloads,
     queue::{FinalizedQueueRecord, FinalizedQueueWriter, LatestCaptureReceipt},
+    run_blocking,
     traces::CaptureTraces,
 };
 use commonware_codec::Encode;
 use commonware_cryptography::sha256::Sha256;
 use commonware_cryptography_curve25519::signing::VerifyingKey;
 use commonware_runtime::{
-    Metrics, Spawner as _, Supervisor as _,
+    Metrics,
     telemetry::metrics::{Histogram, MetricsExt as _},
-    tokio::Context as RuntimeContext,
 };
 use constantinople_application::consensus::FinalizedArtifacts;
 use constantinople_engine::types::EngineBlock;
@@ -70,7 +70,7 @@ enum CapturePosition {
 
 #[derive(Clone)]
 pub(super) struct FinalizedUploadProducer {
-    pub(super) context: Arc<RuntimeContext>,
+    pub(super) sidecar: tokio::runtime::Handle,
     pub(super) writer: FinalizedQueueWriter,
     pub(super) payloads: FinalizedPayloads,
     pub(super) receipt: Arc<Mutex<Option<LatestCaptureReceipt>>>,
@@ -122,33 +122,28 @@ impl FinalizedUploadProducer {
             .finalization_lookup
             .observe(started.elapsed().as_secs_f64());
 
-        // Await the CPU work on the blocking pool so async workers stay
-        // available while capture ordering is preserved.
+        // Await the CPU work on the sidecar's blocking pool so runtime workers
+        // stay available while capture ordering is preserved.
         let construct_started = Instant::now();
         let construct_span = info_span!("indexer.capture.construct", height);
-        let (receipt, encoded) = self
-            .context
-            .child("construct")
-            .shared(true)
-            .spawn(move |_| async move {
-                construct_span.in_scope(|| {
-                    let upload = info_span!("indexer.capture.artifacts", height)
-                        .in_scope(|| {
-                            EngineCapturedUpload::from_finalized_artifacts(
-                                &block,
-                                finalization,
-                                current_time_micros(),
-                                artifacts,
-                            )
-                        })
-                        .expect("captured finalized artifacts must form a valid queue entry");
-                    let encoded =
-                        info_span!("indexer.capture.encode", height).in_scope(|| upload.encode());
-                    (LatestCaptureReceipt::from_upload(&upload), encoded)
-                })
+        let (receipt, encoded) = run_blocking(&self.sidecar, move || {
+            construct_span.in_scope(|| {
+                let upload = info_span!("indexer.capture.artifacts", height)
+                    .in_scope(|| {
+                        EngineCapturedUpload::from_finalized_artifacts(
+                            &block,
+                            finalization,
+                            current_time_micros(),
+                            artifacts,
+                        )
+                    })
+                    .expect("captured finalized artifacts must form a valid queue entry");
+                let encoded =
+                    info_span!("indexer.capture.encode", height).in_scope(|| upload.encode());
+                (LatestCaptureReceipt::from_upload(&upload), encoded)
             })
-            .await
-            .expect("finalized index payload construction task failed");
+        })
+        .await;
         self.capture_metrics
             .construct
             .observe(construct_started.elapsed().as_secs_f64());
