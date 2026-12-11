@@ -13,7 +13,7 @@ use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _, Read as _, ReadExt as _};
 use commonware_cryptography::{Hasher as _, Signer as _, secp256r1::standard as secp256r1, sha256};
 use commonware_cryptography_curve25519::signing as ed25519;
-use commonware_parallel::Rayon;
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{Runner as _, deterministic};
 use commonware_utils::{NZUsize, test_rng};
 use constantinople_primitives::{
@@ -212,7 +212,8 @@ fn verify(cache: &PublicKeyCache, body: &[LazySignedTransaction<TestHasher>], st
 }
 
 fn bench(c: &mut Criterion) {
-    let strategy = Rayon::new(NZUsize!(WORKERS)).expect("rayon pool must build");
+    let strategy =
+        Rayon::new(ThreadPoolBuilder::new(NZUsize!(WORKERS))).expect("rayon pool must build");
     let mut group = c.benchmark_group("verify");
     group.sample_size(10);
     for shape in SHAPES {

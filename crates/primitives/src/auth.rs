@@ -2,7 +2,9 @@
 
 use crate::{PublicKeyCache, SignedTransaction};
 use bytes::BufMut;
-use commonware_codec::{Buf, Copying, EncodeSize, Error, FixedSize, Read, ReadExt as _, Write};
+use commonware_codec::{
+    Buf, Decode as _, Encode as _, EncodeSize, Error, FixedSize, Read, ReadExt as _, Write,
+};
 use commonware_cryptography::{
     BatchEntry, BatchVerifier, Hasher, secp256r1::standard as secp256r1, sha256,
 };
@@ -16,6 +18,7 @@ use core::{
 };
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey, signature::Verifier as _};
 use rand::CryptoRng;
+use std::collections::HashMap;
 
 pub(crate) const ED25519_SCHEME: u8 = 0;
 pub(crate) const SECP256R1_SCHEME: u8 = 1;
@@ -361,8 +364,8 @@ impl From<ed25519::Signature> for TransactionSignature {
 /// each of `items`.
 ///
 /// Every Ed25519 signature is checked in one randomized batch on `strategy`.
-/// The batch verifier groups signers by their raw key encoding and
-/// decompresses each distinct key once, so Ed25519 keys bypass `cache`.
+/// Each distinct Ed25519 key is decompressed once, with the others of the
+/// call, so Ed25519 keys bypass `cache`.
 /// Secp256r1 (WebAuthn) signatures are checked individually against keys
 /// resolved through `cache`.
 ///
@@ -384,10 +387,12 @@ where
     H: Hasher,
 {
     // Split the items by scheme and reject any item that fails to decode or
-    // pairs a key with another scheme's signature. Batch entries borrow a
-    // verifying key that the transaction encoding does not hold, so Ed25519
-    // keys are copied out in item order.
-    let mut ed25519_keys = Vec::with_capacity(items.len());
+    // pairs a key with another scheme's signature. Ed25519 keys decompress
+    // when they decode, so each distinct key is collected once and every
+    // Ed25519 item, in item order, records the index of its key.
+    let mut ed25519_indices: HashMap<&[u8], usize> = HashMap::new();
+    let mut ed25519_encodings = Vec::new();
+    let mut ed25519_items = Vec::with_capacity(items.len());
     let mut secp256r1 = Vec::new();
     for item in items {
         let Some(transaction) = transaction(item) else {
@@ -398,7 +403,16 @@ where
         };
         match (sender, transaction.signature()) {
             (TransactionPublicKey::Ed25519 { encoded }, TransactionSignature::Ed25519 { .. }) => {
-                ed25519_keys.push(ed25519_key(encoded));
+                let encoded = &encoded[1..1 + ed25519::VerifyingKey::SIZE];
+                let next = ed25519_encodings.len();
+                let index = *ed25519_indices.entry(encoded).or_insert_with(|| {
+                    ed25519_encodings.push(
+                        <[u8; ed25519::VerifyingKey::SIZE]>::try_from(encoded)
+                            .expect("Ed25519 key encodings have a fixed size"),
+                    );
+                    next
+                });
+                ed25519_items.push(index);
             }
             (TransactionPublicKey::Secp256r1 { .. }, TransactionSignature::Secp256r1 { .. }) => {
                 secp256r1.push(transaction);
@@ -407,10 +421,15 @@ where
         }
     }
 
+    let Some(ed25519_keys) = ed25519_keys(ed25519_encodings) else {
+        return false;
+    };
+    let ed25519_key = |index: usize| &ed25519_keys[ed25519_items[index]];
+
     // Batch verification rejects empty input, so a batch without Ed25519
     // signatures skips it. When every item is Ed25519, entries are projected
     // straight from `items`.
-    let ed25519_valid = if ed25519_keys.is_empty() {
+    let ed25519_valid = if ed25519_items.is_empty() {
         true
     } else if secp256r1.is_empty() {
         ed25519::VerifyingKey::verify_batch(
@@ -418,13 +437,13 @@ where
             items,
             |index, item| {
                 let transaction = transaction(item).expect("every item must have decoded above");
-                ed25519_entry(namespace, transaction, &ed25519_keys[index])
+                ed25519_entry(namespace, transaction, ed25519_key(index))
             },
             strategy,
         )
     } else {
         // A mixed batch collects its Ed25519 transactions in item order, so
-        // each batch index lines up with its key in `ed25519_keys`.
+        // each batch index lines up with its entry in `ed25519_items`.
         let transactions: Vec<_> = items
             .iter()
             .filter_map(&transaction)
@@ -438,24 +457,26 @@ where
         ed25519::VerifyingKey::verify_batch(
             rng,
             &transactions,
-            |index, transaction| ed25519_entry(namespace, transaction, &ed25519_keys[index]),
+            |index, transaction| ed25519_entry(namespace, transaction, ed25519_key(index)),
             strategy,
         )
     };
     ed25519_valid && verify_secp256r1(cache, &secp256r1, strategy)
 }
 
-/// Returns the Ed25519 key held by an Ed25519 transaction public key encoding.
+/// Decodes Ed25519 key encodings in one batch.
 ///
-/// Every 32-byte string decodes, and an encoding that is not a curve point
-/// fails signature verification.
-fn ed25519_key(encoded: &[u8; TransactionPublicKey::SIZE]) -> ed25519::VerifyingKey {
-    ed25519::VerifyingKey::read(&mut Copying(&encoded[1..1 + ed25519::VerifyingKey::SIZE]))
-        .expect("Ed25519 verifying key decoding must accept any 32 bytes")
+/// Returns `None` if any encoding is not a curve point, which fails the
+/// signatures of its transactions.
+fn ed25519_keys(
+    encodings: Vec<[u8; ed25519::VerifyingKey::SIZE]>,
+) -> Option<Vec<ed25519::VerifyingKey>> {
+    let count = encodings.len();
+    Vec::<ed25519::VerifyingKey>::decode_cfg(encodings.encode(), &((count..=count).into(), ())).ok()
 }
 
 /// Builds the batch entry for an Ed25519 transaction from its signed digest
-/// and the sender key copied out by [`ed25519_key`].
+/// and the sender key decoded by [`ed25519_keys`].
 fn ed25519_entry<'a, H: Hasher>(
     namespace: &'a [u8],
     transaction: &'a SignedTransaction<H>,
@@ -599,11 +620,11 @@ fn base64_url_no_pad(bytes: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::{Sealable as _, Transaction, verify_transactions};
-    use commonware_codec::{Copying, DecodeExt as _, Encode as _};
+    use commonware_codec::{Copying, DecodeExt as _};
     use commonware_cryptography::{Signer as _, sha256::Sha256};
     use commonware_formatting::from_hex;
     use commonware_math::algebra::Random as _;
-    use commonware_parallel::{Rayon, Sequential};
+    use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::{NZUsize, test_rng};
     use core::num::NonZeroU64;
@@ -738,7 +759,7 @@ pub(crate) mod tests {
     fn verify(transactions: &[SignedTransaction<Sha256>]) -> bool {
         deterministic::Runner::default().start(|context| async move {
             let cache = PublicKeyCache::new(context, NZUsize!(16));
-            let rayon = Rayon::new(NZUsize!(4)).unwrap();
+            let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
             let sequential = verify_transactions(
                 NAMESPACE,
                 &mut test_rng(),

@@ -30,7 +30,7 @@ use tracing::{Instrument as _, error, info, info_span, warn};
 
 impl<E, H, C, S, P, I, St> Application<E, H, C, S, P, I, St>
 where
-    E: Storage + Metrics + Clock,
+    E: Storage + Metrics + Clock + Spawner,
     C: Digest,
     H: Hasher,
     P: PublicKey,

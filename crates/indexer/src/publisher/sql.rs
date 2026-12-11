@@ -86,9 +86,9 @@ pub(crate) fn encode_block_meta_row(block: BlockMetaRow) -> SqlRow {
         table: BLOCK_META_TABLE,
         values: vec![
             CellValue::UInt64(block.height),
-            CellValue::FixedBinary(block.digest.to_vec()),
+            CellValue::FixedSizeBinary(block.digest.to_vec()),
             CellValue::UInt64(block.tx_count),
-            CellValue::FixedBinary(block.transactions_root.to_vec()),
+            CellValue::FixedSizeBinary(block.transactions_root.to_vec()),
             CellValue::UInt64(block.transactions_tip),
             CellValue::UInt64(block.view),
             CellValue::Timestamp(block.finalized_ts_micros),
@@ -101,7 +101,7 @@ pub(crate) fn encode_tx_meta_row(tx: TxMetaRow) -> SqlRow {
     SqlRow {
         table: TX_META_TABLE,
         values: vec![
-            CellValue::FixedBinary(tx.digest.to_vec()),
+            CellValue::FixedSizeBinary(tx.digest.to_vec()),
             CellValue::UInt64(tx.qmdb_location),
             CellValue::Binary(tx.body.to_vec()),
             CellValue::UInt64(tx.height),
@@ -114,12 +114,12 @@ pub(crate) fn encode_tx_activity_row(tx: TxActivityRow) -> SqlRow {
     SqlRow {
         table: TX_ACTIVITY_TABLE,
         values: vec![
-            CellValue::FixedBinary(tx.account.to_vec()),
+            CellValue::FixedSizeBinary(tx.account.to_vec()),
             CellValue::UInt64(tx.height),
             CellValue::UInt64(u64::from(tx.index)),
             CellValue::UInt64(tx.role.as_u64()),
-            CellValue::FixedBinary(tx.digest.to_vec()),
-            CellValue::FixedBinary(tx.counterparty.to_vec()),
+            CellValue::FixedSizeBinary(tx.digest.to_vec()),
+            CellValue::FixedSizeBinary(tx.counterparty.to_vec()),
             CellValue::UInt64(tx.value),
             CellValue::UInt64(tx.nonce),
             CellValue::UInt64(tx.qmdb_location),
@@ -132,7 +132,7 @@ pub(crate) fn encode_account_meta_row(account: AccountMetaRow) -> SqlRow {
     SqlRow {
         table: ACCOUNT_META_TABLE,
         values: vec![
-            CellValue::FixedBinary(account.account.to_vec()),
+            CellValue::FixedSizeBinary(account.account.to_vec()),
             CellValue::UInt64(account.balance),
             CellValue::UInt64(account.nonce_base),
             CellValue::UInt64(account.nonce_bitmap),

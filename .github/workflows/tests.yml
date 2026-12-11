@@ -87,7 +87,7 @@ jobs:
       - name: Run setup
         uses: ./.github/actions/setup
         with:
-          additional-toolchain: nightly
+          additional-toolchain: nightly-2026-11-26
           additional-components: rustfmt,clippy
       - uses: taiki-e/install-action@just
       - name: fmt + lint
@@ -124,7 +124,7 @@ jobs:
       - name: Run setup
         uses: ./.github/actions/setup
         with:
-          additional-toolchain: nightly
+          additional-toolchain: nightly-2026-11-26
       - name: Install just & cargo-udeps
         uses: taiki-e/install-action@v2
         with:

@@ -4,7 +4,7 @@
 use super::{PreparedTransfer, account_slots, starting_accounts};
 use commonware_codec::FixedSize as _;
 use commonware_glue::transfers::{Plan, Selection};
-use commonware_parallel::{Rayon, Sequential, Strategy};
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use commonware_storage::qmdb::any::batch::Slot;
 use commonware_utils::TestRng;
 use constantinople_primitives::{
@@ -729,7 +729,8 @@ fn funded_state(rng: &mut TestRng, keys: &[AccountKey]) -> State {
 
 #[test]
 fn parallel_settlement_matches_model() {
-    let strategy = Rayon::new(NonZeroUsize::new(4).unwrap()).expect("rayon pool");
+    let strategy =
+        Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(4).unwrap())).expect("rayon pool");
     let keys = many_keys(40_000);
     let mut rng = TestRng::new(9);
     for (case, noise) in [0.0, 0.0, 0.0001, 0.001].into_iter().enumerate() {

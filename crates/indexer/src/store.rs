@@ -73,7 +73,7 @@ mod tests {
         routing::get,
     };
     use bytes::Bytes;
-    use exoware_sdk::{API_KEY_ENV, PrefixedStoreClient};
+    use exoware_sdk::API_KEY_ENV;
     use std::{
         process::{Command, Output},
         sync::{
@@ -127,7 +127,7 @@ mod tests {
             .expect("retry listener should bind");
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = PrefixedStoreClient::empty(store_client(&url, None).unwrap());
+        let client = store_client(&url, None).unwrap().unprefixed();
         let result = client
             .query()
             .get_with_min_sequence_number(&Bytes::from_static(b"key"), 42)
@@ -238,14 +238,14 @@ mod tests {
         });
         let client = writer_store_client(&format!("http://{address}"), None)
             .expect("writer client should build");
-        let client = PrefixedStoreClient::empty(client);
+        let client = client.unprefixed();
 
         // Stay above connectrpc's minimum-size compression policy (1 KiB) so
         // the header reflects a body that was actually compressed.
         let value = vec![0u8; 8192];
         let _ = client
             .ingest()
-            .put(&[(&Bytes::from_static(b"key"), value.as_slice())])
+            .put(&Bytes::from_static(b"key"), value.as_slice())
             .await;
         let content_encoding = receiver
             .recv()
@@ -273,7 +273,7 @@ mod tests {
         });
         let client = store_client(&format!("http://{address}"), api_key)
             .expect("authorization client should build");
-        let client = PrefixedStoreClient::empty(client);
+        let client = client.unprefixed();
         let _ = client.query().get(&Bytes::from_static(b"key")).await;
         let authorization = receiver
             .recv()

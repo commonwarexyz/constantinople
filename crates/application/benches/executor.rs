@@ -6,7 +6,7 @@ use ahash::AHashMap;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_glue::transfers::Plan;
-use commonware_parallel::{Rayon, Sequential, Strategy};
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use constantinople_application::executor::{PreparedTransfer, account_slots, starting_accounts};
 use constantinople_primitives::{Account, AccountKey, Nonce};
 use core::num::NonZeroUsize;
@@ -36,8 +36,10 @@ fn key(index: u64) -> AccountKey {
 }
 
 fn executor(c: &mut Criterion) {
-    let pool = Rayon::new(NonZeroUsize::new(WORKERS).expect("WORKERS must be nonzero"))
-        .expect("rayon pool");
+    let pool = Rayon::new(ThreadPoolBuilder::new(
+        NonZeroUsize::new(WORKERS).expect("WORKERS must be nonzero"),
+    ))
+    .expect("rayon pool");
     let mut group = c.benchmark_group("executor");
     for &transaction_count in TRANSACTION_COUNTS {
         group.throughput(Throughput::Elements(transaction_count as u64));

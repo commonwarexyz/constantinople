@@ -68,7 +68,7 @@ impl proto::ExplorerService for Service {
         _ctx: RequestContext,
         request: ServiceRequest<'_, proto::SearchRequest>,
     ) -> ServiceResult<proto::SearchResponse> {
-        let value = fixed_bytes::<32>(&request.value)?;
+        let value = fixed_bytes::<32>(request.value)?;
         connectrpc::Response::ok(self.explorer.search(value).await?)
     }
 
@@ -90,7 +90,7 @@ impl proto::ExplorerService for Service {
     ) -> ServiceResult<proto::SubmitTransactionResponse> {
         connectrpc::Response::ok(
             self.submission
-                .submit(Bytes::copy_from_slice(&request.batch))
+                .submit(Bytes::copy_from_slice(request.batch))
                 .await?,
         )
     }

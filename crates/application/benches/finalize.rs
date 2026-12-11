@@ -10,18 +10,20 @@
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
-use commonware_parallel::Rayon;
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     tokio,
 };
 use commonware_storage::{
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::full::Config as MmrConfig,
-    qmdb::{any::FixedConfig, keyless::fixed as keyless_fixed},
+    qmdb::{any::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
 use commonware_utils::{NZU64, NZUsize};
@@ -60,16 +62,13 @@ fn key(index: u64) -> AccountKey {
 
 fn state_config(strategy: Rayon, cache: &CacheRef) -> FixedConfig<EightCap, Rayon> {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "finalize-state-journal".into(),
-            metadata_partition: "finalize-state-metadata".into(),
-            items_per_blob: NZU64!(1 << 20),
-            write_buffer: NZUsize!(1 << 20),
+        merkle: MerkleConfig {
+            partition: "finalize-state-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(1 << 20),
             strategy,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "finalize-state-log".into(),
             items_per_blob: NZU64!(1 << 20),
             page_cache: cache.clone(),
@@ -79,7 +78,7 @@ fn state_config(strategy: Rayon, cache: &CacheRef) -> FixedConfig<EightCap, Rayo
         translator: EightCap,
         init_cache: Some(NZUsize!(1 << 18)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -95,7 +94,6 @@ fn transaction_config(strategy: Rayon, cache: &CacheRef) -> keyless_fixed::Compa
             write_buffer: NZUsize!(1 << 20),
             replay_buffer: NZUsize!(1 << 20),
         },
-        commit_codec_config: (),
     }
 }
 
@@ -113,7 +111,10 @@ fn transfers() -> Vec<PreparedTransfer> {
 fn main() {
     tokio::Runner::new(tokio::Config::default().with_worker_threads(8)).start(
         |context| async move {
-            let strategy = Rayon::new(NonZeroUsize::new(8).expect("threads")).expect("rayon pool");
+            let strategy = Rayon::new(ThreadPoolBuilder::new(
+                NonZeroUsize::new(8).expect("threads"),
+            ))
+            .expect("rayon pool");
             let cache = CacheRef::new(
                 paged::page_size(BLOB_PAGE_SIZE),
                 NZUsize!(CACHE_BYTES / BLOB_PAGE_SIZE as usize),

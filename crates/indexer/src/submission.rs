@@ -82,17 +82,14 @@ impl Submission {
             .as_ref()
             .ok_or_else(|| ConnectError::unavailable("relayer is not configured"))?;
         let mut status = None;
-        Ok(
-            match tokio::time::timeout(SUBMISSION_TIMEOUT, forward(relayer, batch, &mut status))
-                .await
-            {
-                Ok(response) => response,
-                Err(_) => ambiguous(
-                    "submission timed out; transaction outcome is unknown",
-                    status,
-                ),
-            },
-        )
+        let forwarded =
+            tokio::time::timeout(SUBMISSION_TIMEOUT, forward(relayer, batch, &mut status)).await;
+        Ok(forwarded.unwrap_or_else(|_| {
+            ambiguous(
+                "submission timed out; transaction outcome is unknown",
+                status,
+            )
+        }))
     }
 }
 

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -215,10 +215,10 @@ pub(crate) struct LocalArgs {
     /// Local `chain-indexer` Store port.
     #[arg(long = "chain-indexer-port", default_value_t = DEFAULT_CHAIN_INDEXER_PORT)]
     chain_indexer_port: u16,
-    /// RocksDB parallelism for the local `chain-indexer` store. Omitted
-    /// leaves RocksDB's stock parallelism.
+    /// RocksDB background jobs for the local `chain-indexer` store. Omitted
+    /// uses the store's default.
     #[arg(long = "chain-indexer-db-parallelism")]
-    chain_indexer_db_parallelism: Option<i32>,
+    chain_indexer_db_parallelism: Option<NonZeroU32>,
     /// Local `explorer-indexer` HTTP port.
     #[arg(long = "explorer-indexer-port", default_value_t = DEFAULT_EXPLORER_INDEXER_PORT)]
     explorer_indexer_port: u16,
@@ -302,10 +302,10 @@ pub(crate) struct RemoteArgs {
     /// Shared `chain-indexer` Store port.
     #[arg(long = "chain-indexer-port", default_value_t = DEFAULT_CHAIN_INDEXER_PORT)]
     chain_indexer_port: u16,
-    /// RocksDB parallelism for the shared `chain-indexer` store. Omitted
-    /// leaves RocksDB's stock parallelism.
+    /// RocksDB background jobs for the shared `chain-indexer` store. Omitted
+    /// uses the store's default.
     #[arg(long = "chain-indexer-db-parallelism")]
-    chain_indexer_db_parallelism: Option<i32>,
+    chain_indexer_db_parallelism: Option<NonZeroU32>,
     /// Shared `explorer-indexer` HTTP port.
     #[arg(long = "explorer-indexer-port", default_value_t = DEFAULT_EXPLORER_INDEXER_PORT)]
     explorer_indexer_port: u16,
@@ -530,10 +530,10 @@ pub(crate) struct ChainIndexerConfig {
     pub port: u16,
     /// Directory for chain-indexer data.
     pub data_dir: PathBuf,
-    /// RocksDB parallelism (background compaction/flush jobs). Omitted
-    /// leaves RocksDB's stock parallelism.
+    /// RocksDB background compaction and flush jobs. Omitted uses the
+    /// store's default.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub db_parallelism: Option<i32>,
+    pub db_parallelism: Option<NonZeroU32>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

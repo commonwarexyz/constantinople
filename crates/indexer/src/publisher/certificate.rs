@@ -15,7 +15,7 @@ use commonware_runtime::{
     telemetry::metrics::{Gauge, Histogram, MetricsExt as _},
 };
 use constantinople_engine::types::{EngineBlock, EngineCommitment, EngineHeader};
-use exoware_sdk::{StoreBatchUpload, StoreWriteBatch};
+use exoware_sdk::{StoreWriteBatch, StoreWriteBatchUpload};
 use exoware_simplex::{Finalized, PreparedUpload, SimplexWriter};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::time::Instant;
@@ -354,7 +354,7 @@ fn spawn_upload<Cx, H, P, S>(
 
             let receipt = async {
                 let seq = super::commit_with_retry(
-                    client.store_client().client(),
+                    client.store().client(),
                     &batch,
                     super::CommitKind::Simplex,
                     &commit_metrics,

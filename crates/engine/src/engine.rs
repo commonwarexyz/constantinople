@@ -55,12 +55,14 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{prunable, prunable::Archive as PrunableArchive},
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::full::Config as MmrConfig,
     mmr,
-    qmdb::{any::FixedConfig, keyless::fixed as keyless_fixed},
+    qmdb::{any::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
 use commonware_utils::{NZDuration, NZU64, NZUsize, non_empty_range, union};
@@ -334,6 +336,7 @@ where
                     peer_provider: config.manager.clone(),
                     blocker: config.blocker.clone(),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: MAILBOX_SIZE,
                     me: Some(config.signer.public_key()),
                     fetch_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
@@ -350,6 +353,7 @@ where
                     peer_provider: config.manager.clone(),
                     blocker: config.blocker.clone(),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: MAILBOX_SIZE,
                     me: Some(config.signer.public_key()),
                     fetch_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
@@ -730,16 +734,20 @@ where
     P: PublicKey,
 {
     (
-        StateSyncTarget::new(
-            block.header.state_root,
-            non_empty_range!(
+        StateSyncTarget {
+            root: block.header.state_root,
+            range: non_empty_range!(
                 mmr::Location::new(block.header.state_range.start()),
                 mmr::Location::new(block.header.state_range.end())
             ),
-        ),
+        },
+        // A compact database retains only its last commit.
         TransactionHistoryTarget {
             root: block.header.transactions_root,
-            size: mmr::Location::new(block.header.transactions_range.end()),
+            range: non_empty_range!(
+                mmr::Location::new(block.header.transactions_range.end() - 1),
+                mmr::Location::new(block.header.transactions_range.end())
+            ),
         },
     )
 }
@@ -823,16 +831,13 @@ where
     T: Strategy,
 {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: format!("{partition_prefix}-state-journal"),
-            metadata_partition: format!("{partition_prefix}-state-metadata"),
-            items_per_blob: ITEMS_PER_BLOB,
-            write_buffer: DB_WRITE_BUFFER,
+        merkle: MerkleConfig {
+            partition: format!("{partition_prefix}-state-metadata"),
+            resident_height: ResidentHeight::default(),
             replay_buffer: REPLAY_BUFFER,
             strategy,
-            page_cache: page_cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: format!("{partition_prefix}-state-log"),
             items_per_blob: ITEMS_PER_BLOB,
             page_cache: page_cache.clone(),
@@ -842,7 +847,7 @@ where
         translator: EightCap,
         init_cache: Some(STATE_INIT_CACHE_SIZE),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -865,7 +870,6 @@ where
             write_buffer: DB_WRITE_BUFFER,
             replay_buffer: REPLAY_BUFFER,
         },
-        commit_codec_config: (),
     }
 }
 

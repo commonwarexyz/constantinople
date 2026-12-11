@@ -4,13 +4,17 @@ use crate::{
     store::writer_store_client,
 };
 use exoware_server::{
-    AppState, Query, QueryResult, QueryState, RangeScan, RangeScanBatch, RangeScanResult, Sequence,
+    AppState, GetManyScan, GetManyScanBatch, GetManyScanResult, Query, QueryResult, QueryState,
+    RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, ScanRange, Sequence,
     connect_stack, query_service,
 };
 use exoware_simulator::RocksStore;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::Notify;
 
@@ -60,6 +64,17 @@ struct CountingScan {
     reads: Arc<Reads>,
 }
 
+impl CountingScan {
+    /// Wraps `scan` and counts it as open until it drops.
+    fn open(scan: <RocksStore as Query>::RangeScan, reads: &Arc<Reads>) -> Self {
+        reads.active_scans.fetch_add(1, Ordering::SeqCst);
+        Self {
+            scan,
+            reads: reads.clone(),
+        }
+    }
+}
+
 impl Drop for CountingScan {
     fn drop(&mut self) {
         if self.reads.active_scans.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -69,11 +84,46 @@ impl Drop for CountingScan {
 }
 
 impl RangeScan for CountingScan {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
-        let batch = self.scan.next_batch(max_items).await?;
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
+        let batch = self
+            .scan
+            .next_batch_bounded(max_items, target_bytes)
+            .await?;
         self.reads
             .range_rows
             .fetch_add(batch.rows.len(), Ordering::SeqCst);
+        Ok(batch)
+    }
+}
+
+/// Batch-get cursor that counts returned values.
+struct CountingGetMany {
+    scan: <RocksStore as Query>::GetManyScan,
+    reads: Arc<Reads>,
+}
+
+impl GetManyScan for CountingGetMany {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<GetManyScanBatch, String> {
+        let batch = self
+            .scan
+            .next_batch_bounded(max_items, target_bytes)
+            .await?;
+        self.reads.point_rows.fetch_add(
+            batch
+                .entries
+                .iter()
+                .filter(|(_, value)| value.is_some())
+                .count(),
+            Ordering::SeqCst,
+        );
         Ok(batch)
     }
 }
@@ -86,6 +136,7 @@ impl Sequence for CountingStore {
 
 impl Query for CountingStore {
     type RangeScan = CountingScan;
+    type GetManyScan = CountingGetMany;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let result = self.store.get(key).await?;
@@ -98,17 +149,15 @@ impl Query for CountingStore {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<GetManyScanResult<CountingGetMany>, String> {
         let result = self.store.get_many(keys).await?;
-        self.reads.point_rows.fetch_add(
-            result
-                .value
-                .iter()
-                .filter(|(_, value)| value.is_some())
-                .count(),
-            Ordering::SeqCst,
-        );
-        Ok(result)
+        Ok(GetManyScanResult {
+            scan: CountingGetMany {
+                scan: result.scan,
+                reads: self.reads.clone(),
+            },
+            sequence_number: result.sequence_number,
+        })
     }
 
     async fn range_scan(
@@ -119,12 +168,23 @@ impl Query for CountingStore {
         forward: bool,
     ) -> Result<RangeScanResult<CountingScan>, String> {
         let result = self.store.range_scan(start, end, limit, forward).await?;
-        self.reads.active_scans.fetch_add(1, Ordering::SeqCst);
         Ok(RangeScanResult {
-            scan: CountingScan {
-                scan: result.scan,
-                reads: self.reads.clone(),
-            },
+            scan: CountingScan::open(result.scan, &self.reads),
+            sequence_number: result.sequence_number,
+        })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<CountingScan>, String> {
+        let result = self.store.range_scan_many(ranges).await?;
+        Ok(RangeScanManyResult {
+            scans: result
+                .scans
+                .into_iter()
+                .map(|scan| CountingScan::open(scan, &self.reads))
+                .collect(),
             sequence_number: result.sequence_number,
         })
     }
@@ -231,7 +291,7 @@ async fn activity_cursor_seeks_read_only_the_remaining_page() {
     let schema = build_meta_schema(client.clone()).unwrap();
     let sql = SqlContext::new(client);
     let mut writer = schema.batch_writer();
-    schema.register_all(&sql).unwrap();
+    sql.register_schema(schema).unwrap();
 
     // Write one account with 4096 rows at one height, one with a row at each of
     // 4096 heights, and one whose page spans two heights. Writes must not count
