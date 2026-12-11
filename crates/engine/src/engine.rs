@@ -20,16 +20,16 @@ use crate::{
 use commonware_coding::Config as CodingConfig;
 use commonware_consensus::{
     Reporter, Reporters,
-    marshal::{
-        self, Update,
-        coding::{Marshaled, MarshaledConfig, shards, types::coding_config_for_participants},
-        core::Actor as MarshalActor,
-        resolver::p2p as marshal_resolver,
-    },
     simplex::{
         self,
         config::{Floor as SimplexFloor, ForwardPolicy, SkipBudget, SkipPolicy},
         elector::{Config as Elector, Elector as _},
+        marshal::{
+            self, Update,
+            coding::{Marshaled, MarshaledConfig, shards, types::coding_config_for_participants},
+            core::Actor as MarshalActor,
+            resolver::p2p as marshal_resolver,
+        },
     },
     types::{Epoch, FixedEpocher, ViewDelta},
 };
@@ -879,8 +879,7 @@ mod unit_tests {
     use commonware_codec::{Decode, Encode, EncodeSize};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_consensus::{
-        marshal::coding::types::Shard,
-        simplex::types::Context,
+        simplex::{marshal::coding::types::Shard, types::Context},
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{Digest, Digestible, Signer, sha256};

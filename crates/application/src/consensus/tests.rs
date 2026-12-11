@@ -5,9 +5,9 @@ use super::{
 use commonware_codec::{DecodeExt as _, Encode, EncodeSize as _, Write as _};
 use commonware_consensus::{
     Handoff,
-    marshal::ancestry,
     simplex::{
-        scheme::bls12381_threshold::standard as threshold, types::Context as SimplexContext,
+        marshal::ancestry, scheme::bls12381_threshold::standard as threshold,
+        types::Context as SimplexContext,
     },
     types::{Epoch, Round, View},
 };
@@ -153,7 +153,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
         .expect("genesis transactions");
     let state_target = state.target();
     let transaction_target = transactions.target();
-    dbs.apply((state, transactions)).await;
+    Box::pin(dbs.apply((state, transactions))).await;
     assert!(dbs.finalize().await.durable().await);
 
     let parent = genesis_block::<sha256::Digest, _, sha256::Sha256>(
@@ -922,7 +922,7 @@ fn finalized_capture_preserves_both_authenticated_ranges() {
                 );
             }
 
-            dbs.apply(proposed.merkleized).await;
+            Box::pin(dbs.apply(proposed.merkleized)).await;
             parent = proposed.block;
         }
     });
@@ -1140,7 +1140,7 @@ impl
 }
 
 impl commonware_consensus::Reporter for DelayedSource {
-    type Activity = commonware_consensus::marshal::Update<TestBlock>;
+    type Activity = commonware_consensus::simplex::marshal::Update<TestBlock>;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
         self.inner.report(activity)

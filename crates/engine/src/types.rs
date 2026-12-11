@@ -13,14 +13,17 @@ use commonware_actor::Feedback;
 use commonware_coding::ReedSolomon;
 use commonware_consensus::{
     Reporter, Reporters,
-    marshal::{
-        coding::{
-            Coding, Marshaled, shards,
-            types::{CodedBlock, StoredCodedBlock},
+    simplex::{
+        self,
+        marshal::{
+            coding::{
+                Coding, Marshaled, shards,
+                types::{CodedBlock, StoredCodedBlock},
+            },
+            core::Mailbox as MarshalMailbox,
         },
-        core::Mailbox as MarshalMailbox,
+        types::Finalization,
     },
-    simplex::{self, types::Finalization},
     types::{Epoch, FixedEpocher, Height},
 };
 use commonware_cryptography::{

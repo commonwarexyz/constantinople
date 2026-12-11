@@ -15,9 +15,9 @@ use common::{
 };
 use commonware_consensus::{
     Heightable,
-    marshal::{coding::types::coding_config_for_participants, core::CommitmentFallback},
     simplex::{
         elector::RoundRobin,
+        marshal::{coding::types::coding_config_for_participants, core::CommitmentFallback},
         types::{Finalization, Finalize, Proposal},
     },
     types::{Epoch, Round, View},

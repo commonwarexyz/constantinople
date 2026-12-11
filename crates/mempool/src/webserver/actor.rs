@@ -10,7 +10,7 @@ use super::{
 };
 use ahash::{AHashMap, AHashSet};
 use commonware_codec::EncodeSize;
-use commonware_consensus::marshal::Update;
+use commonware_consensus::simplex::marshal::Update;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Handle, Spawner, reschedule, spawn_cell};

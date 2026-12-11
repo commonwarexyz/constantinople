@@ -2,7 +2,7 @@ use crate::{ThresholdScheme, block::ApplicationBlock, types::EngineMarshalMailbo
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Heightable, Reporter,
-    marshal::{self, Identifier},
+    simplex::marshal::{self, Identifier},
     types::Height,
 };
 use commonware_cryptography::{

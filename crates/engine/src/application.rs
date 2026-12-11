@@ -5,7 +5,7 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Handoff, Reporter,
-    marshal::{Update, ancestry::Ancestry},
+    simplex::marshal::{Update, ancestry::Ancestry},
 };
 use commonware_cryptography::{
     Digested, Digestible, Hasher, PublicKey, bls12381::primitives::variant::Variant,

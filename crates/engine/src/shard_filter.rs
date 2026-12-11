@@ -86,7 +86,9 @@ mod tests {
     use bytes::Bytes;
     use commonware_codec::Encode as _;
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
-    use commonware_consensus::marshal::coding::types::{Shard, coding_config_for_participants};
+    use commonware_consensus::simplex::marshal::coding::types::{
+        Shard, coding_config_for_participants,
+    };
     use commonware_cryptography::{
         Digest as _, Signer as _,
         sha256::{self, Sha256},
