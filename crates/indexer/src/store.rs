@@ -178,9 +178,11 @@ mod tests {
         (result, requests)
     }
 
-    #[tokio::test(start_paused = true)]
+    // Real time: with paused time, tokio would skip ahead to the client's request timeout while
+    // a request is on the loopback connection.
+    #[tokio::test]
     async fn read_retries_preserve_floor_and_cap_server_hint_on_the_wire() {
-        // RetryInfo encodes a one-second hint. Both retries must use the cap.
+        // RetryInfo encodes a one-second hint. Both retries must use the 100 ms cap.
         let (result, requests) = read_retry_case(
             2,
             StatusCode::CONFLICT,
@@ -191,7 +193,9 @@ mod tests {
         assert_eq!(result.unwrap(), Some(Bytes::from_static(b"value")));
         assert_eq!(requests.len(), 3);
         for pair in requests.windows(2) {
-            assert_eq!(pair[1] - pair[0], Duration::from_millis(100));
+            let gap = pair[1] - pair[0];
+            assert!(gap >= Duration::from_millis(100), "{gap:?}");
+            assert!(gap < Duration::from_secs(1), "{gap:?}");
         }
     }
 

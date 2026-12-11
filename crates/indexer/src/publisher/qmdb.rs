@@ -618,11 +618,13 @@ where
         let targets = publication_target_client(&store)?;
         let sql_meta = sql_meta_client(&store)?;
         if require_fresh {
-            require_empty_namespace(&state, "state QMDB").await?;
-            require_empty_namespace(&transactions, "transaction QMDB").await?;
-            require_empty_namespace(&targets, "publication target").await?;
-            require_empty_namespace(&sql_meta, "SQL metadata").await?;
-            require_empty_namespace(&simplex_client(&store)?, "Simplex").await?;
+            // Each check is a Store range read, whose future is large. Boxing them keeps the
+            // connect future small.
+            Box::pin(require_empty_namespace(&state, "state QMDB")).await?;
+            Box::pin(require_empty_namespace(&transactions, "transaction QMDB")).await?;
+            Box::pin(require_empty_namespace(&targets, "publication target")).await?;
+            Box::pin(require_empty_namespace(&sql_meta, "SQL metadata")).await?;
+            Box::pin(require_empty_namespace(&simplex_client(&store)?, "Simplex")).await?;
         }
         let clients = WorkerClients {
             sql_schema: Arc::new(build_meta_schema(sql_meta).map_err(PublishError::SqlSchema)?),
