@@ -1048,11 +1048,12 @@ button:disabled {
     }
 }
 
-/* A proof value stays on one line so its operation, leaf count, and unit read together. */
+/* Keep the proof value together. Only the certificate age can wrap below it. */
 .proof-badge {
     display: inline-flex;
     align-items: baseline;
-    gap: var(--space-sm);
+    flex-wrap: wrap;
+    column-gap: var(--space-sm);
     max-width: 100%;
     white-space: nowrap;
 }
@@ -1216,10 +1217,11 @@ button:disabled {
         font-size: var(--text-sm);
     }
 
-    /* Homepage stacks histogram, statistics, then a scrolling block log. */
+    /* Short screens can scroll past the statistics to reach the block log. */
     .app__main--minimal {
         padding: 0;
         align-items: stretch;
+        overflow-y: auto;
     }
 
     .explorer-stage {
@@ -1229,6 +1231,8 @@ button:disabled {
 
     .histogram-frame {
         --histogram-column: 4px;
+        flex-shrink: 1;
+        min-height: 4rem;
         height: clamp(140px, 28dvh, 260px);
     }
 
@@ -1254,9 +1258,15 @@ button:disabled {
         grid-column: 1 / -1;
     }
 
+    .epoch-proof {
+        flex: none;
+        padding: var(--space-md) var(--gutter) 0;
+    }
+
     /* Block log rows stack: height and transaction count, then hash and time. */
     .block-log {
         width: 100%;
+        min-height: 10rem;
         padding: 0 var(--gutter) var(--gutter);
     }
 
@@ -1359,6 +1369,14 @@ button:disabled {
 }
 
 @media (max-width: 480px) {
+    .epoch-proof .verified-evidence {
+        flex-basis: 100%;
+    }
+
+    .epoch-proof .copyable {
+        flex-basis: 12ch;
+    }
+
     .wallet__actions {
         grid-template-columns: 1fr;
     }

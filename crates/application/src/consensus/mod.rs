@@ -218,10 +218,6 @@ where
     St: Strategy,
 {
     /// Creates an application.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the engine constructs the application from already grouped config"
-    )]
     pub fn new(
         context: impl Metrics,
         strategy: St,

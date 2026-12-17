@@ -2793,6 +2793,8 @@ mod tests {
 
     #[test]
     fn data_preparation_authenticates_before_metadata_decoding() {
+        use exoware_qmdb::ProofKind;
+
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let store = StoreClient::new("http://localhost:1");
             let schema = Arc::new(build_meta_schema(sql_meta_client(&store).unwrap()).unwrap());
@@ -2834,7 +2836,7 @@ mod tests {
                 schema.clone(),
                 Sequential,
                 UploadData {
-                    block: block.clone(),
+                    block,
                     finalized_ts_micros: 1,
                     state: native_state.range.clone(),
                     state_delta: CurrentStateDelta::from(native_state.boundary.clone()),
@@ -2845,18 +2847,23 @@ mod tests {
             )
             .expect("valid native current preparation");
 
-            for corrupt_state in [true, false] {
+            // The template omits the transaction. Reading metadata before
+            // authentication would report a body mismatch for the state case.
+            for expected in [ProofKind::Publication, ProofKind::OperationRange] {
                 let mut state = native_state.clone();
-                let mut transactions = queued_range(&transaction_operations, 1, 3);
-                let block = block.clone();
-
-                // Invalid bytes must fail authentication before metadata tries to decode them.
-                let range = if corrupt_state {
-                    &mut state.range
+                let mut transactions = transactions.clone();
+                if expected == ProofKind::Publication {
+                    // Current-state publications authenticate typed operations.
+                    // A different account still decodes but changes the root.
+                    let other = AccountKey::from([8; AccountKey::SIZE]);
+                    state.range.operations[0] =
+                        CapturedStateOperation::Update(UnorderedUpdate(other, Account::default()))
+                            .encode()
+                            .to_vec();
                 } else {
-                    &mut transactions
-                };
-                range.operations[0].clear();
+                    // The transaction range authenticates raw bytes before decoding.
+                    transactions.operations[0].clear();
+                }
 
                 let error = prepare_data_batch(
                     state_qmdb_client(&store).unwrap(),
@@ -2864,7 +2871,7 @@ mod tests {
                     schema.clone(),
                     Sequential,
                     UploadData {
-                        block,
+                        block: template.clone(),
                         finalized_ts_micros: 1,
                         state: state.range,
                         state_delta: CurrentStateDelta::from(state.boundary),
@@ -2875,10 +2882,10 @@ mod tests {
                 )
                 .unwrap_err();
 
-                assert!(matches!(
-                    error,
-                    PublishError::Qmdb(QmdbError::ProofVerification { .. })
-                ));
+                assert!(
+                    matches!(error, PublishError::Qmdb(QmdbError::ProofVerification { kind }) if kind == expected),
+                    "{error}"
+                );
             }
         });
     }

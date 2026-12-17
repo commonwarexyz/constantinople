@@ -3,7 +3,7 @@ import {
     type SubmissionResult,
 } from './submissionResponse.ts';
 import { boundedSubmissionSignal, SUBMISSION_TIMEOUT_MS } from './submissionRequest.ts';
-import { createExplorerClient } from './rpc.ts';
+import { createExplorerClient, MAX_RELAYER_RESPONSE_BYTES } from './rpc.ts';
 
 export async function submitTransactions(
     baseUrl: string,
@@ -25,7 +25,7 @@ export async function submitTransactions(
         if (response.outcome.case !== 'completed') throw new TransactionSubmissionError('ambiguous', 'transaction response is missing its outcome');
         const completed = response.outcome.value;
         const result = completed.result;
-        if (completed.body.length > 3 * (1024 * 1024 + 16 * 1024) + 1024) throw new TransactionSubmissionError('ambiguous', 'transaction response exceeds size limit');
+        if (completed.body.length > MAX_RELAYER_RESPONSE_BYTES) throw new TransactionSubmissionError('ambiguous', 'transaction response exceeds size limit');
         if ((completed.httpStatus === 400 || completed.httpStatus === 413) && result.case === 'rejected') {
             throw new TransactionSubmissionError('ambiguous', `indexer reported rejection (HTTP ${completed.httpStatus}); transaction inclusion is unknown`);
         }

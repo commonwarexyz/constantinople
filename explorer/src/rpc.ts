@@ -5,8 +5,11 @@ import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import { ExplorerService } from './gen/constantinople/explorer/v1/explorer_pb.ts';
 import { MAX_ANCESTRY_HEADERS, MAX_EXECUTION_HEADER_BYTES, MAX_FINALIZATION_CERTIFICATE_BYTES } from './qmdb.ts';
 
+// The indexer forwards the hex report and its decoded evidence. The outer
+// protobuf envelope has a separate allowance for status and content type.
+export const MAX_RELAYER_RESPONSE_BYTES = 3 * (MAX_FINALIZATION_CERTIFICATE_BYTES + 16 * 1024) + 1024;
+const MAX_SUBMISSION_RESPONSE_BYTES = MAX_RELAYER_RESPONSE_BYTES + 1024;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
-const MAX_SUBMISSION_RESPONSE_BYTES = 3 * (MAX_FINALIZATION_CERTIFICATE_BYTES + 16 * 1024) + 2048;
 const MAX_BLOCK_MESSAGE_BYTES = 3 * 1024 * 1024;
 
 async function boundedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {

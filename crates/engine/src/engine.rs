@@ -952,7 +952,9 @@ mod unit_tests {
 
     #[test]
     fn shard_limit_accepts_maximum_proposals() {
-        let signer = constantinople_primitives::fixtures::wallet(13);
+        // A single-leaf wallet fills the budget with the shortest admissible
+        // signatures, using the maximum number of transaction length prefixes.
+        let signer = constantinople_primitives::Wallet::restore([13; 32], 0, 0).unwrap();
         let public_key = signer.public_key();
         let transaction = Transaction::<blake3::Digest>::new(
             public_key.clone(),
@@ -984,7 +986,11 @@ mod unit_tests {
                 .root::<blake3::Blake3>(),
             state_range: non_empty_range!(u64::MAX - 1, u64::MAX),
             transactions_root: blake3::Digest::EMPTY,
-            next_epoch: None,
+            next_epoch: Some(constantinople_primitives::epoch::Checkpoint {
+                epoch: 1,
+                participants: 4,
+                root: [42; 32].into(),
+            }),
             transactions_range: non_empty_range!(u64::MAX - 1, u64::MAX),
         };
         let block: EngineBlock<blake3::Blake3, Identity> = Block::new(

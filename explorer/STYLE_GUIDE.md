@@ -127,15 +127,12 @@ A cell may carry one secondary line: a label-sized dim line that never wraps, su
 wallet balance's `nonce <n> / <n> txs`. The line keeps its height while empty, so the grid does
 not move when the value it describes arrives.
 
-**Certified age.** Every BLOCK CERT cell shows `h<height> / v<view>` followed by a live
-parenthetical age counting up from the certified timestamp, on the same line: `h202 / v216
-(14s ago)`. No cell carries a date. Where the certificate stands for the latest state (the
-account page and the wallet), the age is judged against the browser clock: green with the value
-while recent, red once older than a minute, and amber for a browser clock mismatch
-(`<n>s ahead`); the wording never changes, only the color. Block and transaction pages show the
-same age dim and unjudged, because
-their certificate is not a freshness claim. The homepage carries no age: its block log shows
-each block's timestamp. Age never invalidates a proof: the cell keeps its verified tint and label.
+**Certified age.** Every WOTS+C CERT cell shows height, epoch, view and age together,
+as in `h512 / e2 v1 (14s ago)`. On narrow panels the age can move to the next line.
+Account pages and the wallet compare the certified timestamp with the browser clock.
+The age is green while recent, red after a minute and amber when the clock is behind
+(`<n>s ahead`). Historical blocks and transactions always show a dim age. The block log
+shows each block's timestamp. Age never changes the verified tint or label.
 
 **Verified evidence.** A green check precedes a green label wherever the browser has verified
 a certificate, ancestry, or account inclusion proof. Proof panels also use a subtle green background and
@@ -144,10 +141,10 @@ verified evidence keeps its styling during refresh; request errors remain separa
 describe the specific evidence, not the authenticity of the site or the freshness of account state.
 
 **Shared proof.** Account, block, and transaction pages show their shared TRANSACTION PROOF once
-beside BLOCK CERT: the authenticated root operation and covered-leaf count written together
+beside WOTS+C CERT. Show the authenticated root operation and covered-leaf count together
 (`op<index> / <n>L`). There are no byte sizes, averages, per-row proof badges, or tooltips. The
 ACCOUNT PROOF cell shows the account update's proven location and writing height
-(`loc <n> / h<height>`). The covering snapshot is the BLOCK CERT beside it.
+(`loc <n> / h<height>`). The adjacent WOTS+C CERT identifies the covering snapshot.
 Empty pages have no multiproof to mark as verified. Proof values never break across lines.
 
 **Transaction rows.** One row design everywhere: a primary line (the accent digest link, dim
@@ -171,14 +168,15 @@ and submitted transactions that arrive later extend it downward without moving w
 shown; at ≤760px it fills the screen. Actions sit at the right above the datum grid, followed by the transfer form
 (recipient, amount, and submit on one row; stacked at ≤760px). The header shows only a sign-in
 prompt, pending action or error. The address line precedes the grid; the data row shows BALANCE and LOCAL NONCE (the browser's
-next draft nonce; the proven account nonce sits under the balance).
+next draft nonce). Show the remaining one-time keys under LOCAL NONCE and the proven account
+nonce under BALANCE.
 The balance stays unknown until an account update is verified, then carries the proven nonce
 and transaction count on its secondary line. An account the indexer reports as missing holds the
 chain's default balance, so BALANCE shows it with `new account` on the secondary line; the value
 is not authenticated and carries no check or tint. While the wallet has verified a transaction
 that the shown account state predates, the secondary line reads `updating` behind a spinner until
 state certified at or above that transaction's block arrives. The evidence row below repeats the account
-page's BLOCK CERT and ACCOUNT PROOF cells, including the certified age, and appears only with a
+page's WOTS+C CERT and ACCOUNT PROOF cells, including the certified age, and appears only with a
 verified account update. Loading and error messages
 use the dim status line beneath the grid. Submitted transactions follow under a section heading.
 
@@ -194,6 +192,10 @@ button is disabled while loading or when the field is empty.
 controls. The number describes the displayed page and changes when its verified rows arrive.
 Account history is always the complete interval; there is no sent/received filter, because a
 filtered page could not prove that it omitted nothing.
+
+**Epoch.** Above the block log, show the verified epoch and its copyable super root. Keep the
+root label with its value on phones. On short screens the histogram shrinks and the page scrolls
+so the block log stays reachable.
 
 **Block log.** A sticky, label-styled column header over full-width row buttons (height, dim hash,
 count, dim time). Beneath the height, the shared green check accompanies `cert v<view>` for a direct
