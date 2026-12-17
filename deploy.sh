@@ -18,7 +18,7 @@ usage() {
     echo "  --bandwidth-weighting <default|vpc-1|ebs-1>" >&2
     echo "                                          default vpc-1 on validators, relayer, and spammer" >&2
     echo "  --max-propose-bytes <bytes>             default 16777216 rotating, 8388608 stable" >&2
-    echo "  --spammer-accounts <count>              default derived from the block cap, 2300 at 16 MiB" >&2
+    echo "  --spammer-accounts <count>              default derived from the block cap, 2200 at 16 MiB" >&2
     echo "  --spammer-submitters <count>            default 500 rotating, 200 stable" >&2
     echo "  --max-pool-bytes <bytes>                default deploy CLI value rotating, 536870912 stable" >&2
     echo "  --storage-size <gib>                    default 300" >&2
@@ -174,14 +174,15 @@ prepare_deployment() {
         return 2
     fi
 
-    # Each spammer transfer uses a five-level wallet path. Allow 800 bytes
-    # for its 790 bytes and framing, then fit eight batches with 10% jitter.
-    local block_transfers=$((max_propose_bytes / 800))
+    # Reserve 512 bytes for the header, proof and count. Each fresh slot
+    # uses 834 bytes. Three more cover the mempool's framing allowance,
+    # which budgets two bytes per minimum-size transaction.
+    local block_transfers=$(((max_propose_bytes - 512) / 837))
     local default_accounts=$((block_transfers / 8 * 10 / 11))
     if ((default_accounts >= 100)); then
         default_accounts=$((default_accounts / 100 * 100))
-    elif ((default_accounts == 0)); then
-        default_accounts=1
+    elif ((default_accounts < 2)); then
+        default_accounts=2
     fi
 
     # Two signed batches per stream bound the spammer's memory at these stream
