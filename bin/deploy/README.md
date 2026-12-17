@@ -146,17 +146,17 @@ cargo run --bin constantinople-deploy -- generate \
 ```
 
 Add `--spammer-presigned-batches N` (default `16`) to keep more fully signed batches ready
-locally per submitter. The spammer still submits only one batch at a time to each target leader.
+locally per submitter. Each submitter waits for its current batch to resolve before sending another.
 `--spammer-accounts` configures accounts per submitter, so the generated total is
 `spammer_accounts * relayer_submitters`.
 Add `--spammer-rayon-threads N` (default `2`) to set the spammer's parallel
 signing thread count in generated local commands and remote `spammer.yaml`.
 
-The spammer uses fresh WOTS+C wallets after every restart. Each wallet has
-32 signing slots. The whole ring rotates before a batch could exhaust a
-sender. `--spammer-seed-offset` (spammer `--seed-offset`, YAML `seed_offset`)
-makes batch-size jitter reproducible. Wallet keys always come from fresh
-randomness.
+The spammer starts with fresh wallets. Each wallet has eight signing slots.
+To sign ahead without waiting for earlier payments, a submitter replaces its
+whole ring before a batch would reuse a slot. `--spammer-seed-offset`
+(spammer `--seed-offset`, YAML `seed_offset`) makes batch-size jitter
+reproducible. Wallet keys always come from fresh randomness.
 
 You can also run the spammer manually against an existing local cluster:
 

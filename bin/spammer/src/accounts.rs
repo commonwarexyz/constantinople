@@ -1,4 +1,4 @@
-//! Each submitter rotates to a fresh ring before any wallet runs out of keys.
+//! Each submitter starts a fresh ring before a batch would depend on an earlier payment.
 
 use commonware_parallel::Strategy;
 use constantinople_primitives::Wallet;
