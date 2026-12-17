@@ -4,7 +4,7 @@ use crate::{KeyUse, SLOT_COUNT, TransactionPublicKey};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::hex;
-use commonware_utils::{Array, Span};
+use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::ops::Deref;
 use derive_more::{Debug, Display};
 
@@ -17,10 +17,24 @@ pub const NONCE_BITMAP_CAPACITY: u64 = u64::BITS as u64;
 const ACCOUNT_KEY_SIZE: usize = 32;
 
 /// The initial BLAKE3 tree root stays the payment address across rotations.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, FixedArray)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, FixedArray)]
 #[fixed_array(infallible)]
 pub struct AccountKey {
     bytes: [u8; ACCOUNT_KEY_SIZE],
+}
+
+impl Ord for AccountKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        FixedBytes::new(self.bytes).cmp(&FixedBytes::new(other.bytes))
+    }
+}
+
+impl PartialOrd for AccountKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl AccountKey {
@@ -353,6 +367,24 @@ fn consume_current_nonce(base: u64, bitmap: u64) -> Option<Nonce> {
 mod tests {
     use super::*;
     use commonware_codec::{Copying, DecodeExt, FixedSize};
+
+    #[test]
+    fn account_key_order_uses_the_first_differing_byte() {
+        for i in 0..ACCOUNT_KEY_SIZE {
+            let mut lower = [0xff; ACCOUNT_KEY_SIZE];
+            let mut higher = lower;
+            lower[i] = 0x7f;
+            higher[i] = 0x80;
+            higher[i + 1..].fill(0);
+
+            let a = AccountKey::from(lower);
+            let b = AccountKey::from(higher);
+            assert_eq!(a.cmp(&b), lower.cmp(&higher));
+            assert_eq!(b.partial_cmp(&a), higher.partial_cmp(&lower));
+            assert_eq!(a.cmp(&a), core::cmp::Ordering::Equal);
+        }
+    }
+
     #[test]
     fn account_key_roundtrip_does_not_validate_public_key() {
         let mut raw = vec![0u8; AccountKey::SIZE];
