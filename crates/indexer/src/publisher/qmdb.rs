@@ -16,9 +16,7 @@ use commonware_codec::{
     Buf, Codec, Copying, DecodeExt as _, Encode, EncodeSize, Error as CodecError, FixedSize,
     RangeCfg, Read, ReadExt, Write,
 };
-use commonware_cryptography::{
-    Digest, Hasher, PublicKey, bls12381::primitives::variant::Variant, sha256::Sha256,
-};
+use commonware_cryptography::{Digest, Hasher, PublicKey, blake3::Blake3};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::{
@@ -27,29 +25,34 @@ use commonware_storage::{
         any::{
             operation::Operation as AnyOperation,
             unordered::{Operation as UnorderedOperation, Update as UnorderedUpdate},
-            value::FixedEncoding,
         },
-        current, keyless,
-        operation::Floored,
+        keyless,
+        value::FixedEncoding,
     },
 };
-use commonware_utils::sequence::FixedBytes;
+use commonware_utils::{NZUsize, sequence::FixedBytes};
 use constantinople_application::consensus::{
     FinalizedArtifacts, FinalizedRange, StateOperation as CapturedStateOperation,
     TransactionHistoryOperation,
 };
-use constantinople_engine::types::{EngineBlock, EngineFinalization};
-use constantinople_primitives::{Account, AccountKey, BlockCfg, TransactionHistoryEntry};
+use constantinople_engine::types::{EngineBlock, LightFinalization};
+use constantinople_primitives::{
+    Account, AccountKey, BlockCfg, TransactionHistoryEntry,
+    epoch::{EpochConfig, MAX_PARTICIPANTS, is_boundary},
+};
 use cpu_time::ThreadTime;
 use exoware_qmdb::{
-    CurrentBoundaryState, QmdbError,
+    QmdbError,
     adapter::upload::{
-        AuthenticatedOperationRange, prepare_authenticated_range, stage_authenticated_range,
-        stage_watermark,
+        AuthenticatedOperationRange, Publication, prepare_authenticated_range, prepare_publication,
+        stage_authenticated_range, stage_watermark,
     },
 };
-use exoware_sdk::{ClientError, PrefixedStoreClient, StoreClient, StoreWriteBatch, keys::Key};
-use exoware_sql::{BatchWriter, KvSchema};
+use exoware_sdk::{
+    ClientError, PrefixedStoreClient, StoreClient, StoreWriteBatch, StoreWriteBatchUpload as _,
+    keys::Key,
+};
+use exoware_sql::{BatchWriter, KvSchema, PreparedUpload};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::BoxFuture,
@@ -57,6 +60,7 @@ use futures::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -67,14 +71,14 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{Instrument as _, Span, debug, info_span, instrument::WithSubscriber as _, warn};
 
 const QUEUE_MAGIC: u32 = 0x4351_5545;
-const QUEUE_FORMAT_VERSION: u16 = 2;
+const QUEUE_FORMAT_VERSION: u16 = 4;
 const MAX_BUFFERED_UPLOADS: usize = 64;
 
 // Split byte-heavy SQL chunks to reduce encoding, compression, and transfer time.
-const DATA_REQUEST_BYTES: usize = 3_932_160;
+const DATA_REQUEST_BYTES: NonZeroUsize = NZUsize!(3_932_160);
 
 // Limit serial per-row Store work independently of request bytes.
-const DATA_REQUEST_ROWS: usize = 65_536;
+const DATA_REQUEST_ROWS: NonZeroUsize = NZUsize!(65_536);
 
 // Let a typical large block's chunks overlap without a second request wave.
 const MAX_CONCURRENT_CHUNKS: usize = 64;
@@ -263,8 +267,10 @@ struct CurrentStateDelta<D: Digest> {
     grafted_nodes: Vec<(Position<QmdbFamily>, D)>,
 }
 
-impl<D: Digest> From<current::batch::Boundary<QmdbFamily, D, 32>> for CurrentStateDelta<D> {
-    fn from(boundary: current::batch::Boundary<QmdbFamily, D, 32>) -> Self {
+impl<D: Digest> From<constantinople_application::consensus::StateBoundary<D>>
+    for CurrentStateDelta<D>
+{
+    fn from(boundary: constantinople_application::consensus::StateBoundary<D>) -> Self {
         Self {
             pruned_chunks: boundary.pruned_chunks,
             chunks: boundary.chunks,
@@ -312,10 +318,10 @@ pub struct QueuedFinalizedUpload<H, P, V, S = Vec<Vec<u8>>, T = Vec<Vec<u8>>>
 where
     H: Hasher,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
 {
     block: EngineBlock<H, P>,
-    finalization: Option<EngineFinalization<P, V, H>>,
+    finalization: Option<LightFinalization<P, V, H>>,
     finalized_ts_micros: i64,
     state: QueuedAuthenticatedRange<H::Digest, S>,
     state_delta: CurrentStateDelta<H::Digest>,
@@ -336,12 +342,12 @@ where
     H: Hasher,
     H::Digest: Codec,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
 {
     /// Build an entry from the exact pre-apply handoff.
     pub fn from_finalized_artifacts(
         block: &EngineBlock<H, P>,
-        finalization: Option<EngineFinalization<P, V, H>>,
+        finalization: Option<LightFinalization<P, V, H>>,
         finalized_ts_micros: i64,
         artifacts: FinalizedArtifacts<H>,
     ) -> Result<Self, PublishError> {
@@ -381,7 +387,7 @@ where
     H: Hasher,
     H::Digest: Codec,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
     S: OperationList,
     T: OperationList,
 {
@@ -393,7 +399,7 @@ where
         &self.block
     }
 
-    pub const fn finalization(&self) -> Option<&EngineFinalization<P, V, H>> {
+    pub const fn finalization(&self) -> Option<&LightFinalization<P, V, H>> {
         self.finalization.as_ref()
     }
 
@@ -408,6 +414,9 @@ where
     fn validate(&self) -> Result<(), &'static str> {
         if !self.block.verify_state_root() {
             return Err("state synchronization witness does not match the finalized header");
+        }
+        if is_boundary(self.height()) && self.finalization.is_none() {
+            return Err("epoch boundary lacks its direct finalization");
         }
         if self
             .finalization
@@ -453,14 +462,14 @@ fn validate_range<D: Digest, Ops: OperationList>(
     Ok(())
 }
 
-impl<P, V, S, T> EncodeSize for QueuedFinalizedUpload<Sha256, P, V, S, T>
+impl<P, V, S, T> EncodeSize for QueuedFinalizedUpload<Blake3, P, V, S, T>
 where
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
     S: OperationList,
     T: OperationList,
-    EngineBlock<Sha256, P>: EncodeSize,
-    EngineFinalization<P, V, Sha256>: EncodeSize,
+    EngineBlock<Blake3, P>: EncodeSize,
+    LightFinalization<P, V, Blake3>: EncodeSize,
 {
     fn encode_size(&self) -> usize {
         QUEUE_MAGIC.encode_size()
@@ -474,14 +483,14 @@ where
     }
 }
 
-impl<P, V, S, T> Write for QueuedFinalizedUpload<Sha256, P, V, S, T>
+impl<P, V, S, T> Write for QueuedFinalizedUpload<Blake3, P, V, S, T>
 where
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
     S: OperationList,
     T: OperationList,
-    EngineBlock<Sha256, P>: Write,
-    EngineFinalization<P, V, Sha256>: Write,
+    EngineBlock<Blake3, P>: Write,
+    LightFinalization<P, V, Blake3>: Write,
 {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         QUEUE_MAGIC.write(buf);
@@ -495,12 +504,12 @@ where
     }
 }
 
-impl<P, V> Read for QueuedFinalizedUpload<Sha256, P, V>
+impl<P, V> Read for QueuedFinalizedUpload<Blake3, P, V>
 where
     P: PublicKey,
-    V: Variant,
-    EngineBlock<Sha256, P>: Read<Cfg = BlockCfg>,
-    EngineFinalization<P, V, Sha256>: Read<Cfg = ()>,
+    V: EpochConfig,
+    EngineBlock<Blake3, P>: Read<Cfg = BlockCfg>,
+    LightFinalization<P, V, Blake3>: Read<Cfg = usize>,
 {
     type Cfg = QueuedFinalizedUploadCfg;
 
@@ -512,8 +521,11 @@ where
             ));
         }
         let upload = Self {
-            block: EngineBlock::<Sha256, P>::read_cfg(buf, &cfg.block)?,
-            finalization: Option::<EngineFinalization<P, V, Sha256>>::read(buf)?,
+            block: EngineBlock::<Blake3, P>::read_cfg(buf, &cfg.block)?,
+            finalization: Option::<LightFinalization<P, V, Blake3>>::read_cfg(
+                buf,
+                &(MAX_PARTICIPANTS as usize),
+            )?,
             finalized_ts_micros: i64::read(buf)?,
             state: QueuedAuthenticatedRange::read_cfg(buf, &cfg.state)?,
             state_delta: CurrentStateDelta::read(buf)?,
@@ -540,11 +552,11 @@ pub enum PublishError {
     #[error("failed to split finalized index data due to {0}")]
     Split(#[from] exoware_sdk::SplitError),
     #[error("failed to configure SQL metadata schema due to {0}")]
-    SqlSchema(String),
+    SqlSchema(datafusion::error::DataFusionError),
     #[error("failed to stage SQL metadata rows due to {0}")]
     Sql(#[from] datafusion::error::DataFusionError),
     #[error("failed to encode SQL metadata row due to {0}")]
-    SqlRow(String),
+    SqlRow(datafusion::error::DataFusionError),
     #[error("invalid durable finalized upload because {reason}")]
     InvalidQueuedUpload { reason: &'static str },
     #[error("finalized block {height} transaction {index} cannot be indexed because {reason}")]
@@ -714,7 +726,7 @@ where
         upload: QueuedFinalizedUpload<H, P, V>,
     ) -> Result<UploadCompletion, PublishError>
     where
-        V: Variant,
+        V: EpochConfig,
     {
         let enqueued_at = Instant::now();
         let height = upload.height();
@@ -1118,35 +1130,39 @@ where
             reason: "state synchronization witness does not match the finalized header",
         });
     }
-    let state_floor = upload
-        .state
-        .operations
-        .last()
-        .and_then(|encoded| StateOperation::decode(Copying(encoded.as_slice())).ok())
-        .and_then(|operation| operation.has_floor())
-        .ok_or(PublishError::InvalidQueuedUpload {
-            reason: "state operation range does not end at a valid commit floor",
-        })?;
+    // The publication witness binds both the operation log and current-state
+    // bitmap to the root in the finalized header.
     let state_span = info_span!(
         "indexer.qmdb.prepare.state",
         operations = upload.state.operations.len()
     );
-    let state = state_span
-        .in_scope(|| {
-            prepare_authenticated_range::<QmdbFamily, H, StateOperation, S>(
-                &as_authenticated_range(&upload.state, state_floor.as_u64()),
-                &upload.block.state_sync.ops_root,
-                &(),
-                &strategy,
-            )
-        })?
-        .with_current_boundary::<H, 32>(&CurrentBoundaryState {
+    let state = state_span.in_scope(|| {
+        let operations = upload
+            .state
+            .operations
+            .iter()
+            .map(|bytes| StateOperation::decode(Copying(bytes.as_slice())))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| PublishError::InvalidQueuedUpload {
+                reason: "invalid state operation",
+            })?;
+        let publication = Publication {
+            start_location: Location::new(upload.state.start),
+            pinned_nodes: upload.state.pinned_nodes.clone(),
+            operations: Arc::new(operations),
             root: upload.block.header.state_root,
             pruned_chunks: upload.state_delta.pruned_chunks,
             ops_root_witness: upload.block.state_sync.witness.clone(),
             chunks: upload.state_delta.chunks,
             grafted_nodes: upload.state_delta.grafted_nodes,
-        })?;
+        };
+        prepare_publication::<QmdbFamily, H, _, S, 32>(
+            &publication,
+            &upload.block.header.state_root,
+            &strategy,
+        )
+        .map_err(PublishError::from)
+    })?;
     let transactions_span = info_span!(
         "indexer.qmdb.prepare.transactions",
         operations = upload.transactions.operations.len()
@@ -1175,11 +1191,11 @@ where
     let staging_started = Instant::now();
     let mut sql_writer = sql_schema.batch_writer();
     let sql_rows = metadata_rows.len();
-    let sql = info_span!("indexer.qmdb.prepare.sql_encode", rows = sql_rows)
+    let mut sql = info_span!("indexer.qmdb.prepare.sql_encode", rows = sql_rows)
         .in_scope(|| prepare_sql(&mut sql_writer, metadata_rows))?;
     let mut batch = StoreWriteBatch::new();
     info_span!("indexer.qmdb.prepare.sql_stage", rows = sql_rows)
-        .in_scope(|| sql_writer.stage_flush(&sql, &mut batch))?;
+        .in_scope(|| sql_writer.stage_upload(&mut sql, &mut batch))?;
     let state_end = state.latest_location();
     let transaction_end = transactions.latest_location();
     info_span!("indexer.qmdb.prepare.qmdb_stage").in_scope(|| {
@@ -1330,14 +1346,14 @@ fn account_u64(account: &AccountValue, offset: usize) -> u64 {
 fn prepare_sql(
     writer: &mut BatchWriter,
     rows: Vec<super::SqlRow>,
-) -> Result<exoware_sql::PreparedBatch, PublishError> {
+) -> Result<PreparedUpload, PublishError> {
     for row in rows {
         writer
             .insert(row.table, row.values)
             .map_err(PublishError::SqlRow)?;
     }
     writer
-        .prepare_flush()?
+        .prepare_upload()?
         .ok_or(PublishError::InvalidQueuedUpload {
             reason: "metadata encoder produced no rows",
         })
@@ -1466,15 +1482,13 @@ mod tests {
     use bytes::Bytes;
     use commonware_codec::Decode as _;
     use commonware_consensus::{
-        simplex::types::{Context as SimplexContext, Finalization, Finalize, Proposal},
+        simplex::types::{Context as SimplexContext, Finalization, Proposal},
         types::{Round, View},
     };
     use commonware_cryptography::{
         Signer as _,
-        bls12381::primitives::variant::MinSig,
-        sha256::{Digest as Sha256Digest, Sha256},
+        blake3::{Blake3, Digest as Blake3Digest},
     };
-    use commonware_cryptography_curve25519::signing as ed25519;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Metrics as _, Runner as _, Supervisor as _,
@@ -1483,19 +1497,17 @@ mod tests {
         telemetry::metrics::{has_metric_value, metric_samples},
     };
     use commonware_storage::{
-        journal::contiguous::fixed::Config as JournalConfig,
-        merkle::mem::Mem,
-        qmdb::{
-            current::{batch::Boundary, unordered::fixed::Db},
-            floor::Proportional,
-        },
-        translator::TwoCap,
+        journal::contiguous::fixed::Config as JournalConfig, merkle::mem::Mem,
+        qmdb::current::unordered::fixed::Db, translator::TwoCap,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
-    use constantinople_engine::{ThresholdScheme, types::EngineCommitment};
-    use constantinople_primitives::{Block, Header, Sealable, SignedTransaction, StateSyncProof};
+    use commonware_utils::{NZU16, NZU32, NZU64, NZUsize, non_empty_range};
+    use constantinople_engine::types::EngineCommitment;
+    use constantinople_primitives::{
+        Block, Header, Sealable, SignedTransaction, StateSyncProof,
+        epoch::{Identity, LightVerifier, PrivateKey, VoteTree},
+        fixtures::{Committee, wallet},
+    };
     use exoware_qmdb::adapter::{Keyless, Unordered};
-    use rand::{SeedableRng, rngs::StdRng};
     use std::{pin::pin, sync::Mutex as StdMutex};
     use tracing::{
         Id, Subscriber,
@@ -1504,9 +1516,8 @@ mod tests {
     };
     use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
 
-    type TestCommitment = EngineCommitment<Sha256, ed25519::VerifyingKey>;
-    type TestFinalization =
-        Finalization<ThresholdScheme<ed25519::VerifyingKey, MinSig>, TestCommitment>;
+    type TestCommitment = EngineCommitment<Blake3, Identity>;
+    type TestFinalization = Finalization<LightVerifier, TestCommitment>;
 
     #[derive(Clone, Debug)]
     struct CapturedSpan {
@@ -1600,15 +1611,15 @@ mod tests {
     fn queue_codec_round_trips_exact_inputs() {
         let native_state = empty_states(1).remove(0);
         let transaction_operations = [
-            TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-            TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
         ];
         let state = native_state.clone();
         let transactions = queued_range(&encode_operations(&transaction_operations), 1, 2);
         let upload = queued_upload(1, state, transactions);
         let encoded = upload.encode();
         assert_eq!(&encoded[..6], &[0x43, 0x51, 0x55, 0x45, 0, 2]);
-        let decoded = QueuedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig>::decode_cfg(
+        let decoded = QueuedFinalizedUpload::<Blake3, Identity, VoteTree>::decode_cfg(
             encoded.clone(),
             &QueuedFinalizedUploadCfg::default(),
         )
@@ -1638,7 +1649,7 @@ mod tests {
             let mut unsupported = encoded.to_vec();
             unsupported[index] ^= u8::MAX;
             assert!(
-                QueuedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig>::decode_cfg(
+                QueuedFinalizedUpload::<Blake3, Identity, VoteTree>::decode_cfg(
                     Bytes::from(unsupported),
                     &QueuedFinalizedUploadCfg::default(),
                 )
@@ -1651,8 +1662,8 @@ mod tests {
     fn uncertified_upload_round_trips() {
         let native_state = empty_states(1).remove(0);
         let transaction_operations = [
-            TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-            TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
         ];
         let mut upload = queued_upload(
             1,
@@ -1661,7 +1672,7 @@ mod tests {
         );
         upload.finalization = None;
         let encoded = upload.encode();
-        let decoded = QueuedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig>::decode_cfg(
+        let decoded = QueuedFinalizedUpload::<Blake3, Identity, VoteTree>::decode_cfg(
             encoded.clone(),
             &QueuedFinalizedUploadCfg::default(),
         )
@@ -1676,7 +1687,7 @@ mod tests {
         let range = QueuedAuthenticatedRange {
             start: u64::MAX - 1,
             end: u64::MAX,
-            pinned_nodes: Vec::<Sha256Digest>::new(),
+            pinned_nodes: Vec::<Blake3Digest>::new(),
             operations: vec![Vec::new()],
         };
         assert_eq!(
@@ -1687,10 +1698,10 @@ mod tests {
 
     #[test]
     fn queue_range_round_trips_more_than_one_million_operations() {
-        let operations = vec![StateOperation::CommitFloor(None, Location::new(0)); 1_000_001];
+        let operations = vec![StateOperation::Commit(None, Location::new(0)); 1_000_001];
         let range = queued_range(&encode_operations(&operations), 0, operations.len() as u64);
         let encoded = range.encode();
-        let decoded = QueuedAuthenticatedRange::<Sha256Digest>::decode_cfg(
+        let decoded = QueuedAuthenticatedRange::<Blake3Digest>::decode_cfg(
             encoded.clone(),
             &QueuedAuthenticatedRangeCfg::default(),
         )
@@ -1701,15 +1712,15 @@ mod tests {
             operations: RangeCfg::from(1..=1_000_000),
             ..QueuedAuthenticatedRangeCfg::default()
         };
-        assert!(QueuedAuthenticatedRange::<Sha256Digest>::decode_cfg(encoded, &limited).is_err());
+        assert!(QueuedAuthenticatedRange::<Blake3Digest>::decode_cfg(encoded, &limited).is_err());
     }
 
     #[test]
     fn captured_upload_encodes_like_its_decoded_form() {
         let state = empty_states(1).remove(0);
         let transaction_operations = vec![
-            TransactionHistoryOperation::<Sha256>::Commit(None, Location::new(0)),
-            TransactionHistoryOperation::<Sha256>::Commit(None, Location::new(1)),
+            TransactionHistoryOperation::<Blake3>::Commit(None, Location::new(0)),
+            TransactionHistoryOperation::<Blake3>::Commit(None, Location::new(1)),
         ];
         let state_bytes = state.range.operations.clone();
         let transaction_bytes = encode_operations(&transaction_operations);
@@ -1733,7 +1744,7 @@ mod tests {
         };
 
         let captured =
-            CapturedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig>::from_finalized_artifacts(
+            CapturedFinalizedUpload::<Blake3, Identity, VoteTree>::from_finalized_artifacts(
                 &block,
                 Some(finalization.clone()),
                 1,
@@ -1744,12 +1755,11 @@ mod tests {
         assert_eq!(captured.encode(), decoded.encode());
         assert_eq!(captured.encode_size(), decoded.encode_size());
 
-        let round_trip =
-            QueuedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig>::decode_cfg(
-                captured.encode(),
-                &QueuedFinalizedUploadCfg::default(),
-            )
-            .expect("captured payload must decode");
+        let round_trip = QueuedFinalizedUpload::<Blake3, Identity, VoteTree>::decode_cfg(
+            captured.encode(),
+            &QueuedFinalizedUploadCfg::default(),
+        )
+        .expect("captured payload must decode");
         assert_eq!(round_trip.state.operations, state_bytes);
         assert_eq!(round_trip.transactions.operations, transaction_bytes[1..2]);
     }
@@ -1761,15 +1771,14 @@ mod tests {
                 .await
                 .expect("spawn observed Store");
             let (reporter, certificate_uploader) =
-                crate::CertificateReporter::<
-                    Sha256,
-                    ed25519::VerifyingKey,
-                    ThresholdScheme<ed25519::VerifyingKey, MinSig>,
-                >::connect(
-                    context.child("simplex"), &store.url, Some("writer-key"), 2
+                crate::CertificateReporter::<Blake3, Identity, LightVerifier>::connect(
+                    context.child("simplex"),
+                    &store.url,
+                    Some("writer-key"),
+                    2,
                 )
                 .expect("certificate reporter connects");
-            let (publisher, worker) = Publisher::<Sha256, ed25519::VerifyingKey>::connect(
+            let (publisher, worker) = Publisher::<Blake3, Identity>::connect(
                 context.child("qmdb_publisher"),
                 &store.url,
                 Some("writer-key"),
@@ -1782,8 +1791,8 @@ mod tests {
             .expect("publisher connects");
             let native_state = empty_states(1).remove(0);
             let transactions = encode_operations(&[
-                TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-                TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
             ]);
             let upload = queued_upload(1, native_state.clone(), queued_range(&transactions, 1, 2));
             let block = upload.block().clone();
@@ -1853,7 +1862,7 @@ mod tests {
             let transaction_operations = encode_operations(
                 &(0..=3)
                     .map(|height| {
-                        TransactionOperation::<Sha256>::Commit(None, Location::new(height))
+                        TransactionOperation::<Blake3>::Commit(None, Location::new(height))
                     })
                     .collect::<Vec<_>>(),
             );
@@ -1894,15 +1903,15 @@ mod tests {
 
         commonware_runtime::tokio::Runner::new(
             commonware_runtime::tokio::Config::default()
-                .with_worker_threads(1)
-                .with_max_blocking_threads(1),
+                .with_worker_threads(commonware_utils::NZUsize!(1))
+                .with_max_blocking_threads(commonware_utils::NZUsize!(1)),
         )
         .start(|context| async move {
             let store = crate::test_store::GatedIngestStore::open(0..1)
                 .await
                 .expect("open Store");
             let physical = writer_store_client(&store.url, None).expect("build Store client");
-            let client = PrefixedStoreClient::empty(physical.clone());
+            let client = physical.unprefixed();
             let metrics = super::super::StoreCommitMetrics::new(&context);
             let mut batch = StoreWriteBatch::new();
             batch
@@ -1955,14 +1964,15 @@ mod tests {
         use std::time::Duration;
 
         commonware_runtime::tokio::Runner::new(
-            commonware_runtime::tokio::Config::default().with_worker_threads(1),
+            commonware_runtime::tokio::Config::default()
+                .with_worker_threads(commonware_utils::NZUsize!(1)),
         )
         .start(|context| async move {
             let store = crate::test_store::GatedIngestStore::open(0..MAX_CONCURRENT_CHUNKS)
                 .await
                 .expect("open Store");
             let physical = writer_store_client(&store.url, None).expect("build Store client");
-            let client = PrefixedStoreClient::empty(physical.clone());
+            let client = physical.unprefixed();
             let metrics = super::super::StoreCommitMetrics::new(&context);
             let count = MAX_CONCURRENT_CHUNKS + 2;
             let mut batch = StoreWriteBatch::new();
@@ -1973,7 +1983,7 @@ mod tests {
                     .unwrap();
             }
             let expected = batch.entries().to_vec();
-            let batches = batch.split(1, DATA_REQUEST_BYTES).unwrap();
+            let batches = batch.split(NZUsize!(1), DATA_REQUEST_BYTES).unwrap();
             assert_eq!(batches.len(), count);
             let mut commit = context.spawn(move |context| async move {
                 commit_chunks(context, &physical, &metrics, 1, batches).await
@@ -2023,7 +2033,8 @@ mod tests {
     #[test]
     fn delayed_publication_allows_bounded_data_progress_and_coalesces_completions() {
         commonware_runtime::tokio::Runner::new(
-            commonware_runtime::tokio::Config::default().with_worker_threads(1),
+            commonware_runtime::tokio::Config::default()
+                .with_worker_threads(commonware_utils::NZUsize!(1)),
         )
         .start(|context| async move {
             let store = crate::test_store::GatedIngestStore::open(1..2)
@@ -2047,7 +2058,7 @@ mod tests {
             let transaction_operations = encode_operations(
                 &(0..=4)
                     .map(|height| {
-                        TransactionOperation::<Sha256>::Commit(None, Location::new(height))
+                        TransactionOperation::<Blake3>::Commit(None, Location::new(height))
                     })
                     .collect::<Vec<_>>(),
             );
@@ -2181,7 +2192,8 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::callsite::rebuild_interest_cache();
             commonware_runtime::tokio::Runner::new(
-                commonware_runtime::tokio::Config::default().with_worker_threads(1),
+                commonware_runtime::tokio::Config::default()
+                    .with_worker_threads(commonware_utils::NZUsize!(1)),
             )
             .start(move |context| {
                 async move {
@@ -2190,7 +2202,7 @@ mod tests {
                         .expect("open Store");
                     let physical =
                         writer_store_client(&store.url, None).expect("build Store client");
-                    let client = PrefixedStoreClient::empty(physical.clone());
+                    let client = physical.unprefixed();
                     let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
                     let (publisher, worker) = Publisher::connect(
                         context.child("publisher_task"),
@@ -2207,7 +2219,7 @@ mod tests {
                     let transaction_operations = encode_operations(
                         &(0..=3)
                             .map(|height| {
-                                TransactionOperation::<Sha256>::Commit(None, Location::new(height))
+                                TransactionOperation::<Blake3>::Commit(None, Location::new(height))
                             })
                             .collect::<Vec<_>>(),
                     );
@@ -2399,15 +2411,15 @@ mod tests {
                 store: physical,
             };
             let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
-            let first_digest = Sha256Digest::from([1; Sha256Digest::SIZE]);
-            let second_digest = Sha256Digest::from([2; Sha256Digest::SIZE]);
+            let first_digest = Blake3Digest::from([1; Blake3Digest::SIZE]);
+            let second_digest = Blake3Digest::from([2; Blake3Digest::SIZE]);
             let (first_tx, first_rx) = oneshot::channel();
             let (second_tx, second_rx) = oneshot::channel();
             let states = empty_states(2);
             let transaction_operations = encode_operations(&[
-                TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-                TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
-                TransactionOperation::<Sha256>::Commit(None, Location::new(2)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(2)),
             ]);
             let mut pending = VecDeque::from([
                 PendingPublication {
@@ -2434,7 +2446,7 @@ mod tests {
             let mut persisted = BTreeMap::from([(2, second_data)]);
 
             assert!(
-                publish_ready_prefix::<Sha256>(&clients, &metrics, &pending, &persisted).is_none()
+                publish_ready_prefix::<Blake3>(&clients, &metrics, &pending, &persisted).is_none()
             );
 
             assert!(target(&clients.targets, 1).await.is_none());
@@ -2452,7 +2464,7 @@ mod tests {
             .await;
             persisted.insert(1, first_data);
             let (ready, sequence) =
-                publish_ready_prefix::<Sha256>(&clients, &metrics, &pending, &persisted)
+                publish_ready_prefix::<Blake3>(&clients, &metrics, &pending, &persisted)
                     .expect("both blocks are ready")
                     .await;
             assert_eq!(ready, 2);
@@ -2481,12 +2493,12 @@ mod tests {
             let key = publication_target_key(1);
             targets
                 .ingest()
-                .put(&[(&key, &[1; Sha256Digest::SIZE])])
+                .put(&key, &[1; Blake3Digest::SIZE])
                 .await
                 .expect("seed stale target");
             let metrics = super::super::PublisherMetrics::new(&context.child("publisher"));
 
-            let Err(error) = Publisher::<Sha256, ed25519::VerifyingKey>::connect(
+            let Err(error) = Publisher::<Blake3, Identity>::connect(
                 context.child("publisher_task"),
                 &url,
                 None,
@@ -2521,7 +2533,7 @@ mod tests {
             let transaction_operations = encode_operations(
                 &(0..=16)
                     .map(|location| {
-                        TransactionOperation::<Sha256>::Commit(None, Location::new(location))
+                        TransactionOperation::<Blake3>::Commit(None, Location::new(location))
                     })
                     .collect::<Vec<_>>(),
             );
@@ -2596,7 +2608,7 @@ mod tests {
             let transaction_operations = encode_operations(
                 &(0..=10)
                     .map(|location| {
-                        TransactionOperation::<Sha256>::Commit(None, Location::new(location))
+                        TransactionOperation::<Blake3>::Commit(None, Location::new(location))
                     })
                     .collect::<Vec<_>>(),
             );
@@ -2627,7 +2639,7 @@ mod tests {
 
             let state = Unordered::<
                 QmdbFamily,
-                Sha256,
+                Blake3,
                 AccountKey,
                 AccountValue,
                 STATE_PROOF_CHUNK_SIZE,
@@ -2635,38 +2647,38 @@ mod tests {
             >::new(state_qmdb_client(&physical).unwrap(), ());
             let transactions = Keyless::<
                 QmdbFamily,
-                Sha256,
-                TransactionHistoryEntry<Sha256Digest>,
-                TransactionEncoding<Sha256>,
+                Blake3,
+                TransactionHistoryEntry<Blake3Digest>,
+                TransactionEncoding<Blake3>,
             >::new(transactions_qmdb_client(&physical).unwrap(), ());
             let expected = upload(3);
-            let state_proof = Box::pin(state.operation_range_checkpoint(
+            let state_proof = Box::pin(state.operation_range_proof(
                 Location::new(9),
                 Location::new(9),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
             .unwrap();
-            let transaction_proof = Box::pin(transactions.operation_range_checkpoint(
+            let transaction_proof = Box::pin(transactions.operation_range_proof(
                 Location::new(9),
                 Location::new(9),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
             .unwrap();
             assert_eq!(
-                state_proof.canonical_root::<Sha256>(),
+                state_proof.canonical_root::<Blake3>(),
                 expected.block.header.state_root
             );
             assert_eq!(state_proof.ops_root, expected.block.state_sync.ops_root);
             assert_eq!(
-                transaction_proof.canonical_root::<Sha256>(),
+                transaction_proof.canonical_root::<Blake3>(),
                 expected.block.header.transactions_root
             );
-            assert!(state_proof.verify::<Sha256>());
-            assert!(transaction_proof.verify::<Sha256>());
+            assert!(state_proof.verify::<Blake3>());
+            assert!(transaction_proof.verify::<Blake3>());
             drop(publisher);
             worker.await.expect("publisher drains");
 
@@ -2689,19 +2701,19 @@ mod tests {
                 .published()
                 .await
                 .unwrap();
-            let proof = Box::pin(transactions.operation_range_checkpoint(
+            let proof = Box::pin(transactions.operation_range_proof(
                 Location::new(10),
                 Location::new(10),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
             .unwrap();
-            assert!(proof.verify::<Sha256>());
+            assert!(proof.verify::<Blake3>());
             let current = Box::pin(state.current_operation_range(
                 Location::new(10),
                 Location::new(10),
-                1,
+                NZU32!(1),
                 None,
             ))
             .await
@@ -2731,7 +2743,7 @@ mod tests {
                 let transaction_operations = encode_operations(
                     &(0..end)
                         .map(|location| {
-                            TransactionOperation::<Sha256>::Commit(
+                            TransactionOperation::<Blake3>::Commit(
                                 None,
                                 Location::new(location.min(transaction_floor)),
                             )
@@ -2743,20 +2755,19 @@ mod tests {
                 block.header.transactions_root =
                     queued_range_root(&transactions, transaction_floor);
                 block.header.transactions_range = non_empty_range!(transaction_floor, end);
-                let upload = QueuedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig> {
-                    block: block.seal(&mut Sha256::default()).into(),
+                let upload = QueuedFinalizedUpload::<Blake3, Identity, VoteTree> {
+                    block: block.seal(&mut Blake3::default()).into(),
                     finalization: None,
                     finalized_ts_micros: 1,
                     state: state.range,
                     state_delta: CurrentStateDelta::from(state.boundary),
                     transactions,
                 };
-                let decoded =
-                    QueuedFinalizedUpload::<Sha256, ed25519::VerifyingKey, MinSig>::decode_cfg(
-                        upload.encode(),
-                        &QueuedFinalizedUploadCfg::default(),
-                    )
-                    .expect("queue preserves native current boundary");
+                let decoded = QueuedFinalizedUpload::<Blake3, Identity, VoteTree>::decode_cfg(
+                    upload.encode(),
+                    &QueuedFinalizedUploadCfg::default(),
+                )
+                .expect("queue preserves native current boundary");
                 assert!(decoded.block.header.state_range.start() <= decoded.state.start);
                 let (_, state_end, transaction_end) = prepare_data_batch(
                     state_qmdb_client(&store).unwrap(),
@@ -2789,33 +2800,33 @@ mod tests {
             let key = AccountKey::from([7; AccountKey::SIZE]);
             let native_state =
                 state_fixtures(vec![vec![(key, Some(Account::default()))]]).remove(0);
-            let signer = ed25519::SigningKey::from_seed(7);
-            let public_key =
-                constantinople_primitives::TransactionPublicKey::ed25519(signer.public_key());
+            let signer = wallet(7);
+            let public_key = signer.public_key();
             let transaction = constantinople_primitives::Transaction::new(
                 public_key.clone(),
                 public_key,
                 std::num::NonZeroU64::MIN,
                 0,
             )
-            .seal_and_sign(&signer, b"metadata-proof-test", &mut Sha256::default());
+            .seal_and_sign(&signer, b"metadata-proof-test", &mut Blake3::default())
+            .unwrap();
             let transaction_operations = encode_operations(&[
-                TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-                TransactionOperation::<Sha256>::Append(TransactionHistoryEntry {
+                TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+                TransactionOperation::<Blake3>::Append(TransactionHistoryEntry {
                     digest: *transaction.message_digest(),
                     sender_index: 0,
                     recipient_index: 0,
                 }),
-                TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
             ]);
             let transactions = queued_range(&transaction_operations, 1, 3);
             let template = test_block(1, &native_state, &transactions);
-            let block: EngineBlock<Sha256, ed25519::VerifyingKey> = Block::new(
+            let block: EngineBlock<Blake3, Identity> = Block::new(
                 template.header.clone(),
                 vec![transaction],
                 template.state_sync.clone(),
             )
-            .seal(&mut Sha256::default())
+            .seal(&mut Blake3::default())
             .into();
             prepare_data_batch(
                 state_qmdb_client(&store).unwrap(),
@@ -2878,10 +2889,7 @@ mod tests {
         use constantinople_primitives::Nonce;
         use exoware_sql::CellValue;
 
-        let key =
-            AccountKey::from_public_key(&constantinople_primitives::TransactionPublicKey::ed25519(
-                ed25519::SigningKey::from_seed(7).public_key(),
-            ));
+        let key = AccountKey::from_public_key(&wallet(7).public_key());
         let account = Account {
             balance: 91,
             nonce: Nonce {
@@ -2892,9 +2900,9 @@ mod tests {
         };
         let states = state_fixtures(vec![vec![(key, Some(account))], Vec::new()]);
         let transactions = encode_operations(&[
-            TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-            TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
-            TransactionOperation::<Sha256>::Commit(None, Location::new(2)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
+            TransactionOperation::<Blake3>::Commit(None, Location::new(2)),
         ]);
         for (index, state) in states.iter().enumerate() {
             let height = 11 + index as u64;
@@ -2919,7 +2927,7 @@ mod tests {
                 .collect();
             let row = account_rows.last().expect("account update metadata");
             assert!(
-                matches!(row.values.first(), Some(CellValue::FixedBinary(value)) if value.as_slice() == key.as_ref())
+                matches!(row.values.first(), Some(CellValue::FixedSizeBinary(value)) if value.as_slice() == key.as_ref())
             );
             for (position, expected) in [
                 (1, 91),
@@ -2938,7 +2946,7 @@ mod tests {
 
     #[test]
     fn data_preparation_requires_appends_then_one_commit() {
-        use constantinople_primitives::{Transaction, TransactionPublicKey};
+        use constantinople_primitives::Transaction;
         use std::num::NonZeroU64;
 
         commonware_runtime::tokio::Runner::default().start(|context| async move {
@@ -2946,24 +2954,25 @@ mod tests {
             let schema = Arc::new(build_meta_schema(sql_meta_client(&store).unwrap()).unwrap());
             let metrics = super::super::PublisherMetrics::new(&context);
             let native_state = empty_states(1).remove(0);
-            let signer = ed25519::SigningKey::from_seed(7);
-            let key = TransactionPublicKey::ed25519(signer.public_key());
+            let signer = wallet(7);
+            let key = signer.public_key();
             let transaction =
-                Transaction::<Sha256Digest>::new(key.clone(), key, NonZeroU64::MIN, 0)
+                Transaction::<Blake3Digest>::new(key.clone(), key, NonZeroU64::MIN, 0)
                     .seal_and_sign(
                         &signer,
                         constantinople_primitives::TRANSACTION_NAMESPACE,
-                        &mut Sha256::default(),
-                    );
+                        &mut Blake3::default(),
+                    )
+                    .unwrap();
             let digest = *transaction.message_digest();
             let append = || {
-                TransactionOperation::<Sha256>::Append(TransactionHistoryEntry {
+                TransactionOperation::<Blake3>::Append(TransactionHistoryEntry {
                     digest,
                     sender_index: 0,
                     recipient_index: 0,
                 })
             };
-            let commit = || TransactionOperation::<Sha256>::Commit(None, Location::new(0));
+            let commit = || TransactionOperation::<Blake3>::Commit(None, Location::new(0));
 
             // Authentication owns the trailing commit, so metadata never sees a range without one.
             let history = vec![commit(), append()];
@@ -2975,7 +2984,7 @@ mod tests {
                 vec![transaction.clone()],
                 template.state_sync.clone(),
             )
-            .seal(&mut Sha256::default())
+            .seal(&mut Blake3::default())
             .into();
             let error = prepare_data_batch(
                 state_qmdb_client(&store).unwrap(),
@@ -3029,7 +3038,7 @@ mod tests {
                     Vec::new()
                 };
                 let block = Block::new(template.header.clone(), body, template.state_sync.clone())
-                    .seal(&mut Sha256::default())
+                    .seal(&mut Blake3::default())
                     .into();
 
                 let result = prepare_data_batch(
@@ -3062,7 +3071,7 @@ mod tests {
     #[test]
     #[ignore = "builds and uploads a deployment-sized block"]
     fn large_block_data_uploads_with_bounded_requests() {
-        use constantinople_primitives::{Nonce, Transaction, TransactionPublicKey};
+        use constantinople_primitives::{Nonce, Transaction};
         use std::num::NonZeroU64;
 
         commonware_runtime::tokio::Runner::default().start(|context| async move {
@@ -3073,26 +3082,23 @@ mod tests {
             let mut body = Vec::new();
             let mut body_bytes = 0;
             let mut state_writes = Vec::new();
-            let mut transaction_ops = vec![TransactionOperation::<Sha256>::Commit(
+            let mut transaction_ops = vec![TransactionOperation::<Blake3>::Commit(
                 None,
                 Location::new(0),
             )];
             for index in 0u64.. {
-                let sender = ed25519::SigningKey::from_seed(index * 2);
-                let receiver = ed25519::SigningKey::from_seed(index * 2 + 1);
-                let sender_key = TransactionPublicKey::ed25519(sender.public_key());
-                let receiver_key = TransactionPublicKey::ed25519(receiver.public_key());
-                let transaction = Transaction::<Sha256Digest>::new(
+                let sender = wallet(index * 2);
+                let receiver = wallet(index * 2 + 1);
+                let sender_key = sender.public_key();
+                let receiver_key = receiver.public_key();
+                let transaction = Transaction::<Blake3Digest>::new(
                     sender_key.clone(),
                     receiver_key.clone(),
                     NonZeroU64::new(1).unwrap(),
                     0,
                 )
-                .seal_and_sign(
-                    &sender,
-                    b"request-size-test",
-                    &mut Sha256::default(),
-                );
+                .seal_and_sign(&sender, b"request-size-test", &mut Blake3::default())
+                .unwrap();
                 if body_bytes + transaction.encode_size() > limit {
                     break;
                 }
@@ -3108,7 +3114,7 @@ mod tests {
                     };
                     state_writes.push((AccountKey::from_public_key(key), Some(account)));
                 }
-                transaction_ops.push(TransactionOperation::<Sha256>::Append(
+                transaction_ops.push(TransactionOperation::<Blake3>::Append(
                     TransactionHistoryEntry {
                         digest: *transaction.message_digest(),
                         sender_index: 0,
@@ -3117,7 +3123,7 @@ mod tests {
                 ));
                 body.push(transaction);
             }
-            transaction_ops.push(TransactionOperation::<Sha256>::Commit(
+            transaction_ops.push(TransactionOperation::<Blake3>::Commit(
                 None,
                 Location::new(1),
             ));
@@ -3130,7 +3136,7 @@ mod tests {
             drop(transaction_ops);
             let template = test_block(1, &state, &transactions);
             let block = Block::new(template.header.clone(), body, template.state_sync.clone())
-                .seal(&mut Sha256::default())
+                .seal(&mut Blake3::default())
                 .into();
             let (server, url) = exoware_simulator::open_temp().await.expect("open Store");
             let physical = writer_store_client(&url, None).expect("Store client");
@@ -3175,7 +3181,7 @@ mod tests {
 
     #[test]
     fn queued_uploads_publish_certified_roots_and_transaction_locations() {
-        use constantinople_primitives::{Nonce, Transaction, TransactionPublicKey};
+        use constantinople_primitives::{Nonce, Transaction};
         use std::num::NonZeroU64;
 
         commonware_runtime::tokio::Runner::default().start(|context| async move {
@@ -3200,15 +3206,16 @@ mod tests {
             .await
             .expect("connect publisher");
 
-            let signer = ed25519::SigningKey::from_seed(7);
-            let key = TransactionPublicKey::ed25519(signer.public_key());
+            let signer = wallet(7);
+            let key = signer.public_key();
             let transaction = |nonce| {
-                Transaction::<Sha256Digest>::new(key.clone(), key.clone(), NonZeroU64::MIN, nonce)
+                Transaction::<Blake3Digest>::new(key.clone(), key.clone(), NonZeroU64::MIN, nonce)
                     .seal_and_sign(
                         &signer,
                         constantinople_primitives::TRANSACTION_NAMESPACE,
-                        &mut Sha256::default(),
+                        &mut Blake3::default(),
                     )
+                    .unwrap()
             };
             let first_transaction = transaction(0);
             let second_transaction = transaction(1);
@@ -3225,38 +3232,38 @@ mod tests {
             let second_state = states.pop().unwrap();
             let first_state = states.pop().unwrap();
             let transaction_operations = [
-                TransactionOperation::<Sha256>::Commit(None, Location::new(0)),
-                TransactionOperation::<Sha256>::Append(TransactionHistoryEntry {
+                TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
+                TransactionOperation::<Blake3>::Append(TransactionHistoryEntry {
                     digest: *first_transaction.message_digest(),
                     sender_index: 0,
                     recipient_index: 0,
                 }),
-                TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
-                TransactionOperation::<Sha256>::Append(TransactionHistoryEntry {
+                TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
+                TransactionOperation::<Blake3>::Append(TransactionHistoryEntry {
                     digest: *second_transaction.message_digest(),
                     sender_index: 1,
                     recipient_index: 1,
                 }),
-                TransactionOperation::<Sha256>::Commit(None, Location::new(1)),
+                TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
             ];
             let transaction_encoded = encode_operations(&transaction_operations);
             let first_transactions = queued_range(&transaction_encoded, 1, 3);
             let second_transactions = queued_range(&transaction_encoded, 3, 5);
             let first_template = test_block(1, &first_state, &first_transactions);
-            let first_block: EngineBlock<Sha256, ed25519::VerifyingKey> = Block::new(
+            let first_block: EngineBlock<Blake3, Identity> = Block::new(
                 first_template.header.clone(),
                 vec![first_transaction],
                 first_template.state_sync.clone(),
             )
-            .seal(&mut Sha256::default())
+            .seal(&mut Blake3::default())
             .into();
             let second_template = test_block(2, &second_state, &second_transactions);
-            let second_block: EngineBlock<Sha256, ed25519::VerifyingKey> = Block::new(
+            let second_block: EngineBlock<Blake3, Identity> = Block::new(
                 second_template.header.clone(),
                 vec![second_transaction],
                 second_template.state_sync.clone(),
             )
-            .seal(&mut Sha256::default())
+            .seal(&mut Blake3::default())
             .into();
             let state_ranges = [first_state.range.clone(), second_state.range.clone()];
             let first_digest = *first_block.seal();
@@ -3291,7 +3298,7 @@ mod tests {
             assert_eq!(target(&target_client, 2).await, Some(second_digest));
             let state = Unordered::<
                 QmdbFamily,
-                Sha256,
+                Blake3,
                 AccountKey,
                 AccountValue,
                 STATE_PROOF_CHUNK_SIZE,
@@ -3299,9 +3306,9 @@ mod tests {
             >::new(state_client, ());
             let transactions = Keyless::<
                 QmdbFamily,
-                Sha256,
-                TransactionHistoryEntry<Sha256Digest>,
-                TransactionEncoding<Sha256>,
+                Blake3,
+                TransactionHistoryEntry<Blake3Digest>,
+                TransactionEncoding<Blake3>,
             >::new(transaction_client, ());
             assert_eq!(
                 state
@@ -3325,16 +3332,19 @@ mod tests {
                 let state_tip = Location::new(block.header.state_range.end() - 1);
                 let transaction_tip = Location::new(block.header.transactions_range.end() - 1);
                 assert_eq!(
-                    state.root_at(state_tip).await.expect("state root"),
+                    state.root_at(state_tip, None).await.expect("state root"),
                     block.header.state_root,
                 );
                 assert_eq!(
-                    state.ops_root_at(state_tip).await.expect("state ops root"),
+                    state
+                        .ops_root_at(state_tip, None)
+                        .await
+                        .expect("state ops root"),
                     block.state_sync.ops_root,
                 );
                 assert_eq!(
                     transactions
-                        .root_at(transaction_tip)
+                        .root_at(transaction_tip, None)
                         .await
                         .expect("transaction root"),
                     block.header.transactions_root,
@@ -3343,7 +3353,7 @@ mod tests {
                     let proof = Box::pin(state.operation_range(
                         state_tip,
                         Location::new(location),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
@@ -3359,7 +3369,7 @@ mod tests {
                     let current = Box::pin(state.current_operation_range(
                         state_tip,
                         Location::new(location),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
@@ -3370,7 +3380,7 @@ mod tests {
                     let proof = Box::pin(transactions.operation_range(
                         transaction_tip,
                         Location::new(location),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
@@ -3395,7 +3405,7 @@ mod tests {
                     let proof = Box::pin(transactions.operation_range(
                         transaction_tip,
                         Location::new(append_start + offset),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
@@ -3407,24 +3417,24 @@ mod tests {
                     };
                     assert_eq!(
                         proof.operations,
-                        vec![TransactionOperation::<Sha256>::Append(entry)]
+                        vec![TransactionOperation::<Blake3>::Append(entry)]
                     );
-                    let mut checkpoint = Box::pin(transactions.operation_range_checkpoint(
+                    let mut checkpoint = Box::pin(transactions.operation_range_proof(
                         transaction_tip,
                         Location::new(append_start + offset),
-                        1,
+                        NZU32!(1),
                         None,
                     ))
                     .await
                     .expect("transaction append checkpoint");
                     assert_eq!(
-                        checkpoint.canonical_root::<Sha256>(),
+                        checkpoint.canonical_root::<Blake3>(),
                         block.header.transactions_root
                     );
-                    assert!(checkpoint.verify::<Sha256>());
+                    assert!(checkpoint.verify::<Blake3>());
                     for altered in [
                         TransactionHistoryEntry {
-                            digest: Sha256Digest::EMPTY,
+                            digest: Blake3Digest::EMPTY,
                             ..entry
                         },
                         TransactionHistoryEntry {
@@ -3437,8 +3447,8 @@ mod tests {
                         },
                     ] {
                         checkpoint.encoded_operations[0] =
-                            TransactionOperation::<Sha256>::Append(altered).encode();
-                        assert!(!checkpoint.verify::<Sha256>());
+                            TransactionOperation::<Blake3>::Append(altered).encode();
+                        assert!(!checkpoint.verify::<Blake3>());
                     }
                 }
             }
@@ -3451,13 +3461,13 @@ mod tests {
         });
     }
 
-    async fn target(client: &PrefixedStoreClient, height: u64) -> Option<Sha256Digest> {
+    async fn target(client: &PrefixedStoreClient, height: u64) -> Option<Blake3Digest> {
         let value = client
             .query()
             .get(&publication_target_key(height))
             .await
             .expect("read publication target")?;
-        Sha256Digest::decode(value).ok()
+        Blake3Digest::decode(value).ok()
     }
 
     async fn persisted_test_upload(
@@ -3465,7 +3475,7 @@ mod tests {
         metrics: &super::super::PublisherMetrics,
         height: u64,
         state: StateFixture,
-        transactions: QueuedAuthenticatedRange<Sha256Digest>,
+        transactions: QueuedAuthenticatedRange<Blake3Digest>,
     ) -> PersistedUpload {
         let (batch, state_end, transaction_end) = prepare_data_batch(
             clients.state.clone(),
@@ -3498,9 +3508,9 @@ mod tests {
 
     #[derive(Clone)]
     struct StateFixture {
-        range: QueuedAuthenticatedRange<Sha256Digest>,
-        boundary: Boundary<QmdbFamily, Sha256Digest, 32>,
-        ops_root: Sha256Digest,
+        range: QueuedAuthenticatedRange<Blake3Digest>,
+        boundary: constantinople_application::consensus::StateBoundary<Blake3Digest>,
+        ops_root: Blake3Digest,
         sync_start: u64,
         operations: Arc<Vec<CapturedStateOperation>>,
     }
@@ -3513,19 +3523,16 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let page_cache = CacheRef::new(NZU16!(88), NZUsize!(8));
             let mut db =
-                Db::<QmdbFamily, _, AccountKey, Account, Sha256, TwoCap, 32, Sequential>::init(
+                Db::<QmdbFamily, _, AccountKey, Account, Blake3, TwoCap, 32, Sequential>::init(
                     context,
                     commonware_storage::qmdb::current::Config {
-                        merkle_config: commonware_storage::merkle::full::Config {
-                            journal_partition: "publisher-fixture-merkle".into(),
-                            metadata_partition: "publisher-fixture-merkle-meta".into(),
-                            items_per_blob: NZU64!(1024),
-                            write_buffer: NZUsize!(4096),
+                        merkle: commonware_storage::journal::authenticated::Config {
+                            partition: "publisher-fixture-merkle-meta".into(),
+                            resident_height: Default::default(),
                             replay_buffer: NZUsize!(4096),
                             strategy: Sequential,
-                            page_cache: page_cache.clone(),
                         },
-                        journal_config: JournalConfig {
+                        log: JournalConfig {
                             partition: "publisher-fixture-operations".into(),
                             items_per_blob: NZU64!(1024),
                             page_cache,
@@ -3536,7 +3543,7 @@ mod tests {
                         translator: TwoCap,
                         init_cache: None,
                         init_buffer: NZUsize!(4096),
-                        init_concurrency: (),
+                        init_concurrency: NZUsize!(1),
                     },
                     None,
                 )
@@ -3549,7 +3556,7 @@ mod tests {
                     batch = batch.write(key, value);
                 }
                 let batch = batch
-                    .merkleize(&db, None, &mut Proportional)
+                    .merkleize(&db)
                     .await
                     .expect("merkleize native current fixture");
                 let (start, operations) = batch.operations();
@@ -3561,7 +3568,7 @@ mod tests {
                 };
                 states.push(StateFixture {
                     range,
-                    boundary: batch.boundary(),
+                    boundary: constantinople_application::consensus::StateBoundary::capture(&batch),
                     ops_root: batch.ops_root(),
                     sync_start: batch.sync_boundary().as_u64(),
                     operations,
@@ -3584,8 +3591,8 @@ mod tests {
         all_operations: &[Vec<u8>],
         start: u64,
         end: u64,
-    ) -> QueuedAuthenticatedRange<Sha256Digest> {
-        let hasher = commonware_storage::qmdb::hasher::<Sha256>();
+    ) -> QueuedAuthenticatedRange<Blake3Digest> {
+        let hasher = commonware_storage::qmdb::hasher::<Blake3>();
         let mut memory = Mem::<QmdbFamily, _>::new();
         let mut batch = memory.new_batch();
         for operation in &all_operations[..usize::try_from(end).expect("range end fits usize")] {
@@ -3611,19 +3618,19 @@ mod tests {
     fn queued_upload(
         height: u64,
         state: StateFixture,
-        transactions: QueuedAuthenticatedRange<Sha256Digest>,
-    ) -> QueuedFinalizedUpload<Sha256, ed25519::VerifyingKey, MinSig> {
+        transactions: QueuedAuthenticatedRange<Blake3Digest>,
+    ) -> QueuedFinalizedUpload<Blake3, Identity, VoteTree> {
         let block = test_block(height, &state, &transactions);
         let finalization = test_finalization(&block);
         queued_upload_from(block, finalization, state, transactions)
     }
 
     fn queued_upload_from(
-        block: EngineBlock<Sha256, ed25519::VerifyingKey>,
+        block: EngineBlock<Blake3, Identity>,
         finalization: TestFinalization,
         state: StateFixture,
-        transactions: QueuedAuthenticatedRange<Sha256Digest>,
-    ) -> QueuedFinalizedUpload<Sha256, ed25519::VerifyingKey, MinSig> {
+        transactions: QueuedAuthenticatedRange<Blake3Digest>,
+    ) -> QueuedFinalizedUpload<Blake3, Identity, VoteTree> {
         let upload = QueuedFinalizedUpload {
             finalized_ts_micros: i64::try_from(block.header.height).expect("height fits timestamp"),
             block,
@@ -3639,43 +3646,44 @@ mod tests {
     fn test_block(
         height: u64,
         state: &StateFixture,
-        transactions: &QueuedAuthenticatedRange<Sha256Digest>,
-    ) -> EngineBlock<Sha256, ed25519::VerifyingKey> {
+        transactions: &QueuedAuthenticatedRange<Blake3Digest>,
+    ) -> EngineBlock<Blake3, Identity> {
         let state_root = state.boundary.root;
         let transactions_root = queued_range_root(transactions, transactions.start);
-        let leader = ed25519::SigningKey::from_seed(height).public_key();
+        let leader = PrivateKey::from_seed(height).public_key();
         let header = Header {
             context: SimplexContext {
                 round: Round::zero(),
                 leader,
-                parent: (View::zero(), test_commitment(Sha256Digest::EMPTY)),
+                parent: (View::zero(), test_commitment(Blake3Digest::EMPTY)),
             },
-            parent: Sha256Digest::EMPTY,
+            parent: Blake3Digest::EMPTY,
             height,
             timestamp: height,
             state_root,
             state_range: non_empty_range!(state.sync_start, state.range.end),
             transactions_root,
+            next_epoch: None,
             transactions_range: non_empty_range!(transactions.start, transactions.end),
         };
         EngineBlock::from(
             Block::new(
                 header,
-                Vec::<SignedTransaction<Sha256>>::new(),
+                Vec::<SignedTransaction<Blake3>>::new(),
                 StateSyncProof {
                     ops_root: state.ops_root,
                     witness: state.boundary.witness.clone(),
                 },
             )
-            .seal(&mut Sha256::default()),
+            .seal(&mut Blake3::default()),
         )
     }
 
     fn captured_range<Op>(
-        range: &QueuedAuthenticatedRange<Sha256Digest>,
-        root: Sha256Digest,
+        range: &QueuedAuthenticatedRange<Blake3Digest>,
+        root: Blake3Digest,
         operations: Vec<Op>,
-    ) -> FinalizedRange<Sha256Digest, Op> {
+    ) -> FinalizedRange<Blake3Digest, Op> {
         let start = usize::try_from(range.start).expect("range start fits usize");
         let end = usize::try_from(range.end).expect("range end fits usize");
         FinalizedRange {
@@ -3688,10 +3696,10 @@ mod tests {
     }
 
     fn queued_range_root(
-        range: &QueuedAuthenticatedRange<Sha256Digest>,
+        range: &QueuedAuthenticatedRange<Blake3Digest>,
         inactivity_floor: u64,
-    ) -> Sha256Digest {
-        let hasher = commonware_storage::qmdb::hasher::<Sha256>();
+    ) -> Blake3Digest {
+        let hasher = commonware_storage::qmdb::hasher::<Blake3>();
         let memory = Mem::<QmdbFamily, _>::from_components(
             Vec::new(),
             Location::new(range.start),
@@ -3714,27 +3722,19 @@ mod tests {
             .expect("reconstruct queued range root")
     }
 
-    /// Finalizes `block` with votes from all four threshold fixture participants.
-    fn test_finalization(block: &EngineBlock<Sha256, ed25519::VerifyingKey>) -> TestFinalization {
-        let mut rng = StdRng::from_seed([7; 32]);
-        let (schemes, verifier) = crate::publisher::fixture::threshold(&mut rng, b"qmdb-test", 4);
+    /// Attach the voter paths the browser needs for the certified block.
+    fn test_finalization(block: &EngineBlock<Blake3, Identity>) -> TestFinalization {
+        let committee = Committee::new(0);
         let commitment = test_commitment(*block.seal());
         let proposal = Proposal::new(block.header.context.round, View::zero(), commitment);
-        let finalizes = schemes
-            .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("sign finalization"))
-            .collect::<Vec<_>>();
-        let finalizes = commonware_utils::iter::NonEmpty::try_new(finalizes.iter())
-            .expect("test finalizations are non-empty");
-        Finalization::from_finalizes(&verifier, finalizes, &Sequential)
-            .expect("assemble finalization")
+        committee.finalize(proposal)
     }
 
-    fn test_commitment(block: Sha256Digest) -> TestCommitment {
+    fn test_commitment(block: Blake3Digest) -> TestCommitment {
         TestCommitment::from((
             block,
-            Sha256Digest::EMPTY,
-            Sha256Digest::EMPTY,
+            Blake3Digest::EMPTY,
+            Blake3Digest::EMPTY,
             commonware_coding::Config {
                 minimum_shards: NZU16!(1),
                 extra_shards: NZU16!(1),

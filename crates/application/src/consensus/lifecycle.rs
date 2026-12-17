@@ -22,7 +22,9 @@ use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::Tr
 use commonware_storage::mmr;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::{
-    Block, Header, Sealable, SealedBlock, StateSyncProof, proposal::MAXIMUM_BLOCK_SIZE,
+    Block, Header, Sealable, SealedBlock, StateSyncProof,
+    epoch::{EPOCH_LENGTH, handoff, is_boundary},
+    proposal::MAXIMUM_BLOCK_SIZE,
 };
 use rand::{CryptoRng, Rng};
 use std::{future::Future, sync::Arc};
@@ -30,7 +32,7 @@ use tracing::{Instrument as _, error, info, info_span, warn};
 
 impl<E, H, C, S, P, I, St> Application<E, H, C, S, P, I, St>
 where
-    E: Storage + Metrics + Clock,
+    E: Storage + Metrics + Clock + Spawner,
     C: Digest,
     H: Hasher,
     P: PublicKey,
@@ -58,13 +60,27 @@ where
     ) -> Option<Proposed<Self, E>>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
-        S: Scheme<PublicKey = P>,
+        S: Scheme<
+                Name = P,
+                Certificate: commonware_codec::Read<
+                    Cfg: commonware_cryptography::certificate::ScopeCfg<
+                        commonware_consensus::types::Epoch,
+                    >,
+                >,
+            >,
         I: TransactionSource<C, P, H> + Sync,
         St: Strategy,
     {
         let parent_digest = parent.digest();
         let parent_height = parent.header.height;
         let parent_timestamp = parent.header.timestamp;
+        let height = parent_height.checked_add(1)?;
+        let next_epoch = handoff(&self.checkpoints, height);
+        if context.round.epoch().get() != height / EPOCH_LENGTH
+            || (is_boundary(height) && next_epoch.is_none())
+        {
+            return None;
+        }
 
         // Select from the mempool, then execute the selection best effort
         // against the parent's state: anything inapplicable there fails its
@@ -106,11 +122,12 @@ where
         let header = Header {
             context,
             parent: parent_digest,
-            height: parent_height + 1,
+            height,
             timestamp: time::child_timestamp_ms(&runtime, parent_timestamp),
             state_root: execution.block.state.root(),
             state_range: execution.block.state_sync_range.clone(),
             transactions_root: execution.block.transactions.root(),
+            next_epoch,
             transactions_range: execution.block.transactions_range.clone(),
         };
         let state_sync = StateSyncProof {
@@ -179,10 +196,26 @@ where
     ) -> Option<<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Merkleized>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
-        S: Scheme<PublicKey = P>,
+        S: Scheme<
+                Name = P,
+                Certificate: commonware_codec::Read<
+                    Cfg: commonware_cryptography::certificate::ScopeCfg<
+                        commonware_consensus::types::Epoch,
+                    >,
+                >,
+            >,
         I: TransactionSource<C, P, H> + Sync,
         St: Strategy,
     {
+        // The signature on a boundary must authorize exactly the next registered committee.
+        if block.header.context.round.epoch().get() != block.header.height / EPOCH_LENGTH
+            || is_boundary(block.header.height) != block.header.next_epoch.is_some()
+            || block.header.next_epoch != handoff(&self.checkpoints, block.header.height)
+        {
+            reject_verify(block.header.height, "wrong_epoch_checkpoint");
+            return None;
+        }
+
         // Reject an oversized block before starting any verification work.
         let encoded_size = block.encode_size();
         if encoded_size > MAXIMUM_BLOCK_SIZE {
@@ -211,10 +244,8 @@ where
         // before the parent fetch and can overlap it when offloaded. The
         // child context supplies an owned CryptoRng for verification.
         let (state_batch, transaction_batch) = batches;
-        let signatures = verify_signatures::<E, H, St>(
-            runtime.child("verify_signatures"),
+        let signatures = verify_signatures::<H, St>(
             self.transaction_namespace,
-            self.public_key_cache.clone(),
             Arc::clone(&body),
             &self.strategy,
         );
@@ -310,7 +341,14 @@ where
     ) -> Option<<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Merkleized>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
-        S: Scheme<PublicKey = P>,
+        S: Scheme<
+                Name = P,
+                Certificate: commonware_codec::Read<
+                    Cfg: commonware_cryptography::certificate::ScopeCfg<
+                        commonware_consensus::types::Epoch,
+                    >,
+                >,
+            >,
         I: TransactionSource<C, P, H> + Sync,
         St: Strategy,
     {

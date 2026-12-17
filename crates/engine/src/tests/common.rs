@@ -1,39 +1,31 @@
-use crate::{ThresholdScheme, block::ApplicationBlock, types::EngineMarshalMailbox};
+use crate::{block::ApplicationBlock, types::EngineMarshalMailbox};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Heightable, Reporter,
-    marshal::{self, Identifier},
+    simplex::marshal::{self, Identifier},
     types::Height,
 };
-use commonware_cryptography::{
-    Digestible, Signer,
-    bls12381::{
-        dkg::feldman_desmedt::{Output, deal},
-        primitives::{group::Share, sharing::Mode, variant::MinSig},
-    },
-    sha256::Sha256,
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography::{Digestible, Signer, blake3::Blake3};
 use commonware_glue::simulate::{processed::ProcessedHeight, tracker::FinalizationUpdate};
 use commonware_runtime::{Quota, deterministic};
 use commonware_utils::{
-    Acknowledgement, N3f1, NZU32, TryCollect, acknowledgement::Exact, channel::mpsc, sync::Mutex,
-    test_rng,
+    Acknowledgement, NZU32, acknowledgement::Exact, channel::mpsc, sync::Mutex,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
+use constantinople_primitives::{
+    epoch::{CONSENSUS_NAMESPACE, Identity, PrivateKey, Schedule, VoteScheme, VoteTree},
+    fixtures,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-pub(crate) type TestHasher = Sha256;
-pub(crate) type TestPrivateKey = ed25519::SigningKey;
-pub(crate) type TestPublicKey = ed25519::VerifyingKey;
-pub(crate) type TestScheme = ThresholdScheme<TestPublicKey, MinSig>;
+pub(crate) type TestHasher = Blake3;
+pub(crate) type TestPrivateKey = PrivateKey;
+pub(crate) type TestPublicKey = Identity;
+pub(crate) type TestScheme = VoteScheme;
 pub(crate) type TestBlock = ApplicationBlock<TestHasher, TestPublicKey>;
-pub(crate) type TestMarshalMailbox = EngineMarshalMailbox<TestHasher, TestPublicKey, MinSig>;
+pub(crate) type TestMarshalMailbox = EngineMarshalMailbox<TestHasher, TestPublicKey, VoteTree>;
 pub(crate) const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-engine-test-transactions";
 pub(crate) const TEST_QUOTA: Quota =
     Quota::per_second(std::num::NonZeroU32::MAX).allow_burst(NZU32!(1_024));
@@ -163,12 +155,6 @@ impl<R> HeightMonitorReporter<R> {
     }
 }
 
-type Fixture = (
-    Vec<TestPrivateKey>,
-    Output<MinSig, TestPublicKey>,
-    BTreeMap<TestPublicKey, Option<Share>>,
-);
-
 impl<R> Reporter for HeightMonitorReporter<R>
 where
     R: Reporter<Activity = marshal::Update<TestBlock>>,
@@ -178,7 +164,7 @@ where
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let marshal::Update::Tip(round, height, digest) = &activity {
             let update = FinalizationUpdate {
-                pk: self.public_key.clone(),
+                name: self.public_key.clone(),
                 round: *round,
                 height: *height,
                 block_digest: digest.as_ref().to_vec(),
@@ -234,23 +220,11 @@ impl ProcessedHeight for ValidatorState {
     }
 }
 
-pub(crate) fn validator_fixture(validators: u32) -> Fixture {
+pub(crate) fn validator_fixture(validators: u32) -> (Vec<TestPrivateKey>, Schedule) {
     let signers = (0..validators)
         .map(|seed| TestPrivateKey::from_seed(seed.into()))
         .collect::<Vec<_>>();
-    let participants = signers
-        .iter()
-        .map(TestPrivateKey::public_key)
-        .try_collect()
-        .unwrap();
-
-    let mut rng = test_rng();
-    let (output, shares) = deal::<MinSig, _, N3f1>(&mut rng, Mode::NonZeroCounter, participants)
-        .expect("fixture deal should succeed");
-    let shares = shares
-        .into_iter()
-        .map(|(public_key, share)| (public_key, Some(share)))
-        .collect();
-
-    (signers, output, shares)
+    let names = signers.iter().map(Signer::public_key).collect::<Vec<_>>();
+    let schedule = Schedule::new(CONSENSUS_NAMESPACE, fixtures::rosters(&names, 2)).unwrap();
+    (signers, schedule)
 }

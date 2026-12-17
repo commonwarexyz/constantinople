@@ -6,15 +6,15 @@ use super::{
     traces::CaptureTraces,
 };
 use commonware_codec::Encode;
-use commonware_cryptography::sha256::Sha256;
-use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_cryptography::blake3::Blake3;
 use commonware_runtime::{
-    Metrics, Spawner as _, Supervisor as _,
+    Clock as _, Metrics, Spawner as _, Supervisor as _,
     telemetry::metrics::{Histogram, MetricsExt as _},
     tokio::Context as RuntimeContext,
 };
 use constantinople_application::consensus::FinalizedArtifacts;
 use constantinople_engine::types::EngineBlock;
+use constantinople_primitives::epoch::{Identity, is_boundary};
 use std::{
     sync::{Arc, OnceLock},
     time::Instant,
@@ -82,8 +82,8 @@ pub(super) struct FinalizedUploadProducer {
 impl FinalizedUploadProducer {
     pub(super) async fn enqueue(
         self,
-        block: EngineBlock<Sha256, VerifyingKey>,
-        artifacts: FinalizedArtifacts<Sha256>,
+        block: EngineBlock<Blake3, Identity>,
+        artifacts: FinalizedArtifacts<Blake3>,
         trace: Span,
     ) {
         let height = block.header.height;
@@ -111,13 +111,24 @@ impl FinalizedUploadProducer {
         info_span!("indexer.capture.validate", height)
             .in_scope(|| validate_next_capture(*current, &artifacts));
         let started = Instant::now();
-        let finalization = self
+        // Backfill may deliver a block before its own certificate. The epoch
+        // driver fetches that certificate while marshal holds this boundary.
+        let reader = self
             .finalizations
             .get()
-            .expect("finalization reader must be installed before engine start")
-            .get(commonware_consensus::types::Height::new(height))
-            .instrument(info_span!("indexer.capture.finalization_lookup", height))
-            .await;
+            .expect("install reader before starting the engine");
+        let finalization = loop {
+            let proof = reader
+                .get(commonware_consensus::types::Height::new(height))
+                .instrument(info_span!("indexer.capture.finalization_lookup", height))
+                .await;
+            if proof.is_some() || !is_boundary(height) {
+                break proof;
+            }
+            self.context
+                .sleep(std::time::Duration::from_millis(100))
+                .await;
+        };
         self.capture_metrics
             .finalization_lookup
             .observe(started.elapsed().as_secs_f64());
@@ -223,7 +234,7 @@ fn capture_position(current: Option<LatestCaptureReceipt>, height: u64) -> Captu
 
 fn validate_next_capture(
     current: Option<LatestCaptureReceipt>,
-    artifacts: &FinalizedArtifacts<Sha256>,
+    artifacts: &FinalizedArtifacts<Blake3>,
 ) {
     let (expected_state_start, expected_transaction_start) = current
         .map_or((INITIAL_QMDB_END, INITIAL_QMDB_END), |receipt| {

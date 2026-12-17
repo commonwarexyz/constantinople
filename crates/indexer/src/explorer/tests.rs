@@ -12,7 +12,6 @@ use crate::{
     publisher::{
         Publisher, PublisherMetrics,
         certificate::CertificateReporter,
-        fixture::{Scheme, threshold},
         qmdb::{CapturedFinalizedUpload, QueuedFinalizedUpload, QueuedFinalizedUploadCfg},
         sql::{
             AccountMetaRow, TxActivityRole, TxActivityRow, encode_account_meta_row,
@@ -31,21 +30,19 @@ use axum::{
 use buffa::Message;
 use commonware_codec::Encode;
 use commonware_consensus::{
-    marshal::coding::types::coding_config_for_participants,
-    simplex::types::{Context as SimplexContext, Finalization, Finalize, Proposal},
+    simplex::{
+        marshal::coding::types::coding_config_for_participants,
+        types::{Context as SimplexContext, Proposal},
+    },
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{
-    Committable as _, Digest as _, Digested, Hasher as _, Signer as _,
-    secp256r1::standard as secp256r1,
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography::{Committable as _, Digest as _, Digested, Signer as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef};
 use commonware_storage::{
     journal::contiguous::fixed::Config as JournalConfig,
     merkle::{Family as _, mem::Mem},
-    qmdb::{current::unordered::fixed::Db, floor::Proportional},
+    qmdb::current::unordered::fixed::Db,
     translator::TwoCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
@@ -53,25 +50,25 @@ use constantinople_account_proof::{VerifiedAccountLookup, verify_current_account
 use constantinople_application::consensus::{
     FinalizedArtifacts, FinalizedRange, TransactionHistoryOperation,
 };
-use constantinople_engine::types::{EngineBlock, EngineCodedBlock, EngineFinalization};
+use constantinople_engine::types::{EngineBlock, EngineCodedBlock, LightFinalization};
 use constantinople_primitives::{
-    Block, DEFAULT_ACCOUNT_BALANCE, Header as BlockHeader, Nonce, PublicKeyCache, Sealable,
-    StateSyncProof, TRANSACTION_NAMESPACE, Transaction, TransactionHistoryEntry,
-    TransactionPublicKey, TransactionSignature, verify_transactions,
+    Block, DEFAULT_ACCOUNT_BALANCE, Header as BlockHeader, Nonce, Sealable, StateSyncProof,
+    TRANSACTION_NAMESPACE, Transaction, TransactionHistoryEntry,
+    epoch::{Identity, LightVerifier, PrivateKey, VoteTree},
+    fixtures::{Committee, wallet},
+    verify_transactions,
 };
 use exoware_sdk::{Key, StoreKeyPrefix, StoreWriteBatch};
 use exoware_simulator::{AppState, RocksStore, connect_stack};
-use p256::ecdsa::{SigningKey, signature::Signer as _};
-use rand::{SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 use std::{future::Future, num::NonZeroU64, sync::Mutex, time::Duration};
 use tokio::sync::{Notify, oneshot};
 use tower::ServiceExt as _;
 use tower_http::cors::{Any, CorsLayer};
 
-type TestBlock = EngineBlock<Sha256, VerifyingKey>;
-type TestFinalization = EngineFinalization<VerifyingKey, MinSig>;
-type Upload = QueuedFinalizedUpload<Sha256, VerifyingKey, MinSig>;
+type TestBlock = EngineBlock<Blake3, Identity>;
+type TestFinalization = LightFinalization<Identity, VoteTree>;
+type Upload = QueuedFinalizedUpload<Blake3, Identity, VoteTree>;
 
 /// One finalized fixture block with its certificate and publisher upload.
 struct FixtureBlock {
@@ -81,8 +78,8 @@ struct FixtureBlock {
     /// Transaction-hash QMDB location of the block's first transaction.
     first_transaction: u64,
     /// Transaction-history range the block appended, as the finalized hook captures it.
-    transactions_range: FinalizedRange<Digest, TransactionHistoryOperation<Sha256>>,
-    transactions: Vec<SignedTransaction<Sha256>>,
+    transactions_range: FinalizedRange<Digest, TransactionHistoryOperation<Blake3>>,
+    transactions: Vec<SignedTransaction<Blake3>>,
     history: Vec<TransactionHistoryEntry<Digest>>,
     account_location: Option<u64>,
     account_write_height: Option<u64>,
@@ -90,7 +87,7 @@ struct FixtureBlock {
 
 impl FixtureBlock {
     /// Returns the block's transaction-history range as the finalized hook hands it over.
-    fn captured_transactions(&self) -> FinalizedRange<Digest, TransactionHistoryOperation<Sha256>> {
+    fn captured_transactions(&self) -> FinalizedRange<Digest, TransactionHistoryOperation<Blake3>> {
         FinalizedRange {
             start: self.transactions_range.start,
             end: self.transactions_range.end,
@@ -104,11 +101,11 @@ impl FixtureBlock {
 /// Chained fixture blocks and the accounts their transactions touch.
 struct Fixture {
     blocks: Vec<FixtureBlock>,
-    /// Sender of every ed25519 fixture transaction.
+    /// Sender of every first wallet transaction.
     account: AccountKey,
     /// Receiver of every non-final transfer in a block.
     recipient: AccountKey,
-    /// Hex threshold identity that verifies fixture certificates.
+    /// Hex checkpoint that verifies fixture certificates.
     verification_material: String,
 }
 
@@ -134,9 +131,9 @@ struct FixtureStore<S = ObservedStore> {
     store: S,
     client: StoreClient,
     router: Router,
-    publisher: Publisher<Sha256, VerifyingKey>,
+    publisher: Publisher<Blake3, Identity>,
     worker: commonware_runtime::Handle<()>,
-    reporter: CertificateReporter<Sha256, VerifyingKey, Scheme>,
+    reporter: CertificateReporter<Blake3, Identity, LightVerifier>,
     reporter_worker: commonware_runtime::Handle<()>,
 }
 
@@ -166,7 +163,7 @@ impl<S: Served> FixtureStore<S> {
         .await
         .unwrap();
         let (reporter, reporter_worker) =
-            CertificateReporter::<Sha256, VerifyingKey, Scheme>::connect(
+            CertificateReporter::<Blake3, Identity, LightVerifier>::connect(
                 context.child("certificates"),
                 store.url(),
                 Some("explorer-fixture"),
@@ -577,7 +574,7 @@ fn captured_range<Op: Clone + Encode>(
     floor: u64,
 ) -> FinalizedRange<Digest, Op> {
     // Merkleize every operation and compute the root at the inactivity floor.
-    let hasher = commonware_storage::qmdb::hasher::<Sha256>();
+    let hasher = commonware_storage::qmdb::hasher::<Blake3>();
     let mut memory = Mem::<mmr::Family, _>::new();
     let mut batch = memory.new_batch();
     for operation in operations {
@@ -614,56 +611,15 @@ fn captured_range<Op: Clone + Encode>(
     }
 }
 
-/// Builds a valid secp256r1 WebAuthn transaction whose encoding is exactly
-/// [`MAX_TRANSACTION_BYTES`].
-fn webauthn_transaction() -> SignedTransaction<Sha256> {
-    let signer = SigningKey::from_slice(&[3; 32]).expect("fixture P256 scalar must be valid");
-    let key = secp256r1::PublicKey::decode(Bytes::copy_from_slice(
-        signer.verifying_key().to_sec1_point(true).as_bytes(),
-    ))
-    .unwrap();
-    let sender = TransactionPublicKey::secp256r1(key);
-    let sealed = Transaction::<Digest>::new(sender.clone(), sender, NonZeroU64::MIN, 0)
-        .seal(&mut Sha256::default());
-
-    // Encode the transaction digest as the unpadded base64url challenge.
-    let mut challenge = String::new();
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    for chunk in sealed.seal().as_ref().chunks(3) {
-        let word = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
-            challenge.push(alphabet[((word >> shift) & 63) as usize] as char);
-        }
-    }
-
-    // Pad client and authenticator data to their maximum sizes, then sign the
-    // authenticator data followed by the client-data hash with a low-S signature.
-    let mut client_data =
-        serde_json::to_vec(&json!({"type": "webauthn.get", "challenge": challenge})).unwrap();
-    client_data.resize(512, b' ');
-    let mut authenticator_data = vec![0; 256];
-    authenticator_data[32] = 4;
-    let mut payload = authenticator_data.clone();
-    payload.extend_from_slice(Sha256::hash(&[&client_data]).as_ref());
-    let signature: p256::ecdsa::Signature = signer.sign(&payload);
-    let signature = signature.normalize_s();
-    let signature =
-        secp256r1::Signature::decode(Bytes::copy_from_slice(signature.to_bytes().as_slice()))
-            .unwrap();
-    let signature =
-        TransactionSignature::secp256r1(signature, authenticator_data, client_data).unwrap();
-    let signed = SignedTransaction::new_unchecked(sealed, signature);
-
-    // The padded transaction must reach the codec limit exactly.
-    assert_eq!(signed.encode().len(), MAX_TRANSACTION_BYTES);
-    signed
+/// A second wallet has a longer path than the other senders.
+fn wallet_transaction() -> SignedTransaction<Blake3> {
+    let signer = constantinople_primitives::Wallet::restore([3; 32], 9, 0).unwrap();
+    Transaction::new(signer.public_key(), signer.public_key(), NonZeroU64::MIN, 0)
+        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+        .unwrap()
 }
 
-/// Builds four chained blocks with 3, 55, 0, and 2 transactions, each with a
-/// threshold finalization. Block 2's upload omits its certificate, and block 4
-/// carries a maximum-size WebAuthn transaction.
+/// Block 2's upload omits its certificate. Block 4 includes a second wallet.
 async fn fixture(context: commonware_runtime::tokio::Context) -> Fixture {
     fixture_with_counts(context, &[3, 55, 0, 2]).await
 }
@@ -673,30 +629,26 @@ async fn fixture_with_counts(
     counts: &[u64],
 ) -> Fixture {
     // Derive deterministic consensus, transaction, and leader keys.
-    let mut rng = StdRng::from_seed([42; 32]);
-    let (schemes, verifier) = threshold(&mut rng, b"constantinople_CONSENSUS", 4);
-    let signer = ed25519::SigningKey::from_seed(7);
-    let sender = TransactionPublicKey::ed25519(signer.public_key());
-    let receiver = TransactionPublicKey::ed25519(ed25519::SigningKey::from_seed(8).public_key());
+    let committee = Committee::new(0);
+    let signer = constantinople_primitives::Wallet::restore([7; 32], 8, 0).unwrap();
+    let sender = signer.public_key();
+    let receiver = wallet(8).public_key();
     let account = AccountKey::from_public_key(&sender);
     let recipient = AccountKey::from_public_key(&receiver);
-    let leader = ed25519::SigningKey::from_seed(9).public_key();
+    let leader = PrivateKey::from_seed(9).public_key();
 
     let page_cache = CacheRef::new(NZU16!(88), NZUsize!(8));
     let mut state_db =
-        Db::<mmr::Family, _, AccountKey, Account, Sha256, TwoCap, 32, Sequential>::init(
+        Db::<mmr::Family, _, AccountKey, Account, Blake3, TwoCap, 32, Sequential>::init(
             context,
             commonware_storage::qmdb::current::Config {
-                merkle_config: commonware_storage::merkle::full::Config {
-                    journal_partition: "fixture-state-merkle".into(),
-                    metadata_partition: "fixture-state-merkle-meta".into(),
-                    items_per_blob: NZU64!(11),
-                    write_buffer: NZUsize!(1024),
+                merkle: commonware_storage::journal::authenticated::Config {
+                    partition: "fixture-state-merkle-meta".into(),
+                    resident_height: Default::default(),
                     replay_buffer: NZUsize!(1024),
                     strategy: Sequential,
-                    page_cache: page_cache.clone(),
                 },
-                journal_config: JournalConfig {
+                log: JournalConfig {
                     partition: "fixture-state-operations".into(),
                     items_per_blob: NZU64!(7),
                     page_cache,
@@ -707,20 +659,20 @@ async fn fixture_with_counts(
                 translator: TwoCap,
                 init_cache: None,
                 init_buffer: NZUsize!(4096),
-                init_concurrency: (),
+                init_concurrency: NZUsize!(1),
             },
             None,
         )
         .await
         .unwrap();
-    let mut transaction_operations = vec![TransactionHistoryOperation::<Sha256>::Commit(
+    let mut transaction_operations = vec![TransactionHistoryOperation::<Blake3>::Commit(
         None,
         Location::new(0),
     )];
     let mut blocks: Vec<FixtureBlock> = Vec::new();
     let mut parent = Digest::EMPTY;
-    let coding_config = coding_config_for_participants(schemes.len() as u16);
-    let mut parent_commitment = EngineCommitment::<Sha256, VerifyingKey>::from((
+    let coding_config = coding_config_for_participants(committee.signers.len() as u16);
+    let mut parent_commitment = EngineCommitment::<Blake3, Identity>::from((
         Digest::EMPTY,
         Digest::EMPTY,
         Digest::EMPTY,
@@ -740,19 +692,19 @@ async fn fixture_with_counts(
         let transaction_floor = blocks.last().map_or(0, |parent| parent.first_transaction);
 
         // Every transfer goes to the recipient except each block's last, which
-        // is a self-transfer. Block 4's last slot holds the WebAuthn fixture.
+        // is a self-transfer. Block 4's last slot holds the second wallet fixture.
         let mut history = Vec::new();
         let transactions = (0..count)
             .map(|index| {
                 if height == 4 && index == 1 {
-                    let transaction = webauthn_transaction();
+                    let transaction = wallet_transaction();
                     let entry = TransactionHistoryEntry {
                         digest: *transaction.message_digest(),
                         sender_index: 0,
                         recipient_index: 0,
                     };
                     transaction_operations
-                        .push(TransactionHistoryOperation::<Sha256>::Append(entry));
+                        .push(TransactionHistoryOperation::<Blake3>::Append(entry));
                     history.push(entry);
                     return transaction;
                 }
@@ -766,7 +718,8 @@ async fn fixture_with_counts(
                 }
                 let transaction =
                     Transaction::<Digest>::new(sender.clone(), to, NonZeroU64::MIN, nonce)
-                        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Sha256::default());
+                        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+                        .unwrap();
                 nonce += 1;
                 let entry = TransactionHistoryEntry {
                     digest: *transaction.message_digest(),
@@ -780,13 +733,13 @@ async fn fixture_with_counts(
                     },
                 };
                 sender_count += 1;
-                transaction_operations.push(TransactionHistoryOperation::<Sha256>::Append(entry));
+                transaction_operations.push(TransactionHistoryOperation::<Blake3>::Append(entry));
                 history.push(entry);
                 transaction
             })
             .collect::<Vec<_>>();
 
-        transaction_operations.push(TransactionHistoryOperation::<Sha256>::Commit(
+        transaction_operations.push(TransactionHistoryOperation::<Blake3>::Commit(
             None,
             Location::new(transaction_floor),
         ));
@@ -819,10 +772,7 @@ async fn fixture_with_counts(
                 }),
             );
         }
-        let batch = batch
-            .merkleize(&state_db, None, &mut Proportional)
-            .await
-            .unwrap();
+        let batch = batch.merkleize(&state_db).await.unwrap();
         let (state_start, operations) = batch.operations();
         let state = FinalizedRange {
             start: state_start,
@@ -831,17 +781,17 @@ async fn fixture_with_counts(
             pinned_nodes: batch.ops_pinned_nodes(&state_db).unwrap(),
             operations,
         };
-        let state_boundary = batch.boundary();
+        let state_boundary = constantinople_application::consensus::StateBoundary::capture(&batch);
         let state_sync = StateSyncProof {
             ops_root: batch.ops_root(),
             witness: batch.ops_root_witness().clone(),
         };
         state_db = state_db.apply_batch(batch).await.unwrap();
         let account_location = state_db
-            .key_value_proof(account)
+            .key_value_proof(&account)
             .await
             .ok()
-            .map(|proof| proof.loc.as_u64());
+            .map(|(proof, _)| proof.proof.loc.as_u64());
         let account_write_height = account_location.map(|location| {
             if location >= state_start.as_u64() {
                 height
@@ -873,13 +823,14 @@ async fn fixture_with_counts(
             state_root: state_boundary.root,
             state_range: non_empty_range!(state_db.sync_boundary().as_u64(), state.end.as_u64()),
             transactions_root: transactions_range.root,
+            next_epoch: None,
             transactions_range: non_empty_range!(
                 transaction_floor,
                 transactions_range.end.as_u64()
             ),
         };
         let block: TestBlock = Block::new(header, transactions.clone(), state_sync)
-            .seal(&mut Sha256::default())
+            .seal(&mut Blake3::default())
             .into();
 
         // Certify the coded commitment that consensus would finalize.
@@ -890,12 +841,16 @@ async fn fixture_with_counts(
         )
         .await;
         let commitment = coded.commitment();
-        let finalization = finalization(&block, commitment, &schemes, &verifier);
+        let finalization = committee.finalize(Proposal::new(
+            block.header.context.round,
+            block.header.context.parent.0,
+            commitment,
+        ));
 
         // Round-trip the upload through the publisher queue encoding, omitting
         // block 2's certificate.
         let captured =
-            CapturedFinalizedUpload::<Sha256, VerifyingKey, MinSig>::from_finalized_artifacts(
+            CapturedFinalizedUpload::<Blake3, Identity, VoteTree>::from_finalized_artifacts(
                 &block,
                 (height != 2).then(|| finalization.clone()),
                 height as i64,
@@ -928,42 +883,15 @@ async fn fixture_with_counts(
         blocks,
         account,
         recipient,
-        verification_material: hex(&verifier.identity().encode()),
+        verification_material: hex(&committee.checkpoint.encode()),
     }
-}
-
-/// Signs `block`'s proposal with every scheme and assembles the certificate.
-fn finalization(
-    block: &TestBlock,
-    commitment: EngineCommitment<Sha256, VerifyingKey>,
-    schemes: &[Scheme],
-    verifier: &Scheme,
-) -> TestFinalization {
-    let proposal = Proposal::new(
-        block.header.context.round,
-        block.header.context.parent.0,
-        commitment,
-    );
-    let votes = schemes
-        .iter()
-        .map(|scheme| {
-            Finalize::sign(scheme, proposal.clone())
-                .expect("every fixture scheme must sign the proposal")
-        })
-        .collect::<Vec<_>>();
-    Finalization::from_finalizes(
-        verifier,
-        commonware_utils::iter::NonEmpty::try_new(votes.iter()).unwrap(),
-        &Sequential,
-    )
-    .expect("fixture votes must assemble a threshold certificate")
 }
 
 /// Publishes a fixture block's QMDB upload and then its Simplex block, with the
 /// certificate only when `certificate` is set, waiting for both writes.
 async fn publish(
-    publisher: &Publisher<Sha256, VerifyingKey>,
-    reporter: &CertificateReporter<Sha256, VerifyingKey, Scheme>,
+    publisher: &Publisher<Blake3, Identity>,
+    reporter: &CertificateReporter<Blake3, Identity, LightVerifier>,
     block: &FixtureBlock,
     certificate: bool,
 ) {
@@ -1090,7 +1018,7 @@ fn bundle_json(bundle: &proto::ProofBundle) -> Value {
 /// Decodes the height certified by a bundle's certificate.
 fn certificate_height(bundle: &Value) -> u64 {
     let encoded = hex_bytes_dynamic(bundle["certificate"].as_str().unwrap());
-    Certificate::decode_cfg(Bytes::from(encoded), &((), ()))
+    Certificate::decode_cfg(Bytes::from(encoded), &(4, ()))
         .unwrap()
         .header
         .header()
@@ -1156,8 +1084,8 @@ async fn assert_transaction_proof(client: &StoreClient, bundle: &Value, certifie
     // The bundle must carry the same proof, which verifies against the
     // certified root.
     assert_eq!(proof.ops_root, certified.block.header.transactions_root);
-    assert!(proof.verify::<Sha256>());
-    for (location, bytes) in &proof.operations {
+    assert!(proof.verify::<Blake3>());
+    for (location, bytes) in &proof.encoded_operations {
         let TransactionOperation::Append(entry) =
             TransactionOperation::decode_cfg(Bytes::copy_from_slice(bytes), &()).unwrap()
         else {
@@ -1172,7 +1100,7 @@ async fn assert_transaction_proof(client: &StoreClient, bundle: &Value, certifie
                 row["location"].as_str().unwrap().parse::<u64>().unwrap() == location.as_u64()
             })
             .unwrap();
-        let transaction = SignedTransaction::<Sha256>::decode(Bytes::from(hex_bytes_dynamic(
+        let transaction = SignedTransaction::<Blake3>::decode(Bytes::from(hex_bytes_dynamic(
             row["body"].as_str().unwrap(),
         )))
         .unwrap();
@@ -1187,13 +1115,13 @@ async fn assert_transaction_proof(client: &StoreClient, bundle: &Value, certifie
 
     // A changed operation or root must fail verification.
     let mut changed = proof.clone();
-    let mut operation = changed.operations[0].1.to_vec();
+    let mut operation = changed.encoded_operations[0].1.to_vec();
     operation[0] ^= 1;
-    changed.operations[0].1 = operation.into();
-    assert!(!changed.verify::<Sha256>());
+    changed.encoded_operations[0].1 = operation.into();
+    assert!(!changed.verify::<Blake3>());
     let mut wrong_root = proof;
     wrong_root.ops_root = Digest::EMPTY;
-    assert!(!wrong_root.verify::<Sha256>());
+    assert!(!wrong_root.verify::<Blake3>());
 }
 
 fn verify_account_bundle(
@@ -1203,7 +1131,7 @@ fn verify_account_bundle(
 ) -> VerifiedAccountLookup {
     let certificate = Certificate::decode_cfg(
         Bytes::from(hex_bytes_dynamic(bundle["certificate"].as_str().unwrap())),
-        &((), ()),
+        &(4, ()),
     )
     .unwrap();
     let header = certificate.header.header();
@@ -1487,10 +1415,10 @@ async fn historical_bundles(
         .await
         .expect("locations below the inactivity floor must remain provable");
     assert_eq!(proof.ops_root, certified.block.header.transactions_root);
-    assert!(proof.verify::<Sha256>());
+    assert!(proof.verify::<Blake3>());
     if let Some(path) = std::env::var_os("EXPLORER_ACTIVITY_FIXTURE_PATH") {
         let operations = proof
-            .operations
+            .encoded_operations
             .iter()
             .map(|(location, bytes)| {
                 let TransactionOperation::Append(entry) =
@@ -1720,7 +1648,7 @@ fn published_feed_carries_indirect_finality_and_exact_append_intervals() {
                 .unwrap()
                 .to_owned_message();
             let certified =
-                Certificate::decode_cfg(Bytes::from(batch.certificate), &((), ())).unwrap();
+                Certificate::decode_cfg(Bytes::from(batch.certificate), &(4, ())).unwrap();
             assert_eq!(certified.header.header().height, 3);
             assert_eq!(
                 certified.header.header().seal(),
@@ -1838,12 +1766,10 @@ async fn serve_fixture_if_requested(router: Router, fixture: &Fixture) {
 #[test]
 fn publisher_bundles_cover_descendants_empty_blocks_and_fixed_account_pages() {
     commonware_runtime::tokio::Runner::default().start(|context| async move {
-        // The fixture's WebAuthn block must pass ordinary signature verification.
+        // The fixture's second wallet block must pass ordinary signature verification.
         let fixture = fixture(context.child("state_fixture")).await;
         assert!(verify_transactions(
             TRANSACTION_NAMESPACE,
-            &mut StdRng::from_seed([77; 32]),
-            &PublicKeyCache::new(context.child("signature_cache"), NZUsize!(4)),
             &fixture.blocks[3].transactions,
             &Sequential,
         ));
@@ -2082,23 +2008,23 @@ fn publisher_bundles_cover_descendants_empty_blocks_and_fixed_account_pages() {
                 < fixture.blocks[3].block.header.transactions_range.start()
         }));
 
-        // Both routes serve block 4's maximum-size WebAuthn transaction in full.
-        let webauthn_digest = hex(fixture.blocks[3].transactions[1].message_digest().as_ref());
-        let webauthn_block = proof_bundle(router, &proto::GetBlockRequest {
+        // Both routes serve block 4's longer-path WOTS+C transaction in full.
+        let wallet_digest = hex(fixture.blocks[3].transactions[1].message_digest().as_ref());
+        let wallet_block = proof_bundle(router, &proto::GetBlockRequest {
             height: 4, offset: 0, ..Default::default()
         }).await;
-        assert_transactions(&webauthn_block, &fixture.blocks[3], 0, 2);
-        let webauthn_bundle = proof_bundle(router, &proto::GetTransactionRequest {
+        assert_transactions(&wallet_block, &fixture.blocks[3], 0, 2);
+        let wallet_bundle = proof_bundle(router, &proto::GetTransactionRequest {
             digest: fixture.blocks[3].transactions[1].message_digest().as_ref().to_vec(),
             ..Default::default()
         }).await;
-        assert_transactions(&webauthn_bundle, &fixture.blocks[3], 1, 1);
+        assert_transactions(&wallet_bundle, &fixture.blocks[3], 1, 1);
         assert_eq!(
-            webauthn_bundle["transactions"][0]["body"]
+            wallet_bundle["transactions"][0]["body"]
                 .as_str()
                 .unwrap()
                 .len(),
-            MAX_TRANSACTION_BYTES * 2
+            fixture.blocks[3].transactions[1].encode().len() * 2
         );
 
         // Evidence a node builds from the blocks it finalized is the bundle the route serves
@@ -2107,15 +2033,15 @@ fn publisher_bundles_cover_descendants_empty_blocks_and_fixed_account_pages() {
         for block in &fixture.blocks {
             recent.record(block.block.clone(), block.captured_transactions());
         }
-        let webauthn = fixture.blocks[3].transactions[1].message_digest();
-        let submission_evidence = evidence_json(&recent, &fixture, 4, webauthn).await;
+        let wallet = fixture.blocks[3].transactions[1].message_digest();
+        let submission_evidence = evidence_json(&recent, &fixture, 4, wallet).await;
         let first = fixture.blocks[0].transactions[0].message_digest();
         let first_bundle = proof_bundle(router, &proto::GetTransactionRequest {
             digest: first.as_ref().to_vec(),
             ..Default::default()
         }).await;
         for (built, served) in [
-            (&submission_evidence, &webauthn_bundle),
+            (&submission_evidence, &wallet_bundle),
             (&evidence_json(&recent, &fixture, 1, first).await, &first_bundle),
         ] {
             assert_eq!(built["sequenceNumber"], "0");
@@ -2151,9 +2077,9 @@ fn publisher_bundles_cover_descendants_empty_blocks_and_fixed_account_pages() {
                 "accountStateOnly": state_only,
                 "recipientBundle": recipient,
                 "transactionBundle": transaction,
-                "webauthnDigest": webauthn_digest,
-                "webauthnBlock": webauthn_block,
-                "webauthnBundle": webauthn_bundle,
+                "walletDigest": wallet_digest,
+                "walletBlock": wallet_block,
+                "walletBundle": wallet_bundle,
                 "submissionEvidence": submission_evidence,
                 "accountWithHistory": account_with_history,
                 "historicalBlock": historical_block,
@@ -2215,7 +2141,7 @@ fn transaction_reads_share_one_round_and_the_sequence_covers_each() {
         .unwrap();
         let certificate = physical(
             SIMPLEX_PREFIX_VALUE,
-            &keys::finalized_by_height(Height::new(2)),
+            &keys::finalization_by_height(Height::new(2)),
         );
         let body = move |query: &StoreQuery| {
             query
@@ -2295,7 +2221,7 @@ fn page_reads_share_a_round_wherever_they_are_independent() {
         let probe = |height| {
             let key = physical(
                 SIMPLEX_PREFIX_VALUE,
-                &keys::finalized_by_height(Height::new(height)),
+                &keys::finalization_by_height(Height::new(height)),
             );
             move |query: &StoreQuery| query.method == "Get" && query.key == key
         };
@@ -2514,7 +2440,7 @@ fn early_evidence_stops_when_the_page_reads_its_own() {
         let key = fixture.account;
         let certificate = physical(
             SIMPLEX_PREFIX_VALUE,
-            &keys::finalized_by_height(Height::new(1)),
+            &keys::finalization_by_height(Height::new(1)),
         );
         let state = gate.hold(
             move |query| query.method == "Get" && query.key == certificate,
@@ -2817,7 +2743,7 @@ fn early_evidence_is_used_only_for_the_validated_pairs() {
             .iter()
             .map(|row| {
                 let body = Bytes::copy_from_slice(&row.body);
-                let transaction = SignedTransaction::<Sha256>::decode(body).unwrap();
+                let transaction = SignedTransaction::<Blake3>::decode(body).unwrap();
                 (row.location, *transaction.message_digest())
             })
             .collect::<Vec<_>>();
@@ -2840,12 +2766,12 @@ fn early_evidence_is_used_only_for_the_validated_pairs() {
 
 #[test]
 fn signed_transaction_size_limit_matches_the_public_codec() {
-    // The fixture sits exactly at the codec limit, and one more byte exceeds it.
-    let transaction = webauthn_transaction();
+    // A valid transfer fits. Reject an overlong body before decoding it.
+    let transaction = wallet_transaction();
     let mut body = transaction.encode().to_vec();
-    assert_eq!(body.len(), 919);
+    assert!(body.len() <= MAX_TRANSACTION_BYTES);
     assert!(transaction_body(&body, transaction.message_digest()).is_ok());
-    body.push(0);
+    body.resize(MAX_TRANSACTION_BYTES + 1, 0);
     let error = transaction_body(&body, transaction.message_digest()).unwrap_err();
     assert_eq!(error.0, connectrpc::ErrorCode::ResourceExhausted);
 }

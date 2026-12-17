@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 # Commonware
+commonware-cryptography-slh-dsa.workspace = true
+commonware-cryptography-wots-c.workspace = true
 commonware-math.workspace = true
 commonware-codec.workspace = true
 commonware-formatting.workspace = true
@@ -20,29 +22,22 @@ commonware-utils.workspace = true
 commonware-parallel.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-curve25519.workspace = true
-commonware-runtime.workspace = true
 commonware-storage.workspace = true
 
 # Other
 bytes.workspace = true
-p256.workspace = true
-tracing.workspace = true
-rand.workspace = true
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 derive_more = { workspace = true, features = ["full"] }
-serde_json.workspace = true
 
 [dev-dependencies]
 # Commonware
+commonware-cryptography-wots-c = { workspace = true, features = ["arbitrary"] }
 commonware-coding.workspace = true
 commonware-math = { workspace = true, features = ["arbitrary"] }
 commonware-codec = { workspace = true, features = ["arbitrary"] }
 commonware-utils = { workspace = true, features = ["arbitrary"] }
 commonware-consensus = { workspace = true, features = ["arbitrary"] }
 commonware-cryptography = { workspace = true, features = ["arbitrary"] }
-commonware-allocator.workspace = true
-commonware-cryptography-curve25519 = { workspace = true, features = ["arbitrary"] }
 
 # Other
 rand = { workspace = true, features = ["std_rng"] }
@@ -50,11 +45,12 @@ arbitrary = { workspace = true, features = ["derive"] }
 criterion.workspace = true
 
 [features]
+test-utils = []
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-consensus/arbitrary",
 	"commonware-cryptography/arbitrary",
-	"commonware-cryptography-curve25519/arbitrary",
+	"commonware-cryptography-wots-c/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-utils/arbitrary",
 	"dep:arbitrary",

@@ -1,16 +1,10 @@
-use crate::{
-    ThresholdScheme,
-    block::{ApplicationBlock, EngineBlock, EngineCommitment},
-};
+use crate::block::{ApplicationBlock, EngineBlock, EngineCommitment};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Handoff, Reporter,
-    marshal::{Update, ancestry::Ancestry},
+    simplex::marshal::{Update, ancestry::Ancestry},
 };
-use commonware_cryptography::{
-    Digested, Digestible, Hasher, PublicKey, bls12381::primitives::variant::Variant,
-    certificate::Scheme,
-};
+use commonware_cryptography::{Digested, Digestible, Hasher, PublicKey};
 use commonware_glue::stateful::{
     Application as StatefulApplication, Finality, Input, Proposed, db::DatabaseSet,
 };
@@ -21,6 +15,7 @@ use constantinople_application::consensus::{
     FinalizedTransactionsHookFn,
 };
 use constantinople_mempool::TransactionSource;
+use constantinople_primitives::epoch::{EpochConfig, VoteScheme};
 use futures::Stream;
 use rand::{CryptoRng, Rng};
 use std::{
@@ -30,7 +25,7 @@ use std::{
 };
 
 type InnerApplication<E, H, P, V, I, St> =
-    Application<E, H, EngineCommitment<H, P>, ThresholdScheme<P, V>, P, I, St>;
+    Application<E, H, EngineCommitment<H, P>, VoteScheme<P, V>, P, I, St>;
 
 // An engine block and its inner block share one digest. Pairing the inner block
 // with the marshal's digest keeps this conversion synchronous.
@@ -44,10 +39,10 @@ where
 
 pub(crate) struct EngineApplication<E, H, P, V, I, St>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
     St: Strategy,
 {
     inner: InnerApplication<E, H, P, V, I, St>,
@@ -102,10 +97,10 @@ where
 
 impl<E, H, P, V, I, St> EngineApplication<E, H, P, V, I, St>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
     St: Strategy,
 {
     pub(crate) const fn new(
@@ -123,10 +118,10 @@ where
 
 impl<E, H, P, V, I, St> Clone for EngineApplication<E, H, P, V, I, St>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
     St: Strategy,
 {
     fn clone(&self) -> Self {
@@ -218,12 +213,11 @@ where
     E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
     H: Hasher,
     P: PublicKey,
-    V: Variant,
-    ThresholdScheme<P, V>: Scheme<PublicKey = P>,
+    V: EpochConfig,
     I: TransactionSource<EngineCommitment<H, P>, P, H> + Clone + Sync,
     St: Strategy,
 {
-    type SigningScheme = ThresholdScheme<P, V>;
+    type Verifier = VoteScheme<P, V>;
     type Context = commonware_consensus::simplex::types::Context<EngineCommitment<H, P>, P>;
     type Block = EngineBlock<H, P>;
     type Databases = <InnerApplication<E, H, P, V, I, St> as StatefulApplication<E>>::Databases;

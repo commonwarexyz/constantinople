@@ -13,13 +13,13 @@ mod config;
 mod signer;
 mod submitter;
 
-use accounts::{SpamAccount, generate_accounts, resolve_seed_offset};
+use accounts::{generate_accounts, resolve_seed_offset};
 use clap::Parser;
 use cli::Cli;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_runtime::{Runner as _, Strategizer as _, Supervisor as _, tokio::telemetry};
 use commonware_utils::NZUsize;
-use constantinople_primitives::DEFAULT_ACCOUNT_BALANCE;
+use constantinople_primitives::{DEFAULT_ACCOUNT_BALANCE, Wallet};
 use core::num::NonZeroU64;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use signer::{Tx, sign_batch};
@@ -206,7 +206,7 @@ async fn run_relayer_mode(
         let account_index =
             u64::try_from(index).expect("submitter count checked during seed selection");
         let account_offset = seed_offset + account_index * u64::from(accounts_count);
-        let accounts = generate_accounts(accounts_count, account_offset);
+        let accounts = generate_accounts(accounts_count as usize, &strategy);
         let target = relayer_target_for(&relayer_targets, index);
         let submitter = RelayerSubmitter::new(relayer_url.clone(), stats.clone(), target);
         let strategy = strategy.clone();
@@ -246,7 +246,7 @@ async fn run_relayer_mode(
 
 fn spawn_presigner<St>(
     strategy: St,
-    accounts: Vec<SpamAccount>,
+    mut accounts: Vec<Wallet>,
     value: NonZeroU64,
     accounts_jitter: f64,
     account_offset: u64,
@@ -265,6 +265,17 @@ where
 
         loop {
             let batch_size = jittered_batch_size(accounts.len(), accounts_jitter, &mut rng);
+            // A jittered batch can visit a sender twice. Rotate all accounts
+            // together so every recipient belongs to the new ring.
+            let required = batch_size.div_ceil(accounts.len()) as u32;
+            if accounts
+                .iter()
+                .any(|account| account.remaining() < required)
+            {
+                accounts = generate_accounts(accounts.len(), &strategy);
+                nonces.fill(0);
+                cursor = 0;
+            }
             let batch = sign_batch(
                 &strategy,
                 &accounts,
@@ -433,7 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn presigner_keeps_one_batch_ready_without_unbounded_local_queue() {
-        let accounts = generate_accounts(3, 1000);
+        let accounts = generate_accounts(3, &commonware_parallel::Sequential);
         let value = NonZeroU64::new(1).expect("non-zero value");
         let presigned_batches = 4;
         let mut batches =

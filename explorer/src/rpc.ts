@@ -6,7 +6,7 @@ import { ExplorerService } from './gen/constantinople/explorer/v1/explorer_pb.ts
 import { MAX_ANCESTRY_HEADERS, MAX_EXECUTION_HEADER_BYTES, MAX_FINALIZATION_CERTIFICATE_BYTES } from './qmdb.ts';
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
-const MAX_SUBMISSION_RESPONSE_BYTES = 65 * 1024;
+const MAX_SUBMISSION_RESPONSE_BYTES = 3 * (MAX_FINALIZATION_CERTIFICATE_BYTES + 16 * 1024) + 2048;
 const MAX_BLOCK_MESSAGE_BYTES = 3 * 1024 * 1024;
 
 async function boundedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {

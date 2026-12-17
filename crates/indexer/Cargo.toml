@@ -27,7 +27,6 @@ commonware-codec.workspace = true
 commonware-macros.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-curve25519.workspace = true
 commonware-deployer.workspace = true
 commonware-formatting.workspace = true
 commonware-parallel.workspace = true
@@ -71,8 +70,8 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 connectrpc-build.workspace = true
 
 [dev-dependencies]
+constantinople-primitives = { workspace = true, features = ["test-utils"] }
 constantinople-account-proof.workspace = true
-p256.workspace = true
 constantinople-mempool = { workspace = true, features = ["mocks"] }
 commonware-coding.workspace = true
 commonware-glue.workspace = true

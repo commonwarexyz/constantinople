@@ -7,7 +7,7 @@
 
 use super::{DURATION_BUCKETS, metric_i64};
 use bytes::Bytes;
-use commonware_cryptography::crc32::Crc32;
+use commonware_cryptography::{Blake3, Hasher as _, blake3::Digest};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as _, Error, Metrics, ReadOptions, Storage, WriteOptions,
@@ -16,14 +16,14 @@ use commonware_runtime::{
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 use tracing::{Instrument as _, info_span};
 
-/// Length and checksum of a durable payload.
+/// Length and BLAKE3 digest of a durable payload.
 ///
 /// The queue record carries this so a later read rejects a truncated or
 /// corrupted blob before decoding it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PayloadDescriptor {
     pub(super) len: u64,
-    pub(super) crc: u32,
+    pub(super) digest: Digest,
 }
 
 /// Why a payload read did not produce the recorded bytes.
@@ -33,8 +33,8 @@ pub(super) enum PayloadReadError {
     Storage(#[from] Error),
     #[error("payload length {actual} does not match record {expected}")]
     Length { expected: u64, actual: u64 },
-    #[error("payload checksum {actual:#010x} does not match record {expected:#010x}")]
-    Checksum { expected: u32, actual: u32 },
+    #[error("payload digest {actual} does not match record {expected}")]
+    Checksum { expected: Digest, actual: Digest },
 }
 
 #[derive(Clone)]
@@ -131,8 +131,8 @@ impl<E: Storage> PayloadStore<E> {
     ) -> Result<PayloadDescriptor, Error> {
         let descriptor = PayloadDescriptor {
             len: payload.len() as u64,
-            crc: info_span!("indexer.payload.checksum", height, bytes = payload.len())
-                .in_scope(|| Crc32::checksum(&payload)),
+            digest: info_span!("indexer.payload.checksum", height, bytes = payload.len())
+                .in_scope(|| Blake3::hash(&[&payload])),
         };
         let open_started = Instant::now();
         let opened = self
@@ -213,12 +213,12 @@ impl<E: Storage> PayloadStore<E> {
             .coalesce()
             .freeze()
             .into();
-        let crc = info_span!("indexer.payload.checksum", height, bytes = len)
-            .in_scope(|| Crc32::checksum(&bytes));
-        if crc != descriptor.crc {
+        let digest = info_span!("indexer.payload.checksum", height, bytes = len)
+            .in_scope(|| Blake3::hash(&[&bytes]));
+        if digest != descriptor.digest {
             return Err(PayloadReadError::Checksum {
-                expected: descriptor.crc,
-                actual: crc,
+                expected: descriptor.digest,
+                actual: digest,
             });
         }
         self.inner
@@ -355,10 +355,8 @@ mod tests {
                 })
             ));
 
-            let corrupted = PayloadDescriptor {
-                crc: descriptor.crc ^ 1,
-                ..descriptor
-            };
+            let mut corrupted = descriptor;
+            corrupted.digest.0[0] ^= 1;
             assert!(matches!(
                 store.read(9, corrupted).await,
                 Err(PayloadReadError::Checksum { .. })

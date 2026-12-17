@@ -23,9 +23,12 @@ use bytes::Bytes;
 use commonware_codec::{DecodeExt, FixedSize as _, Read};
 use commonware_consensus::{
     Heightable,
-    types::{Epoch, Height, Round, View},
+    types::{Epoch, Height, Round},
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme};
+use commonware_cryptography::{
+    Digest, Hasher, PublicKey,
+    certificate::{ScopeCfg, Verifier},
+};
 use constantinople_engine::types::{EngineBlock, EngineCommitment, EngineHeader};
 use constantinople_primitives::{BlockCfg, SignedTransaction, Transaction};
 use datafusion::arrow::{
@@ -50,7 +53,7 @@ pub enum ReadError {
     Simplex(#[from] SimplexError),
     /// SQL metadata schema registration failed.
     #[error("failed to configure SQL metadata schema: {0}")]
-    SqlSchema(String),
+    SqlSchema(datafusion::error::DataFusionError),
     /// The underlying SQL/DataFusion query failed.
     #[error("SQL query error: {0}")]
     Sql(#[from] datafusion::error::DataFusionError),
@@ -135,9 +138,7 @@ impl IndexerClient {
     pub fn try_new(blocks: StoreClient, metadata: StoreClient) -> Result<Self, ReadError> {
         let sql_store = sql_meta_client(&metadata).map_err(ClientError::from)?;
         let sql = SqlContext::new(sql_store.clone());
-        build_meta_schema(sql_store.clone())
-            .map_err(ReadError::SqlSchema)?
-            .register_all(&sql)?;
+        sql.register_schema(build_meta_schema(sql_store.clone()).map_err(ReadError::SqlSchema)?)?;
         Ok(Self {
             blocks: SimplexReader::new(simplex_client(&blocks).map_err(ClientError::from)?),
             targets: publication_target_client(&metadata).map_err(ClientError::from)?,
@@ -243,8 +244,8 @@ impl IndexerClient {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         Ok(self
             .blocks
@@ -267,8 +268,8 @@ impl IndexerClient {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         Ok(self
             .certified_header_by_height::<H, P, S>(height, cfg)
@@ -288,8 +289,8 @@ impl IndexerClient {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         let Some(digest) = self.digest_by_height::<H, P, S>(height, cert_cfg).await? else {
             return Ok(None);
@@ -307,8 +308,8 @@ impl IndexerClient {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         Ok(self
             .blocks
@@ -327,8 +328,8 @@ impl IndexerClient {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         Ok(self
             .latest_certified_header::<H, P, S>(cfg)
@@ -347,8 +348,8 @@ impl IndexerClient {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         let Some(header) = self.latest_certified_header::<H, P, S>(cert_cfg).await? else {
             return Ok(None);
@@ -410,7 +411,7 @@ impl IndexerClient {
         };
         let sql = self.sql.with_read_session(
             self.sql_store
-                .create_session_with_sequence(target.store_sequence_number),
+                .create_session_with_min_sequence_number(target.store_sequence_number),
         );
         validate_target_block_digest(&sql, height, target.block_digest.as_ref()).await?;
         Ok(Some(TransactionMetadata {
@@ -439,32 +440,26 @@ impl IndexerClient {
         Ok(Some(codec::from_bytes::<SignedTransaction<H>>(bytes, &())?))
     }
 
-    /// Fetch the encoded Simplex finalization artifact for `view`.
-    pub async fn finalization_bytes(&self, view: u64) -> Result<Option<Bytes>, ReadError> {
-        Ok(self
-            .blocks
-            .get_finalized_by_round_raw(Round::new(Epoch::zero(), View::new(view)))
-            .await?)
+    /// Fetch the encoded Simplex finalization artifact for an epoch and view.
+    pub async fn finalization_bytes(&self, round: Round) -> Result<Option<Bytes>, ReadError> {
+        Ok(self.blocks.get_finalized_by_round_raw(round).await?)
     }
 
-    /// Decode the Simplex finalization artifact for `view`.
-    pub async fn finalization_by_view<H, P, S>(
+    /// Decode the Simplex finalization artifact for an epoch and view.
+    pub async fn finalization_by_round<H, P, S>(
         &self,
-        view: u64,
+        round: Round,
         cfg: &FinalizationCfg<H, P, S>,
     ) -> Result<Option<CertifiedFinalization<H, P, S>>, ReadError>
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
-        <S::Certificate as Read>::Cfg: Clone,
+        S: Verifier,
+        <S::Certificate as Read>::Cfg: ScopeCfg<Epoch>,
     {
         Ok(self
             .blocks
-            .get_finalized_by_round::<CertifiedHeader<H, P>, S, EngineCommitment<H, P>>(
-                Round::new(Epoch::zero(), View::new(view)),
-                cfg,
-            )
+            .get_finalized_by_round::<CertifiedHeader<H, P>, S, EngineCommitment<H, P>>(round, cfg)
             .await?)
     }
 }
@@ -560,7 +555,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{sha256, sha256::Sha256};
+    use commonware_cryptography::{blake3, blake3::Blake3};
     use exoware_sql::CellValue;
 
     #[tokio::test]
@@ -573,9 +568,9 @@ mod tests {
             let schema =
                 build_meta_schema(sql_meta_client(&store).expect("SQL metadata namespace"))
                     .expect("build SQL metadata schema");
-            let body = vec![7u8; Transaction::<sha256::Digest>::SIZE + 1];
+            let body = vec![7u8; Transaction::<blake3::Digest>::SIZE + 1];
             let digest = digest_transaction_body(&body);
-            let block_digest = Sha256::hash(&[b"containing block"]);
+            let block_digest = Blake3::hash(&[b"containing block"]);
             let mut writer = schema.batch_writer();
             for (block_height, transactions_tip) in [(1, 3), (2, 5)] {
                 writer
@@ -583,13 +578,13 @@ mod tests {
                         BLOCK_META_TABLE,
                         vec![
                             CellValue::UInt64(block_height),
-                            CellValue::FixedBinary(if block_height == height {
+                            CellValue::FixedSizeBinary(if block_height == height {
                                 block_digest.as_ref().to_vec()
                             } else {
                                 vec![block_height as u8; 32]
                             }),
                             CellValue::UInt64(1),
-                            CellValue::FixedBinary(vec![transactions_tip as u8; 32]),
+                            CellValue::FixedSizeBinary(vec![transactions_tip as u8; 32]),
                             CellValue::UInt64(transactions_tip),
                             CellValue::UInt64(0),
                             CellValue::Timestamp(
@@ -603,7 +598,7 @@ mod tests {
                 .insert(
                     TX_META_TABLE,
                     vec![
-                        CellValue::FixedBinary(digest.as_ref().to_vec()),
+                        CellValue::FixedSizeBinary(digest.as_ref().to_vec()),
                         CellValue::UInt64(qmdb_location),
                         CellValue::Binary(body.clone()),
                         CellValue::UInt64(height),
@@ -620,14 +615,14 @@ mod tests {
             let client = IndexerClient::new(store.clone(), store.clone());
             assert_eq!(
                 client
-                    .transaction_metadata::<Sha256>(&digest)
+                    .transaction_metadata::<Blake3>(&digest)
                     .await
                     .expect("ungated metadata query succeeds"),
                 None
             );
             assert_eq!(
                 client
-                    .transaction_bytes::<Sha256>(&digest)
+                    .transaction_bytes::<Blake3>(&digest)
                     .await
                     .expect("ungated body query succeeds"),
                 None
@@ -637,12 +632,12 @@ mod tests {
             let key = publication_target_key(height);
             targets
                 .ingest()
-                .put(&[(&key, block_digest.as_ref())])
+                .put(&key, block_digest.as_ref())
                 .await
                 .expect("publish exact target");
 
             let metadata = client
-                .transaction_metadata::<Sha256>(&digest)
+                .transaction_metadata::<Blake3>(&digest)
                 .await
                 .expect("published metadata query succeeds")
                 .expect("metadata becomes visible after its exact target");
@@ -657,29 +652,29 @@ mod tests {
 
     #[test]
     fn verifies_signed_transaction_bytes_against_digest() {
-        let mut bytes = vec![7u8; Transaction::<sha256::Digest>::SIZE + 1];
+        let mut bytes = vec![7u8; Transaction::<blake3::Digest>::SIZE + 1];
         let digest = digest_transaction_body(&bytes);
 
-        verify_signed_transaction_digest::<Sha256>(&bytes, &digest).expect("digest matches");
+        verify_signed_transaction_digest::<Blake3>(&bytes, &digest).expect("digest matches");
 
         bytes[0] ^= 1;
-        let error = verify_signed_transaction_digest::<Sha256>(&bytes, &digest)
+        let error = verify_signed_transaction_digest::<Blake3>(&bytes, &digest)
             .expect_err("mutated body should be rejected");
         assert!(matches!(error, ReadError::SqlRow(message) if message.contains("does not match")));
     }
 
     #[test]
     fn rejects_signed_transaction_bytes_without_full_body() {
-        let bytes = vec![0u8; Transaction::<sha256::Digest>::SIZE - 1];
+        let bytes = vec![0u8; Transaction::<blake3::Digest>::SIZE - 1];
         let digest = digest_transaction_body(&bytes);
 
-        let error = verify_signed_transaction_digest::<Sha256>(&bytes, &digest)
+        let error = verify_signed_transaction_digest::<Blake3>(&bytes, &digest)
             .expect_err("truncated body should be rejected");
         assert!(matches!(error, ReadError::SqlRow(message) if message.contains("shorter")));
     }
 
-    fn digest_transaction_body(bytes: &[u8]) -> sha256::Digest {
-        let body_len = Transaction::<sha256::Digest>::SIZE.min(bytes.len());
-        Sha256::hash(&[&bytes[..body_len]])
+    fn digest_transaction_body(bytes: &[u8]) -> blake3::Digest {
+        let body_len = Transaction::<blake3::Digest>::SIZE.min(bytes.len());
+        Blake3::hash(&[&bytes[..body_len]])
     }
 }

@@ -3,9 +3,12 @@ use commonware_codec::Encode;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
-    journal::contiguous::fixed::Config as JournalConfig,
-    merkle::{Location, full::Config as MerkleConfig},
-    qmdb::{any::unordered::Update, current::unordered::fixed::Db, floor::Proportional},
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::fixed::Config as JournalConfig,
+    },
+    merkle::Location,
+    qmdb::{any::unordered::Update, current::unordered::fixed::Db},
     translator::TwoCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize};
@@ -16,7 +19,7 @@ type TestDb = Db<
     deterministic::Context,
     AccountKey,
     Account,
-    Sha256,
+    Blake3,
     TwoCap,
     ACCOUNT_CHUNK_BYTES,
     Sequential,
@@ -41,16 +44,13 @@ async fn database(context: deterministic::Context) -> TestDb {
     TestDb::init(
         context,
         commonware_storage::qmdb::current::Config {
-            merkle_config: MerkleConfig {
-                journal_partition: "proof-merkle".into(),
-                metadata_partition: "proof-merkle-meta".into(),
-                items_per_blob: NZU64!(11),
-                write_buffer: NZUsize!(1024),
+            merkle: MerkleConfig {
+                partition: "proof-merkle-meta".into(),
+                resident_height: ResidentHeight::default(),
                 replay_buffer: NZUsize!(1024),
                 strategy: Sequential,
-                page_cache: page_cache.clone(),
             },
-            journal_config: JournalConfig {
+            log: JournalConfig {
                 partition: "proof-operations".into(),
                 items_per_blob: NZU64!(7),
                 page_cache,
@@ -61,7 +61,7 @@ async fn database(context: deterministic::Context) -> TestDb {
             translator: TwoCap,
             init_cache: None,
             init_buffer: NZUsize!(4096),
-            init_concurrency: (),
+            init_concurrency: NZUsize!(1),
         },
         None,
     )
@@ -74,7 +74,7 @@ async fn write(db: TestDb, entries: &[(AccountKey, Option<Account>)]) -> TestDb 
     for &(key, value) in entries {
         batch = batch.write(key, value);
     }
-    let batch = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+    let batch = batch.merkleize(&db).await.unwrap();
     db.apply_batch(batch).await.unwrap()
 }
 
@@ -97,10 +97,9 @@ impl Lookup {
 }
 
 async fn inclusion(db: &TestDb, requested: AccountKey) -> Lookup {
-    let proof = db.key_value_proof(requested).await.unwrap();
-    let account = db.get(&requested).await.unwrap().unwrap();
+    let (proof, account) = db.key_value_proof(&requested).await.unwrap();
     Lookup {
-        proof: proof.encode().to_vec(),
+        proof: proof.proof.encode().to_vec(),
         root: db.root().as_ref().to_vec(),
         key: requested.as_ref().to_vec(),
         tip: db.bounds().end.as_u64() - 1,
@@ -242,7 +241,7 @@ fn inclusion_rejects_wrong_context_and_malformed_encodings() {
         *bad_padding.last_mut().unwrap() = 1;
         lookup.operation = bad_padding;
         assert_eq!(lookup.verify(), Err(Error::InvalidEncoding));
-        lookup.operation = AccountOperation::CommitFloor(None, Location::new(0))
+        lookup.operation = AccountOperation::Commit(None, Location::new(0))
             .encode()
             .to_vec();
         assert_eq!(lookup.verify(), Err(Error::WrongAccount));
@@ -270,7 +269,7 @@ fn captured_proofs_remain_bound_to_their_historical_root_across_bitmap_chunks() 
         .await;
         let (range_proof, operations, chunks) =
             db.range_proof(old_location, NZU64!(1)).await.unwrap();
-        assert!(range_proof.verify::<Sha256, _, ACCOUNT_CHUNK_BYTES>(
+        assert!(range_proof.verify::<Blake3, _, ACCOUNT_CHUNK_BYTES>(
             old_location,
             &operations,
             &chunks,

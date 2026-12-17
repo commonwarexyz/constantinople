@@ -13,8 +13,9 @@ use axum::{
 };
 use clap::{ArgGroup, Parser};
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
+use commonware_utils::{NZU32, NZUsize};
 use exoware_simulator::{
-    AppState, RocksConfig, RocksStore, RocksWritePipelineConfig, connect_stack, rocksdb::Options,
+    AppState, RocksConfig, RocksEngineConfig, RocksStore, RocksWritePipelineConfig, connect_stack,
 };
 use prometheus_client::{
     encoding::text::encode,
@@ -24,7 +25,7 @@ use prometheus_client::{
 use serde::Deserialize;
 use std::{
     fs,
-    num::NonZeroUsize,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -47,7 +48,7 @@ const ROCKS_MAX_COMMIT_BATCH_BYTES: usize = 256 * 1024 * 1024;
 const ROCKS_STAGE_WORKERS: usize = 4;
 const ROCKS_MAX_QUEUED_WAVES: usize = 4;
 const ROCKS_LOG_MERGE_FILES: usize = 1024;
-const ROCKS_MAX_OPEN_FILES: i32 = 16_384;
+const ROCKS_MAX_OPEN_FILES: u32 = 16_384;
 const DEFAULT_METRICS_PORT: u16 = 9090;
 
 #[derive(Debug, Parser)]
@@ -81,10 +82,10 @@ struct Cli {
     #[arg(long, requires = "hosts", conflicts_with = "data_dir")]
     config: Option<PathBuf>,
 
-    /// RocksDB parallelism (background compaction/flush jobs). Leaves
-    /// RocksDB's stock parallelism when omitted.
+    /// RocksDB parallelism (background compaction/flush jobs). Uses the
+    /// store's default when omitted.
     #[arg(long, conflicts_with_all = ["hosts", "config"])]
-    db_parallelism: Option<i32>,
+    db_parallelism: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,9 +94,9 @@ struct DeployerConfig {
     #[serde(default = "default_metrics_port")]
     metrics_port: u16,
     data_dir: PathBuf,
-    /// Leaves RocksDB's stock parallelism when omitted.
+    /// Uses the store's default when omitted.
     #[serde(default)]
-    db_parallelism: Option<i32>,
+    db_parallelism: Option<NonZeroU32>,
 }
 
 const fn default_metrics_port() -> u16 {
@@ -118,7 +119,7 @@ fn resolve_data_dir(config_path: &Path, data_dir: PathBuf) -> PathBuf {
         .join(data_dir)
 }
 
-fn load_settings(cli: Cli) -> (PathBuf, u16, u16, Option<i32>) {
+fn load_settings(cli: Cli) -> (PathBuf, u16, u16, Option<NonZeroU32>) {
     if let Some(config_path) = cli.config {
         let config = load_deployer_config(&config_path);
         return (
@@ -219,40 +220,22 @@ async fn serve_metrics(State(registry): State<Arc<Registry>>) -> String {
     out
 }
 
-/// DB-scoped RocksDB options for the chain-indexer store.
-///
-/// Only DB-scoped options apply here: the store owns its column-family
-/// options (tuned to its write path), and its ingest path writes SSTs
-/// directly for all but some small commit groups, so write-path tuning
-/// has little effect.
-fn chain_indexer_db_options(db_parallelism: Option<i32>) -> Options {
-    let mut opts = Options::default();
-    if let Some(jobs) = db_parallelism {
-        opts.increase_parallelism(jobs);
-        opts.set_max_background_jobs(jobs);
-    }
-    opts.set_max_subcompactions(ROCKS_MAX_SUBCOMPACTIONS);
-    opts.set_bytes_per_sync(ROCKS_SYNC_BYTES);
-    opts.set_compaction_readahead_size(ROCKS_COMPACTION_READAHEAD_SIZE);
-
-    // Stock RocksDB keeps every table file open. The cap bounds open tables when the backlog of
-    // log files awaiting a merge grows.
-    opts.set_max_open_files(ROCKS_MAX_OPEN_FILES);
-    opts
-}
-
-fn chain_indexer_rocks_config(db_parallelism: Option<i32>) -> RocksConfig {
+/// Keep the table cache below the descriptor limit as log files accumulate.
+fn chain_indexer_rocks_config(db_parallelism: Option<NonZeroU32>) -> RocksConfig {
     RocksConfig {
-        db_options: chain_indexer_db_options(db_parallelism),
+        engine: RocksEngineConfig {
+            max_open_files: Some(NZU32!(ROCKS_MAX_OPEN_FILES)),
+            max_background_jobs: db_parallelism
+                .unwrap_or_else(|| RocksEngineConfig::default().max_background_jobs),
+            max_subcompactions: NZU32!(ROCKS_MAX_SUBCOMPACTIONS),
+            bytes_per_sync: ROCKS_SYNC_BYTES,
+            compaction_readahead_size: ROCKS_COMPACTION_READAHEAD_SIZE,
+        },
         write_pipeline: RocksWritePipelineConfig {
-            max_commit_batch_bytes: NonZeroUsize::new(ROCKS_MAX_COMMIT_BATCH_BYTES)
-                .expect("rocks write commit batch byte limit must be nonzero"),
-            stage_workers: NonZeroUsize::new(ROCKS_STAGE_WORKERS)
-                .expect("rocks stage worker count must be nonzero"),
-            max_queued_waves: NonZeroUsize::new(ROCKS_MAX_QUEUED_WAVES)
-                .expect("rocks queued wave limit must be nonzero"),
-            log_merge_files: NonZeroUsize::new(ROCKS_LOG_MERGE_FILES)
-                .expect("rocks log merge file count must be nonzero"),
+            max_commit_batch_bytes: NZUsize!(ROCKS_MAX_COMMIT_BATCH_BYTES),
+            stage_workers: NZUsize!(ROCKS_STAGE_WORKERS),
+            max_queued_waves: NZUsize!(ROCKS_MAX_QUEUED_WAVES),
+            log_merge_files: NZUsize!(ROCKS_LOG_MERGE_FILES),
         },
     }
 }
@@ -261,7 +244,7 @@ async fn run(
     data_dir: &Path,
     port: u16,
     metrics_port: u16,
-    db_parallelism: Option<i32>,
+    db_parallelism: Option<NonZeroU32>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let engine = Arc::new(RocksStore::open(
         data_dir,

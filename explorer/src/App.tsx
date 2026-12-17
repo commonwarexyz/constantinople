@@ -64,7 +64,8 @@ import {
     clearSession,
     createWallet,
     restoreWalletSession,
-    signInWithPasskey,
+    listWallets,
+    openWallet,
     type ActiveWallet,
 } from './wallet';
 import {
@@ -118,7 +119,7 @@ type AccountProofState =
 interface WalletAccountIdentity {
     readonly wallet: ActiveWallet;
     readonly accountKey: string;
-    readonly snapshot: Pick<LatestProofTarget, 'height' | 'view' | 'timestampMs'>;
+    readonly snapshot: Pick<LatestProofTarget, 'height' | 'epoch' | 'view' | 'timestampMs'>;
 }
 
 /** Account state at a certified snapshot, bound to the requesting wallet. */
@@ -215,7 +216,7 @@ export default function App() {
     const [walletAddress, setWalletAddress] = useState<{ wallet: ActiveWallet; key: string } | null>(null);
     const walletAccountKey = walletAddress && walletAddress.wallet === wallet ? walletAddress.key : null;
 
-    const [walletMessage, setWalletMessage] = useState('sign in or create a wallet');
+    const [walletMessage, setWalletMessage] = useState('demo keys stay in this browser');
     const [account, setAccount] = useState<WalletAccountState | null>(null);
     const [accountMessage, setAccountMessage] = useState('account metadata unavailable');
 
@@ -270,7 +271,7 @@ export default function App() {
     const copyToastTimeoutRef = useRef<number | null>(null);
     const isSubmitting = pendingSubmissionCount > 0;
     const isWalletBusy =
-        walletMessage === 'opening passkey prompt' ||
+        walletMessage === 'opening WOTS+C wallet' ||
         accountMessage === 'loading account proof' ||
         isAccountBehind ||
         isSubmitting;
@@ -335,15 +336,19 @@ export default function App() {
     };
 
     useEffect(() => {
-        try {
-            const restoredWallet = restoreWalletSession();
-            if (!restoredWallet) return;
-            setWallet(restoredWallet);
-            setWalletMessage('signed in');
-        } catch (error) {
-            setStorageError(storageErrorMessage(error));
-            setWalletMessage('wallet session unavailable');
-        }
+        let cancelled = false;
+        void restoreWalletSession().then((restored) => {
+            if (!cancelled && restored) {
+                setWallet((current) => current ?? restored);
+                setWalletMessage('wallet open');
+            }
+        }).catch((error) => {
+            if (!cancelled) {
+                setStorageError(storageErrorMessage(error));
+                setWalletMessage('wallet session unavailable');
+            }
+        });
+        return () => { cancelled = true; };
     }, []);
 
     useEffect(() => {
@@ -760,7 +765,7 @@ export default function App() {
                     }), controller.signal, isRetryableAccountProofError);
                     if (!current()) return;
                     if (!walletHistorySession.observe(request, bundle.account)) return;
-                    const snapshot = { height: bundle.target.height, view: bundle.target.view, timestampMs: bundle.target.timestampMs };
+                    const snapshot = { height: bundle.target.height, epoch: bundle.target.epoch, view: bundle.target.view, timestampMs: bundle.target.timestampMs };
                     const nextAccount: WalletAccountView = {
                         status: 'verified',
                         balance: bundle.account.balance,
@@ -820,24 +825,24 @@ export default function App() {
     }, [wallet, walletAccountKey]);
 
     const handleCreateWallet = async () => {
-        setWalletMessage('opening passkey prompt');
+        setWalletMessage('opening WOTS+C wallet');
         try {
             const nextWallet = await createWallet();
             walletHistorySession.invalidate();
             setWallet(nextWallet);
-            setWalletMessage('signed in');
+            setWalletMessage('wallet open');
         } catch (error) {
             setWalletMessage(error instanceof Error ? error.message : String(error));
         }
     };
 
-    const handleSignIn = async () => {
-        setWalletMessage('opening passkey prompt');
+    const handleSignIn = async (key: string) => {
+        setWalletMessage('opening WOTS+C wallet');
         try {
-            const nextWallet = await signInWithPasskey();
+            const nextWallet = await openWallet(key);
             walletHistorySession.invalidate();
             setWallet(nextWallet);
-            setWalletMessage('signed in');
+            setWalletMessage('wallet open');
         } catch (error) {
             setWalletMessage(error instanceof Error ? error.message : String(error));
         }
@@ -851,7 +856,7 @@ export default function App() {
             setStorageError(storageErrorMessage(error));
         }
         setWallet(null);
-        setWalletMessage('signed out');
+        setWalletMessage('demo keys stay in this browser');
     };
 
     const copyValue = async (value: string) => {
@@ -1278,7 +1283,7 @@ export default function App() {
                                 loading={transactionRequest.key !== lookupTransaction || transactionRequest.loading}
                                 onCopy={copyValue} onOpenAddress={openAccountPage} onOpenBlock={openBlockPage} />
                         ) : (
-                            <HomeFeed feed={feed} onOpenBlock={openBlockPage} />
+                            <HomeFeed onCopy={copyValue} feed={feed} onOpenBlock={openBlockPage} />
                         )}
                     </section>
                 </main>
@@ -1613,16 +1618,16 @@ function ProofDatum({ label, value, detail, pending = false, verified = false }:
  * A view whose certificate stands for the latest state judges that age against the browser clock.
  */
 function CertificateDatum({ target, latest = false }: {
-    target: Pick<LatestProofTarget, 'height' | 'view' | 'timestampMs'> | null;
+    target: Pick<LatestProofTarget, 'height' | 'epoch' | 'view' | 'timestampMs'> | null;
     latest?: boolean;
 }) {
     return (
         <ProofDatum
-            label="block cert"
+            label="WOTS+C cert"
             verified={!!target}
             pending={!target}
             value={target
-                ? <span className="proof-badge">h{target.height.toString()} / v{target.view.toString()}
+                ? <span className="proof-badge">h{target.height.toString()} / e{target.epoch.toString()} v{target.view.toString()}
                     <span className={latest ? 'cert-age cert-age--latest' : 'cert-age'}>(<Age timestampMs={target.timestampMs} />)</span></span>
                 : '—'}
         />
@@ -1721,7 +1726,7 @@ function WalletPanel({
     canClearSubmittedTransactions: boolean;
     spinner: string;
     onCreateWallet: () => void;
-    onSignIn: () => void;
+    onSignIn: (key: string) => void;
     onSignOut: () => void;
     onRefreshAccount: () => void;
     onClearSubmittedTransactions: () => void;
@@ -1730,10 +1735,19 @@ function WalletPanel({
     onValueChange: (value: string) => void;
     onSubmit: () => void;
 }) {
-    const isWalletLoading = walletMessage === 'opening passkey prompt';
-    const showWalletMessage = walletMessage !== '' && walletMessage !== 'signed in';
+    const [wallets, setWallets] = useState<string[]>([]);
+    useEffect(() => {
+        if (wallet) return;
+        let cancelled = false;
+        void listWallets().then((keys) => {
+            if (!cancelled) setWallets(keys);
+        }).catch(() => {});
+        return () => { cancelled = true; };
+    }, [wallet]);
+    const isWalletLoading = walletMessage === 'opening WOTS+C wallet';
+    const showWalletMessage = walletMessage !== '' && walletMessage !== 'wallet open';
     const isAccountLoading = accountMessage === 'loading account proof';
-    const walletAccountDisplay = walletAccountKey?.toLowerCase() ?? 'not authenticated';
+    const walletAccountDisplay = walletAccountKey?.toLowerCase() ?? 'no wallet open';
     const verified = account?.status === 'verified' ? account : null;
     const isNew = account?.status === 'not-found';
 
@@ -1748,8 +1762,12 @@ function WalletPanel({
                     </div>
                 )}
                 <div className="wallet__actions">
-                    {!wallet && <button onClick={onSignIn}>sign in</button>}
-                    {!wallet && <button onClick={onCreateWallet}>new passkey</button>}
+                    {!wallet && wallets.map((key) => (
+                        <button key={key} disabled={isWalletLoading} onClick={() => onSignIn(key)}>
+                            open {shortHex(key.slice(2))}
+                        </button>
+                    ))}
+                    {!wallet && <button disabled={isWalletLoading} onClick={onCreateWallet}>new wallet</button>}
                     {wallet && (
                         <button onClick={onRefreshAccount}>
                             <SpinnerText active={isAccountLoading} spinner={spinner}>
@@ -1760,7 +1778,7 @@ function WalletPanel({
                     {wallet && canClearSubmittedTransactions && (
                         <button onClick={onClearSubmittedTransactions}>reset</button>
                     )}
-                    {wallet && <button onClick={onSignOut}>sign out</button>}
+                    {wallet && <button onClick={onSignOut}>close wallet</button>}
                 </div>
             </div>
             <div className="account-page__line">
@@ -1785,6 +1803,7 @@ function WalletPanel({
                 <div className="wallet__cell">
                     <span>local nonce</span>
                     <strong>{nonce}</strong>
+                    {wallet && <small>WOTS+C · {wallet.remaining} keys left</small>}
                 </div>
                 {verified && (
                     <div className="wallet__evidence account-proof-grid__evidence">
@@ -1826,7 +1845,7 @@ function WalletPanel({
                 </label>
                 <button
                     className="transfer__submit"
-                    disabled={!wallet || isSubmitting}
+                    disabled={!wallet || !wallet.remaining || isSubmitting}
                     type="submit"
                 >
                     submit
@@ -2287,7 +2306,7 @@ function formatObservedTxPerSecond(
  * The homepage's chart, statistics and block log. They share one view of the feed, so a block
  * enters all three in the same frame.
  */
-function HomeFeed({ feed, onOpenBlock }: { feed: FeedState; onOpenBlock: (height: bigint) => void }) {
+function HomeFeed({ feed, onOpenBlock, onCopy }: { feed: FeedState; onCopy: (value: string) => void; onOpenBlock: (height: bigint) => void }) {
     // Blocks released by the last frame that released any. A frame that releases none leaves the
     // count unchanged and renders nothing.
     const [released, setReleased] = useState(() => shownCount(feed, Date.now()));
@@ -2323,6 +2342,13 @@ function HomeFeed({ feed, onOpenBlock }: { feed: FeedState; onOpenBlock: (height
                 totalBlocksObserved={totalBlocksObserved}
                 totalTxObserved={totalTxObserved}
             />
+            {feed.publishedProofTarget && (
+                <div className="epoch-proof">
+                    <VerifiedEvidence>WOTS+C · epoch {feed.publishedProofTarget.epoch.toString()}</VerifiedEvidence>
+                    <span>super root</span>
+                    <CopyableValue plain value={feed.publishedProofTarget.superRoot} onCopy={onCopy} />
+                </div>
+            )}
             <BlockLog blocks={blocks} rowFadeMs={rowFadeMs} onOpenBlock={onOpenBlock} />
         </>
     );

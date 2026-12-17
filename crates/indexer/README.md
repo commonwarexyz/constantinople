@@ -74,7 +74,7 @@ Combined account reads use those locations for one multi-proof and fetch the
 signed transaction bodies with a batch of digest-keyed `tx_meta` lookups.
 
 Transaction-history appends contain the message digest followed by two
-big-endian `u64` indices. With SHA-256 this is a 48-byte value. Account values
+big-endian `u64` indices. With BLAKE3 this is a 48-byte value. Account values
 contain balance, nonce base, nonce bitmap, and transaction count, each encoded
 as a big-endian `u64`, for 32 bytes. The publisher indexes the captured values;
 it does not reconstruct authenticated indices from SQL.
@@ -117,7 +117,16 @@ without requiring a height certificate. Height/latest reads start from a
 finalization certificate, verify the commitment/header relationship, and fetch
 the full body only when requested. A height finalized through a descendant
 certificate, or backfilled after downtime, may have no certificate available at
-capture. Combined explorer reads assemble a descendant certificate and the
+capture. An epoch boundary always requires its own finalization. The indexer
+waits for marshal to obtain it, then stores the quorum signatures, signer paths
+and certified header in the Simplex height index.
+
+`GetEpochHandoffs` reads up to seven consecutive boundaries. It uses two
+parallel `GetMany` calls for the certificates and their publication markers,
+checks that their digests agree and returns them in epoch order. The QMDB and
+SQL adapters batch range reads with `RangeMany`.
+
+Combined explorer reads assemble a descendant certificate and the
 parent-header chain using batched SQL digest lookups. The browser verifies
 every link and proves the requested transactions against the certified QMDB
 root. Missing proof inputs remain retryable while their uploads catch up.

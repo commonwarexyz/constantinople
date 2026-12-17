@@ -52,40 +52,31 @@ pub fn publication_target_prefix() -> Result<StoreKeyPrefix, StoreKeyPrefixError
 
 /// Clone `client` into the account-state QMDB namespace.
 pub fn state_qmdb_client(client: &StoreClient) -> Result<PrefixedStoreClient, StoreKeyPrefixError> {
-    Ok(PrefixedStoreClient::new(
-        client.clone(),
-        state_qmdb_prefix()?,
-    ))
+    Ok(client.prefixed(state_qmdb_prefix()?))
 }
 
 /// Clone `client` into the transaction-history QMDB namespace.
 pub fn transactions_qmdb_client(
     client: &StoreClient,
 ) -> Result<PrefixedStoreClient, StoreKeyPrefixError> {
-    Ok(PrefixedStoreClient::new(
-        client.clone(),
-        transactions_qmdb_prefix()?,
-    ))
+    Ok(client.prefixed(transactions_qmdb_prefix()?))
 }
 
 /// Clone `client` into the Simplex block and certificate namespace.
 pub fn simplex_client(client: &StoreClient) -> Result<PrefixedStoreClient, StoreKeyPrefixError> {
-    Ok(PrefixedStoreClient::new(client.clone(), simplex_prefix()?))
+    Ok(client.prefixed(simplex_prefix()?))
 }
 
 /// Clone `client` into the SQL metadata namespace.
 pub fn sql_meta_client(client: &StoreClient) -> Result<PrefixedStoreClient, StoreKeyPrefixError> {
-    Ok(PrefixedStoreClient::new(client.clone(), sql_meta_prefix()?))
+    Ok(client.prefixed(sql_meta_prefix()?))
 }
 
 /// Clone `client` into the finalized publication-target namespace.
 pub fn publication_target_client(
     client: &StoreClient,
 ) -> Result<PrefixedStoreClient, StoreKeyPrefixError> {
-    Ok(PrefixedStoreClient::new(
-        client.clone(),
-        publication_target_prefix()?,
-    ))
+    Ok(client.prefixed(publication_target_prefix()?))
 }
 
 pub(crate) fn publication_target_key(height: u64) -> Key {

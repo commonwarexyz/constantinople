@@ -411,61 +411,7 @@ fn retry_backoff(attempt: u32) -> Duration {
     INITIAL.saturating_mul(factor).min(MAX)
 }
 
-/// Threshold signing fixtures for publisher tests.
-#[cfg(test)]
-pub(crate) mod fixture {
-    use commonware_cryptography::{
-        Signer as _,
-        bls12381::{
-            dkg::feldman_desmedt::deal,
-            primitives::{sharing::Mode, variant::MinSig},
-        },
-    };
-    use commonware_cryptography_curve25519::signing::{SigningKey, VerifyingKey};
-    use commonware_math::algebra::Random as _;
-    use commonware_utils::{N3f1, TryCollect as _, ordered::Set};
-    use constantinople_engine::ThresholdScheme;
-    use rand::CryptoRng;
-
-    /// Threshold scheme that signs and verifies test finalizations.
-    pub(crate) type Scheme = ThresholdScheme<VerifyingKey, MinSig>;
-
-    /// Deals a threshold key to `n` random Ed25519 participants, returning
-    /// every participant's signer and a verifier.
-    pub(crate) fn threshold(
-        rng: &mut impl CryptoRng,
-        namespace: &[u8],
-        n: u32,
-    ) -> (Vec<Scheme>, Scheme) {
-        // Draw distinct participants and deal each one a share of a fresh
-        // group key.
-        let participants: Set<_> = (0..n)
-            .map(|_| SigningKey::random(&mut *rng).public_key())
-            .try_collect()
-            .expect("random participants must be distinct");
-        let (output, shares) =
-            deal::<MinSig, _, N3f1>(rng, Mode::NonZeroCounter, participants.clone())
-                .expect("dealing to the participants must succeed");
-
-        // Every signer and the verifier share the participant set and group
-        // public key.
-        let schemes = shares
-            .into_iter()
-            .map(|(_, share)| {
-                Scheme::signer(
-                    namespace,
-                    participants.clone(),
-                    output.public().clone(),
-                    share,
-                )
-                .expect("every share must belong to a participant")
-            })
-            .collect();
-        let verifier = Scheme::verifier(namespace, participants, output.public().clone());
-        (schemes, verifier)
-    }
-}
-
+/// WOTS+C committee fixtures for publisher tests.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,8 +439,6 @@ mod tests {
             http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE},
             middleware::{Next, from_fn},
         };
-        use bytes::Bytes;
-        use exoware_sdk::PrefixedStoreClient;
         use exoware_simulator::{AppState, Log as _, RocksStore, Sequence as _, connect_stack};
         use std::sync::{Arc, Mutex};
 
@@ -538,7 +482,7 @@ mod tests {
                 let url = format!("http://{}", listener.local_addr().unwrap());
                 let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
                 let client = crate::store::writer_store_client(&url, Some("write-key")).unwrap();
-                let target = PrefixedStoreClient::empty(client.clone());
+                let target = client.unprefixed();
                 let mut batch = StoreWriteBatch::new();
 
                 // Repetitive values exceed the client's compression threshold and compress well.
@@ -566,7 +510,7 @@ mod tests {
                 let entries = logged
                     .entries
                     .into_iter()
-                    .map(|row| (Bytes::from(row.key), row.value))
+                    .map(|row| (row.key, row.value))
                     .collect::<Vec<_>>();
                 assert_eq!(entries, batch.entries());
                 assert!(engine.get_batch(sequence + 1).await.unwrap().is_none());

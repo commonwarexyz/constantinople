@@ -30,27 +30,20 @@ use buffa::Message;
 use bytes::Bytes;
 use commonware_codec::{Decode, DecodeExt, Encode, FixedSize};
 use commonware_consensus::types::Height;
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    sha256::{Digest, Sha256},
-};
-use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_cryptography::blake3::{Blake3, Digest};
 use commonware_storage::{
     merkle::{Location, Proof, mmr, multi_proof_positions},
-    qmdb::{
-        any::{unordered, value::FixedEncoding},
-        keyless,
-    },
+    qmdb::{any::unordered, keyless, value::FixedEncoding},
 };
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::{ConnectError, ErrorCode};
-use constantinople_engine::{
-    ThresholdScheme,
-    types::{EngineCommitment, EngineHeader},
-};
+use constantinople_engine::types::{EngineCommitment, EngineHeader};
 use constantinople_primitives::{
     Account, AccountKey, SignedTransaction, Transaction, TransactionHistoryEntry,
     TransactionSignature,
+    epoch::{
+        EPOCH_LENGTH, Identity, LightVerifier, MAX_PARTICIPANTS, boundary_height, is_boundary,
+    },
 };
 use datafusion::arrow::{
     array::{Array, BinaryArray, FixedSizeBinaryArray, UInt64Array},
@@ -59,7 +52,7 @@ use datafusion::arrow::{
 use exoware_qmdb::{
     QmdbError,
     adapter::{Keyless, Unordered},
-    proof::{RawBatchMultiProof, encode_operation_multi_proof},
+    proof::{OperationMultiProof, encode_operation_multi_proof},
 };
 use exoware_sdk::{ClientError, PrefixedStoreClient, RangeMode, ReadSession, StoreClient};
 use exoware_simplex::{Finalized, keys};
@@ -100,7 +93,7 @@ const MAX_HEADERS: u64 = 4096;
 const MAX_HEADER_BYTES: usize = 512;
 
 /// Maximum encoded size accepted for one stored finalization certificate.
-const MAX_CERTIFICATE_BYTES: usize = 16 * 1024;
+const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
 
 /// Maximum encoded size of one QMDB proof in a response.
 const MAX_PROOF_BYTES: usize = 1024 * 1024;
@@ -111,28 +104,25 @@ const MAX_TRANSACTION_BYTES: usize = Transaction::<Digest>::SIZE + TransactionSi
 /// Maximum encoded size of one protobuf response.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
-type Header = EngineHeader<Sha256, VerifyingKey>;
+type Header = EngineHeader<Blake3, Identity>;
 
 /// Finalization certificate stored in the Simplex height index.
-type Certificate = Finalized<
-    CertifiedHeader<Sha256, VerifyingKey>,
-    ThresholdScheme<VerifyingKey, MinSig>,
-    EngineCommitment<Sha256, VerifyingKey>,
->;
+type Certificate =
+    Finalized<CertifiedHeader<Blake3, Identity>, LightVerifier, EngineCommitment<Blake3, Identity>>;
 type AccountValue = FixedBytes<{ Account::SIZE }>;
 type StateLog = Unordered<
     mmr::Family,
-    Sha256,
+    Blake3,
     AccountKey,
     AccountValue,
     STATE_PROOF_CHUNK_SIZE,
     FixedEncoding<AccountValue>,
 >;
 type HistoryEntry = TransactionHistoryEntry<Digest>;
-type TransactionLog = Keyless<mmr::Family, Sha256, HistoryEntry, FixedEncoding<HistoryEntry>>;
+type TransactionLog = Keyless<mmr::Family, Blake3, HistoryEntry, FixedEncoding<HistoryEntry>>;
 type StateOperation = unordered::Operation<mmr::Family, AccountKey, FixedEncoding<AccountValue>>;
 type TransactionOperation = keyless::Operation<mmr::Family, FixedEncoding<HistoryEntry>>;
-type TransactionProof = RawBatchMultiProof<Digest, mmr::Family>;
+type TransactionProof = OperationMultiProof<Digest, mmr::Family>;
 
 /// Encoded multi-proof, proven history entries by location, and signed bodies
 /// by digest.
@@ -169,9 +159,7 @@ impl Explorer {
         // Register the metadata tables so hint queries resolve their table names.
         let sql_store = sql_meta_client(client)?;
         let sql = SqlContext::new(sql_store.clone());
-        build_meta_schema(sql_store.clone())
-            .map_err(std::io::Error::other)?
-            .register_all(&sql)?;
+        sql.register_schema(build_meta_schema(sql_store.clone())?)?;
 
         Ok(Self {
             targets: publication_target_client(client)?,
@@ -455,6 +443,66 @@ impl Explorer {
         }))
     }
 
+    /// Read direct proofs for a returning browser from the existing height
+    /// index. The publication markers keep catch-up on the same chain as the feed.
+    async fn epoch_handoffs(&self, first: u64, count: u32) -> Result<Vec<Vec<u8>>, Failure> {
+        // Leave room for protobuf framing within one response.
+        if !(1..=7).contains(&count) {
+            return Err(Failure::bad("request one to seven epoch handoffs"));
+        }
+        let end = first
+            .checked_add(u64::from(count))
+            .ok_or_else(|| Failure::bad("epoch overflow"))?;
+        let last = boundary_height(end - 1).ok_or_else(|| Failure::bad("epoch overflow"))?;
+        let published = self
+            .published()
+            .await?
+            .filter(|published| published.height >= last)
+            .ok_or_else(|| Failure::pending("epoch boundary has not been published"))?;
+
+        // Each GetMany reads all requested heights at or above the publication floor.
+        let heights: Vec<_> = (first..end).map(|e| boundary_height(e).unwrap()).collect();
+        let keys: Vec<_> = heights
+            .iter()
+            .map(|&h| keys::finalization_by_height(Height::new(h)))
+            .collect();
+        let markers: Vec<_> = heights
+            .iter()
+            .copied()
+            .map(publication_target_key)
+            .collect();
+        let session = published.session.with_store(self.simplex.clone());
+        let fetch = async |session: &ReadSession, keys: &[Bytes]| {
+            let refs = keys.iter().collect::<Vec<_>>();
+            session
+                .get_many(&refs, commonware_utils::NZUsize!(7))
+                .await?
+                .collect()
+                .await
+        };
+        let (mut certificates, targets) =
+            futures::try_join!(fetch(&session, &keys), fetch(&published.session, &markers))?;
+
+        // GetMany can omit absent rows and returns results in arbitrary order.
+        let mut result = Vec::with_capacity(heights.len());
+        for ((height, key), marker) in heights.into_iter().zip(keys).zip(markers) {
+            let raw = certificates
+                .remove(&key)
+                .ok_or_else(|| Failure::pending("missing boundary certificate"))?;
+            let header = checked_header(raw.clone(), height)?;
+            let target = targets
+                .get(&marker)
+                .ok_or_else(|| Failure::pending("missing publication target"))?;
+            if header.seal().as_ref() != target.as_ref() {
+                return Err(Failure::invalid(
+                    "boundary does not match publication target",
+                ));
+            }
+            result.push(raw.to_vec());
+        }
+        Ok(result)
+    }
+
     /// Selects a certificate under the newest publication target. The caller
     /// runs its reads through [`Self::confirmed`].
     async fn anchor(
@@ -520,16 +568,16 @@ impl Explorer {
 
         // A certificate at the height a one-row scan reaches first is the one
         // that scan selects, so a point read there stands in for the scan.
-        let session = published.session.with_client(self.simplex.clone());
-        let first = keys::finalized_by_height(Height::new(if reverse { upper } else { lower }));
+        let session = published.session.with_store(self.simplex.clone());
+        let first = keys::finalization_by_height(Height::new(if reverse { upper } else { lower }));
         let found = match session.get(&first).await? {
             Some(raw) => Some((first, raw)),
             None if lower == upper => None,
             None => {
                 // Appending a zero byte makes the exclusive end key include
                 // `upper`.
-                let start = keys::finalized_by_height(Height::new(lower));
-                let mut end = keys::finalized_by_height(Height::new(upper)).to_vec();
+                let start = keys::finalization_by_height(Height::new(lower));
+                let mut end = keys::finalization_by_height(Height::new(upper)).to_vec();
                 end.push(0);
                 let mode = if reverse {
                     RangeMode::Reverse
@@ -546,29 +594,22 @@ impl Explorer {
         let Some((key, raw)) = found else {
             return Ok(None);
         };
-        let height = keys::finalized_height_from_key(&key)
+        let height = keys::finalization_height_from_key(&key)
             .ok_or_else(|| Failure::invalid("invalid certificate key"))?
             .get();
 
         // Bound and decode the stored certificate, then require the index key,
         // requested bound, and certified header to agree on its height.
-        if raw.len() > MAX_CERTIFICATE_BYTES {
-            return Err(Failure::limit("certificate exceeds 16 KiB"));
-        }
         if height < lower || height > upper {
             return Err(Failure::invalid("certificate is outside requested bounds"));
         }
-        let certificate = Certificate::decode_cfg(raw.clone(), &((), ()))?;
-        let header = certificate.header.header().clone();
-        if header.height != height || height == 0 {
-            return Err(Failure::invalid("certificate height does not match index"));
-        }
+        let header = checked_header(raw.clone(), height)?;
 
         // SQL reads join the request session, so they observe at least the
         // Store state that held the certificate.
         let sql = self
             .sql
-            .with_read_session(session.with_client(self.sql_store.clone()));
+            .with_read_session(session.with_store(self.sql_store.clone()));
         Ok(Some(Anchor {
             raw,
             header,
@@ -588,7 +629,7 @@ impl Explorer {
             None => {
                 let bytes = anchor
                     .session
-                    .with_client(self.targets.clone())
+                    .with_store(self.targets.clone())
                     .get(&publication_target_key(anchor.header.height))
                     .await?
                     .ok_or_else(|| Failure::pending("certificate publication is not ready"))?;
@@ -642,7 +683,7 @@ impl Explorer {
         // The metadata row of a pinned location is read beside the proof and
         // used only once the proof confirms that location.
         let keys = [request.key];
-        let proof = Box::pin(self.state.get_many_raw(
+        let proof = Box::pin(self.state.get_hit_proofs(
             Location::new(tip),
             &keys,
             Some(anchor.floor()?),
@@ -667,7 +708,7 @@ impl Explorer {
                 ));
             }
             Some(raw) => {
-                if raw.watermark.as_u64() != tip
+                if raw.tip.as_u64() != tip
                     || raw.root != anchor.header.state_root
                     || raw.proof.range_proof.proof.leaves.as_u64() != end
                 {
@@ -859,7 +900,7 @@ impl Explorer {
             }
             let entry = entries[&location];
             let body = &bodies[&digest];
-            let transaction = SignedTransaction::<Sha256>::decode(body.clone())?;
+            let transaction = SignedTransaction::<Blake3>::decode(body.clone())?;
             let value = transaction.value();
             let sender = AccountKey::from_public_key(
                 value
@@ -1026,8 +1067,8 @@ impl Explorer {
         // The proof must verify against the certified root and cover exactly
         // the requested locations.
         if proof.ops_root != anchor.header.transactions_root
-            || proof.operations.len() != locations.len()
-            || !proof.verify::<Sha256>()
+            || proof.encoded_operations.len() != locations.len()
+            || !proof.verify::<Blake3>()
         {
             return Err(Failure::invalid(
                 "transaction proof does not match certified root",
@@ -1036,7 +1077,7 @@ impl Explorer {
 
         // Each append binds a digest and both participant indices.
         let mut digests = BTreeMap::new();
-        for ((location, bytes), expected) in proof.operations.iter().zip(locations) {
+        for ((location, bytes), expected) in proof.encoded_operations.iter().zip(locations) {
             if location.as_u64() != *expected {
                 return Err(Failure::invalid("transaction proof location mismatch"));
             }
@@ -1180,7 +1221,7 @@ impl Explorer {
                     let key_refs = keys.iter().collect::<Vec<_>>();
                     anchor
                         .session
-                        .get_many(&key_refs, 128)
+                        .get_many(&key_refs, commonware_utils::NZUsize!(128))
                         .await?
                         .collect()
                         .await?
@@ -1393,7 +1434,7 @@ async fn transaction(
         .ok_or_else(|| Failure::pending("publication is not ready"))?;
     let sql = explorer
         .sql
-        .with_read_session(published.session.with_client(explorer.sql_store.clone()));
+        .with_read_session(published.session.with_store(explorer.sql_store.clone()));
     let query = format!(
         "SELECT height, qmdb_location FROM tx_meta WHERE tx_digest = X'{}' LIMIT 1",
         hex(digest.as_ref())
@@ -1452,6 +1493,29 @@ async fn transaction(
 }
 
 /// Rejects an encoded proof larger than [`MAX_PROOF_BYTES`].
+/// The server checks index bindings. The browser verifies each quorum.
+fn checked_header(raw: Bytes, height: u64) -> Result<Header, Failure> {
+    if raw.len() > MAX_CERTIFICATE_BYTES {
+        return Err(Failure::limit("certificate exceeds 1 MiB"));
+    }
+    let certificate = Certificate::decode_cfg(raw, &(MAX_PARTICIPANTS as usize, ()))?;
+    let header = certificate.header.header().clone();
+    if header.height != height || height == 0 {
+        return Err(Failure::invalid("certificate height does not match index"));
+    }
+    let epoch = height / EPOCH_LENGTH;
+    if certificate.finalization.round().epoch().get() != epoch
+        || header.context.round.epoch().get() != epoch
+        || is_boundary(height) != header.next_epoch.is_some()
+        || header
+            .next_epoch
+            .is_some_and(|next| next.epoch != epoch + 1)
+    {
+        return Err(Failure::invalid("certificate does not match its epoch"));
+    }
+    Ok(header)
+}
+
 fn bounded_proof(bytes: &[u8]) -> Result<(), Failure> {
     if bytes.len() > MAX_PROOF_BYTES {
         return Err(Failure::limit("proof exceeds 1 MiB"));
@@ -1472,7 +1536,7 @@ fn merge_proofs(
 ) -> Result<TransactionProof, Failure> {
     let mismatch = || Failure::invalid("transaction proof parts do not combine");
     let first = parts.first().ok_or_else(mismatch)?;
-    let watermark = first.watermark;
+    let tip = first.tip;
     let ops_root = first.ops_root;
     let ops_root_witness = first.ops_root_witness.clone();
     let leaves = first.proof.leaves;
@@ -1484,7 +1548,7 @@ fn merge_proofs(
     let mut operations = Vec::with_capacity(locations.len());
     for (part, proven) in parts.into_iter().zip(locations.chunks(size)) {
         let positions = multi_proof_positions(leaves, proven).map_err(|_| mismatch())?;
-        if part.watermark != watermark
+        if part.tip != tip
             || part.ops_root != ops_root
             || part.ops_root_witness != ops_root_witness
             || part.proof.leaves != leaves
@@ -1494,15 +1558,15 @@ fn merge_proofs(
             return Err(mismatch());
         }
         digests.extend(positions.into_iter().zip(part.proof.digests));
-        operations.extend(part.operations);
+        operations.extend(part.encoded_operations);
     }
     let digests = multi_proof_positions(leaves, locations)
         .map_err(|_| mismatch())?
         .into_iter()
         .map(|position| digests.get(&position).copied().ok_or_else(mismatch))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(RawBatchMultiProof {
-        watermark,
+    Ok(OperationMultiProof {
+        tip,
         ops_root,
         ops_root_witness,
         proof: Proof {
@@ -1510,7 +1574,7 @@ fn merge_proofs(
             inactive_peaks,
             digests,
         },
-        operations,
+        encoded_operations: operations,
     })
 }
 
@@ -1523,7 +1587,7 @@ fn transaction_body(bytes: &[u8], digest: &Digest) -> Result<Bytes, Failure> {
         ));
     }
     let bytes = Bytes::copy_from_slice(bytes);
-    let transaction = SignedTransaction::<Sha256>::decode(bytes.clone())?;
+    let transaction = SignedTransaction::<Blake3>::decode(bytes.clone())?;
     if transaction.message_digest() != digest {
         return Err(Failure::invalid("transaction body digest mismatch"));
     }

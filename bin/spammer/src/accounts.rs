@@ -1,28 +1,15 @@
-//! Spammer account generation and seed selection.
+//! Each submitter rotates to a fresh ring before any wallet runs out of keys.
 
-use commonware_cryptography::Signer;
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_parallel::Strategy;
+use constantinople_primitives::Wallet;
 use rand::{Rng, RngExt};
 
-/// A spam account with its signing key.
-pub struct SpamAccount {
-    pub private_key: ed25519::SigningKey,
-    pub public_key: ed25519::VerifyingKey,
-}
-
-/// Generates `count` deterministic spam accounts from sequential seeds
-/// starting at `seed_offset`.
-pub fn generate_accounts(count: u32, seed_offset: u64) -> Vec<SpamAccount> {
-    (0..count)
-        .map(|i| {
-            let private_key = ed25519::SigningKey::from_seed(seed_offset + u64::from(i));
-            let public_key = private_key.public_key();
-            SpamAccount {
-                private_key,
-                public_key,
-            }
-        })
-        .collect()
+/// Fresh wallet seeds keep restarts independent even with reproducible batch sizes.
+pub fn generate_accounts(count: usize, strategy: &impl Strategy) -> Vec<Wallet> {
+    let indices: Vec<_> = (0..count).collect();
+    strategy.map_collect_vec(indices, |_| {
+        Wallet::restore(commonware_utils::sys_rng().random(), 5, 0).expect("valid wallet height")
+    })
 }
 
 /// Selects a seed range large enough for every submitter account.
@@ -56,31 +43,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accounts_are_deterministic() {
-        let a = generate_accounts(3, 1000);
-        let b = generate_accounts(3, 1000);
-        for (x, y) in a.iter().zip(b.iter()) {
-            assert_eq!(x.public_key, y.public_key);
-        }
-    }
-
-    #[test]
-    fn different_seeds_produce_different_accounts() {
-        let a = generate_accounts(1, 1000);
-        let b = generate_accounts(1, 1001);
-        assert_ne!(a[0].public_key, b[0].public_key);
-    }
-
-    #[test]
-    fn public_keys_are_unique() {
-        let accounts = generate_accounts(10, 1000);
-        for (i, a) in accounts.iter().enumerate() {
-            for (j, b) in accounts.iter().enumerate() {
-                if i != j {
-                    assert_ne!(a.public_key, b.public_key);
-                }
-            }
-        }
+    fn restarts_use_fresh_accounts() {
+        let first = generate_accounts(2, &commonware_parallel::Sequential);
+        let second = generate_accounts(2, &commonware_parallel::Sequential);
+        assert_ne!(first[0].public_key(), first[1].public_key());
+        assert_ne!(first[0].public_key(), second[0].public_key());
     }
 
     #[test]
@@ -104,12 +71,7 @@ mod tests {
     fn explicit_seed_offset_can_use_the_last_seed() {
         let mut rng = commonware_utils::test_rng();
         let seed_offset = resolve_seed_offset(Some(u64::MAX - 5), 2, 3, &mut rng);
-        let last_submitter = generate_accounts(2, seed_offset + 4);
-
-        assert_eq!(
-            last_submitter[1].public_key,
-            ed25519::SigningKey::from_seed(u64::MAX).public_key()
-        );
+        assert_eq!(seed_offset + 5, u64::MAX);
     }
 
     #[test]

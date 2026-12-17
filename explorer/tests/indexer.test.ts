@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test, { type TestContext } from 'node:test';
 import { create } from '@bufbuild/protobuf';
 import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { Code, ConnectError, type ServiceImpl } from '@connectrpc/connect';
 import { initQmdbWasm } from '@exowarexyz/qmdb';
-import { ensureSimplexWasm } from '@exowarexyz/simplex/wasm';
+import { blake3, verify_finalization } from '../src/gen/account_wasm/constantinople_account_proof.js';
+import { EpochVerifier } from '../src/epochs.ts';
+import { initWalletWasm } from './wasm.ts';
 
 import { fromHex, toArrayBuffer, toHex } from '../src/codec.ts';
 import {
@@ -15,7 +16,6 @@ import {
 } from '../src/gen/constantinople/explorer/v1/explorer_pb.ts';
 import { subscribeBlocks, type VerifiedBlockBatch } from '../src/indexer.ts';
 import { createBlockBatchVerifier } from '../src/proofBundle.ts';
-import { simplexFinalizationVerifier } from '../src/qmdb.ts';
 import { readFixture } from './fixtureSource.ts';
 import { explorerFetch } from './rpcTest.ts';
 
@@ -85,18 +85,12 @@ test.before(async () => {
     feedFixture = await readFixture<BlockFeedFixture>('blockFeed');
     await Promise.all([
         initQmdbWasm(toArrayBuffer(await readFile(new URL('./generated/wasm/exoware_qmdb_wasm_bg.wasm', import.meta.resolve('@exowarexyz/qmdb'))))),
-        ensureSimplexWasm({ module_or_path: await readFile(new URL('./generated/wasm/exoware_simplex_wasm_bg.wasm', import.meta.resolve('@exowarexyz/simplex/wasm'))) }),
+        initWalletWasm(),
     ]);
-    const certificateBytes = fromHex(fixture.historicalBlock.certificate);
-    const certificate = await (await simplexFinalizationVerifier(fixture.verificationMaterial)).verifyFinalization(certificateBytes, {
-        kind: 'finalization', index: 'latest', height: 0n, key: new Uint8Array(), value: certificateBytes, source: 'get',
-    });
-    assert.ok(certificate);
-    const headerBytes = [...fixture.historicalBlock.headers].reverse().map(fromHex);
-    headerBytes.push(certificate.header.subarray(certificate.payload.length));
-    expectedDigests = headerBytes.map((header) => createHash('sha256').update(header).digest('hex'));
+    const certificate = verify_finalization(fromHex(fixture.verificationMaterial), fromHex(fixture.historicalBlock.certificate));
+    expectedDigests = [...fixture.historicalBlock.headers].reverse().map((header) => toHex(blake3(fromHex(header))));
+    expectedDigests.push(toHex(certificate.blockDigest));
     assert.equal(expectedDigests.length, 3);
-    assert.equal(expectedDigests[2], toHex(certificate.payload.subarray(0, 32)));
 });
 
 test('generated WatchBlocks authenticates the latest block using only its parent', async (context) => {
@@ -273,7 +267,7 @@ for (const mutation of ['corrupt oldest', 'truncate oldest', 'missing overlap', 
         if (mutation === 'missing overlap') message.headers.pop();
         if (mutation === 'missing middle') message.headers.shift();
         if (mutation === 'reverse ancestry') message.headers.reverse();
-        if (mutation === 'corrupt certificate') message.certificate[0] ^= 1;
+        if (mutation === 'corrupt certificate') message.certificate[160] ^= 1;
         const fetch = serve(context, async function* (request) {
             cursors.push(request.after);
             if (cursors.length === 1) yield frame(fixture.directBlock);
@@ -308,24 +302,23 @@ test('rejected ancestry preserves the verifier cursor until a complete batch suc
     assert.equal(verifier.after, 3n);
 });
 
-test('canceling the last ancestor hash leaves the same verifier able to resume', { timeout: 5_000 }, async (context) => {
+test('canceling during certificate verification leaves the same verifier able to resume', { timeout: 5_000 }, async (context) => {
     const verifier = createBlockBatchVerifier(fixture.verificationMaterial);
     await verifier.verify(frame(fixture.directBlock));
     const controller = new AbortController();
-    const hashing = deferred();
+    const verified = deferred();
     const release = deferred();
     context.after(() => release.resolve());
-    const digest = crypto.subtle.digest.bind(crypto.subtle);
-    const spy = context.mock.method(crypto.subtle, 'digest', async (...[algorithm, bytes]: Parameters<SubtleCrypto['digest']>) => {
-        if (toHex(new Uint8Array(bytes as ArrayBuffer)) === fixture.historicalBlock.headers[1]) {
-            hashing.resolve();
-            await release.promise;
-        }
-        return digest(algorithm, bytes);
+    const verify = EpochVerifier.prototype.verify;
+    const spy = context.mock.method(EpochVerifier.prototype, 'verify', async function (this: EpochVerifier, ...args: Parameters<typeof verify>) {
+        const target = await verify.apply(this, args);
+        verified.resolve();
+        await release.promise;
+        return target;
     });
     const pending = verifier.verify(frame(fixture.historicalBlock), controller.signal);
     const rejected = assert.rejects(pending);
-    await hashing.promise;
+    await verified.promise;
     controller.abort();
     release.resolve();
     await rejected;
@@ -337,10 +330,10 @@ test('canceling the last ancestor hash leaves the same verifier able to resume',
     assert.equal(verifier.after, 3n);
 });
 
-test('abort while hashing the final overlap header publishes no new rows', { timeout: 5_000 }, async (context) => {
+test('abort after the quorum proof and before ancestry verification publishes no new rows', { timeout: 5_000 }, async (context) => {
     const controller = new AbortController();
     context.after(() => controller.abort());
-    const hashing = deferred();
+    const verified = deferred();
     const release = deferred();
     context.after(() => release.resolve());
     const cursors: Array<bigint | undefined> = [];
@@ -354,16 +347,15 @@ test('abort while hashing the final overlap header publishes no new rows', { tim
     });
     const accepted = await nextBatch(stream);
     const snapshot = structuredClone(accepted);
-    const digest = crypto.subtle.digest.bind(crypto.subtle);
-    context.mock.method(crypto.subtle, 'digest', async (...[algorithm, bytes]: Parameters<SubtleCrypto['digest']>) => {
-        if (toHex(new Uint8Array(bytes as ArrayBuffer)) === fixture.historicalBlock.headers[1]) {
-            hashing.resolve();
-            await release.promise;
-        }
-        return digest(algorithm, bytes);
+    const verify = EpochVerifier.prototype.verify;
+    context.mock.method(EpochVerifier.prototype, 'verify', async function (this: EpochVerifier, ...args: Parameters<typeof verify>) {
+        const target = await verify.apply(this, args);
+        verified.resolve();
+        await release.promise;
+        return target;
     });
     const pending = stream.next();
-    await hashing.promise;
+    await verified.promise;
     controller.abort();
     release.resolve();
     assert.deepEqual(await pending, { done: true, value: undefined });
@@ -420,23 +412,23 @@ test('a certificate cached under one verification context cannot authenticate an
 for (const [name, mutate, expected] of [
     ['4097 headers', (message: WatchBlocksResponse) => { message.headers = Array.from({ length: 4097 }, () => new Uint8Array(1)); }, /header|ancestry/i],
     ['513-byte header', (message: WatchBlocksResponse) => { message.headers = [new Uint8Array(513)]; }, /header/i],
-    ['16KiB+1 certificate', (message: WatchBlocksResponse) => { message.certificate = new Uint8Array(16 * 1024 + 1); }, /certificate/i],
+    ['1MiB+1 certificate', (message: WatchBlocksResponse) => { message.certificate = new Uint8Array(1024 * 1024 + 1); }, /certificate/i],
 ] as const) {
-    test(`feed rejects ${name} before hashing`, async (context) => {
+    test(`feed rejects ${name} before verifying a certificate`, async (context) => {
         const message = frame(fixture.emptyBlock);
         mutate(message);
-        const digest = context.mock.method(crypto.subtle, 'digest');
+        const verify = context.mock.method(EpochVerifier.prototype, 'verify');
         const fetch = serve(context, async function* () { yield message; });
         await assert.rejects(subscribeBlocks(INDEXER, options()).next(), expected);
-        assert.equal(digest.mock.callCount(), 0);
+        assert.equal(verify.mock.callCount(), 0);
         assert.equal(fetch.mock.callCount(), 1);
         await assert.rejects(createBlockBatchVerifier('00').verify(message), expected);
-        assert.equal(digest.mock.callCount(), 0);
+        assert.equal(verify.mock.callCount(), 0);
     });
 }
 
 for (const [name, payload, expectedCode, expectedMessage] of [
-    ['oversized certificate length', () => new BinaryWriter().tag(5, WireType.LengthDelimited).uint32(16 * 1024 + 1).finish(), Code.ResourceExhausted, /size limit/],
+    ['oversized certificate length', () => new BinaryWriter().tag(5, WireType.LengthDelimited).uint32(1024 * 1024 + 1).finish(), Code.ResourceExhausted, /size limit/],
     ['oversized header length', () => new BinaryWriter().tag(6, WireType.LengthDelimited).uint32(513).finish(), Code.ResourceExhausted, /size limit/],
     ['4097 empty headers', () => {
         const writer = new BinaryWriter();
@@ -454,7 +446,7 @@ for (const [name, payload, expectedCode, expectedMessage] of [
         const envelope = new Uint8Array(5 + data.length);
         new DataView(envelope.buffer).setUint32(1, data.length);
         envelope.set(data, 5);
-        const digest = context.mock.method(crypto.subtle, 'digest');
+        const verify = context.mock.method(EpochVerifier.prototype, 'verify');
         const fetch = context.mock.method(globalThis, 'fetch', async () => new Response(envelope, {
             headers: { 'content-type': 'application/connect+proto' },
         }));
@@ -464,12 +456,12 @@ for (const [name, payload, expectedCode, expectedMessage] of [
             assert.match(error.rawMessage, expectedMessage);
             return true;
         });
-        assert.equal(digest.mock.callCount(), 0);
+        assert.equal(verify.mock.callCount(), 0);
         assert.equal(fetch.mock.callCount(), 1);
     });
 }
 
-test('component limits include 4096 headers, 512 header bytes, and 16KiB certificate bytes', async () => {
+test('component limits include 4096 headers, 512 header bytes, and 1MiB certificate bytes', async () => {
     const invalidContext = createBlockBatchVerifier('00');
     let materialError: unknown;
     try { await invalidContext.verify(frame(fixture.emptyBlock)); } catch (error) { materialError = error; }
@@ -478,7 +470,7 @@ test('component limits include 4096 headers, 512 header bytes, and 16KiB certifi
     for (const mutate of [
         (message: WatchBlocksResponse) => { message.headers = Array.from({ length: 4096 }, () => new Uint8Array(1)); },
         (message: WatchBlocksResponse) => { message.headers = [new Uint8Array(512)]; },
-        (message: WatchBlocksResponse) => { message.certificate = new Uint8Array(16 * 1024); },
+        (message: WatchBlocksResponse) => { message.certificate = new Uint8Array(1024 * 1024); },
     ]) {
         const message = frame(fixture.emptyBlock);
         mutate(message);
@@ -491,7 +483,7 @@ test('component limits include 4096 headers, 512 header bytes, and 16KiB certifi
 });
 
 test('3MiB+1 Connect frame length is rejected before its payload or any crypto is read', { timeout: 5_000 }, async (context) => {
-    const digest = context.mock.method(crypto.subtle, 'digest');
+    const verify = context.mock.method(EpochVerifier.prototype, 'verify');
     let payloadRead = false;
     let canceled = false;
     context.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream<Uint8Array>({
@@ -508,7 +500,7 @@ test('3MiB+1 Connect frame length is rejected before its payload or any crypto i
         assert.equal(error.code, Code.ResourceExhausted);
         return true;
     });
-    assert.equal(digest.mock.callCount(), 0);
+    assert.equal(verify.mock.callCount(), 0);
     assert.equal(payloadRead, false);
     assert.equal(canceled, true);
 });
@@ -517,7 +509,7 @@ test('an exact 3MiB frame waits for its payload and remains cancelable', { timeo
     const controller = new AbortController();
     context.after(() => controller.abort());
     const readingPayload = deferred();
-    const digest = context.mock.method(crypto.subtle, 'digest');
+    const verify = context.mock.method(EpochVerifier.prototype, 'verify');
     context.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream<Uint8Array>({
         start(source) {
             const envelope = new Uint8Array(5);
@@ -530,7 +522,7 @@ test('an exact 3MiB frame waits for its payload and remains cancelable', { timeo
     await readingPayload.promise;
     controller.abort();
     assert.deepEqual(await pending, { done: true, value: undefined });
-    assert.equal(digest.mock.callCount(), 0);
+    assert.equal(verify.mock.callCount(), 0);
 });
 
 test('old unsigned protobuf summaries fail closed without an accepted cursor', async (context) => {

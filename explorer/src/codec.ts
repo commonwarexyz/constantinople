@@ -1,6 +1,9 @@
-const PUBLIC_KEY_BYTES = 34;
+import { blake3 } from './gen/account_wasm/constantinople_account_proof.js';
+import { initAccountProofWasm } from './wasm.ts';
+
+const PUBLIC_KEY_BYTES = 33;
 const ACCOUNT_KEY_BYTES = 32;
-const ED25519_SCHEME = 0;
+const WOTS_C_SCHEME = 2;
 const U64_BYTES = 8;
 const MAX_U64 = (1n << 64n) - 1n;
 
@@ -45,7 +48,8 @@ export async function encodeSignedTransaction(
     }
 
     const body = await encodeTransactionBody(draft);
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(body)));
+    await initAccountProofWasm();
+    const digest = blake3(body);
     const signature = await sign(digest);
 
     return {
@@ -85,7 +89,7 @@ export function fromHex(value: string): Uint8Array {
 }
 
 async function encodeTransactionBody(draft: TransactionDraft): Promise<Uint8Array> {
-    assertByteLength(draft.senderPublicKey, PUBLIC_KEY_BYTES, 'sender public key');
+    await accountKeyFromPublicKey(draft.senderPublicKey);
     assertByteLength(draft.toAccountKey, ACCOUNT_KEY_BYTES, 'recipient account key');
 
     return bytesConcat(
@@ -98,10 +102,8 @@ async function encodeTransactionBody(draft: TransactionDraft): Promise<Uint8Arra
 
 export async function accountKeyFromPublicKey(publicKey: Uint8Array): Promise<Uint8Array> {
     assertByteLength(publicKey, PUBLIC_KEY_BYTES, 'public key');
-    if (publicKey[0] === ED25519_SCHEME) {
-        return publicKey.slice(1, 1 + ACCOUNT_KEY_BYTES);
-    }
-    return new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(publicKey)));
+    if (publicKey[0] !== WOTS_C_SCHEME) throw new Error('expected a WOTS+C wallet root');
+    return publicKey.slice(1);
 }
 
 function encodeU64(value: bigint): Uint8Array {

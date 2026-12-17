@@ -4,14 +4,14 @@ use super::{
     Application, FinalizedArtifacts, FinalizedRange, FinalizedTransactions, db::Databases,
     genesis_block_with_parent, history::header_range_to_target,
 };
-use commonware_consensus::{Handoff, marshal::ancestry::Ancestry};
+use commonware_consensus::{Handoff, simplex::marshal::ancestry::Ancestry};
 use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme};
 use commonware_glue::stateful::{
     Application as CApplication, Finality, Input as CInput, Proposed, db::DatabaseSet,
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
-use commonware_storage::{mmr, qmdb::sync::Target as AnyTarget, translator::EightCap};
+use commonware_storage::{mmr, qmdb::sync::Target, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::SealedBlock;
@@ -25,7 +25,14 @@ where
     E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
     H: Hasher,
     C: Digest,
-    S: Scheme<PublicKey = P>,
+    S: Scheme<
+            Name = P,
+            Certificate: commonware_codec::Read<
+                Cfg: commonware_cryptography::certificate::ScopeCfg<
+                    commonware_consensus::types::Epoch,
+                >,
+            >,
+        >,
     P: PublicKey,
     I: TransactionSource<C, P, H> + Clone + Sync,
     St: Strategy,
@@ -56,12 +63,19 @@ where
     E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
     H: Hasher,
     C: Digest,
-    S: Scheme<PublicKey = P>,
+    S: Scheme<
+            Name = P,
+            Certificate: commonware_codec::Read<
+                Cfg: commonware_cryptography::certificate::ScopeCfg<
+                    commonware_consensus::types::Epoch,
+                >,
+            >,
+        >,
     P: PublicKey,
     I: TransactionSource<C, P, H> + Clone + Sync,
     St: Strategy,
 {
-    type SigningScheme = S;
+    type Verifier = S;
     type Context = commonware_consensus::simplex::types::Context<C, P>;
     type Block = SealedBlock<C, P, H>;
     type Databases = Databases<E, H, EightCap, St>;
@@ -71,13 +85,13 @@ where
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         (
-            AnyTarget::new(
-                block.state_sync.ops_root,
-                non_empty_range!(
+            Target {
+                root: block.state_sync.ops_root,
+                range: non_empty_range!(
                     mmr::Location::new(block.header.state_range.start()),
                     mmr::Location::new(block.header.state_range.end())
                 ),
-            ),
+            },
             header_range_to_target(
                 block.header.transactions_root,
                 block.header.transactions_range.clone(),
@@ -224,7 +238,7 @@ where
 
         FinalizedArtifacts {
             state,
-            state_boundary: batches.0.boundary(),
+            state_boundary: super::StateBoundary::capture(&batches.0),
             transactions,
         }
     }

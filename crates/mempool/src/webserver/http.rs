@@ -17,9 +17,8 @@ use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
-use commonware_utils::sys_rng;
 use constantinople_primitives::{
-    Account, Nonce, PublicKeyCache, SignedTransaction, TransactionPublicKey, TransactionSignature,
+    Account, Nonce, SignedTransaction, TransactionPublicKey, TransactionSignature,
     VerifiedTransaction, verify_transactions,
 };
 use std::{
@@ -87,7 +86,6 @@ where
     /// message.
     pub background_bytes: Arc<AtomicUsize>,
     pub strategy: St,
-    pub public_key_cache: PublicKeyCache,
     pub account_reader: AccountReaderCell,
     pub ingress_permits: Arc<Semaphore>,
 }
@@ -314,7 +312,6 @@ where
     let parent = tracing::Span::current();
     let max_batch_bytes = state.max_batch_bytes;
     let namespace = state.namespace;
-    let public_key_cache = state.public_key_cache.clone();
     let work_size = body.len();
     let strategy = state.strategy.clone();
     let job = move || {
@@ -348,13 +345,7 @@ where
             bytes = total_bytes.traced(),
         )
         .entered();
-        if !verify_transactions::<H, _>(
-            namespace,
-            &mut sys_rng(),
-            &public_key_cache,
-            &transactions,
-            &strategy,
-        ) {
+        if !verify_transactions::<H, _>(namespace, &transactions, &strategy) {
             return Err(StatusCode::BAD_REQUEST);
         }
         drop(verify);
@@ -488,19 +479,17 @@ mod tests {
             TxStatus,
             mailbox::{Message, SubmissionLane},
         },
-        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, PublicKeyCache, Semaphore, router,
+        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, Semaphore, router,
     };
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode, header},
     };
     use commonware_codec::Encode;
-    use commonware_cryptography::{Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::blake3;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Metrics, Runner as _};
-    use commonware_utils::NZUsize;
-    use constantinople_primitives::{Transaction, TransactionPublicKey};
+    use constantinople_primitives::{Transaction, epoch::Identity};
     use core::num::NonZeroU64;
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -508,7 +497,7 @@ mod tests {
 
     const HTTP_TEST_NAMESPACE: &[u8] = b"mempool-http-test";
 
-    type TestMessage = Message<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+    type TestMessage = Message<blake3::Digest, Identity, blake3::Blake3>;
 
     fn test_router_with_receiver(
         context: impl Metrics,
@@ -518,7 +507,7 @@ mod tests {
     }
 
     fn test_router_with_background(
-        context: impl Metrics,
+        _context: impl Metrics,
         max_batch_bytes: usize,
         background_capacity: usize,
         background_bytes: usize,
@@ -531,13 +520,12 @@ mod tests {
             background_capacity,
             background_bytes: Arc::new(AtomicUsize::new(background_bytes)),
             strategy: Sequential,
-            public_key_cache: PublicKeyCache::new(context, NZUsize!(16)),
             account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
             ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
         });
 
         (
-            router::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256, Sequential>(state),
+            router::<blake3::Digest, Identity, blake3::Blake3, Sequential>(state),
             receiver,
         )
     }
@@ -547,15 +535,16 @@ mod tests {
     }
 
     fn signed_body(count: usize) -> bytes::Bytes {
-        let signer = ed25519::SigningKey::from_seed(1);
-        let recipient = ed25519::SigningKey::from_seed(2).public_key();
+        let signer = constantinople_primitives::fixtures::wallet(1);
+        let recipient = constantinople_primitives::fixtures::wallet(2).public_key();
         let transaction = Transaction::new(
-            TransactionPublicKey::ed25519(signer.public_key()),
-            TransactionPublicKey::ed25519(recipient),
+            signer.public_key(),
+            recipient,
             NonZeroU64::new(1).expect("non-zero"),
             0,
         )
-        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut sha256::Sha256::default());
+        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut blake3::Blake3::default())
+        .unwrap();
         vec![transaction; count].encode()
     }
 

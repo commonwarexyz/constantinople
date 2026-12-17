@@ -25,7 +25,7 @@ export async function submitTransactions(
         if (response.outcome.case !== 'completed') throw new TransactionSubmissionError('ambiguous', 'transaction response is missing its outcome');
         const completed = response.outcome.value;
         const result = completed.result;
-        if (completed.body.length > 64 * 1024) throw new TransactionSubmissionError('ambiguous', 'transaction response exceeds size limit');
+        if (completed.body.length > 3 * (1024 * 1024 + 16 * 1024) + 1024) throw new TransactionSubmissionError('ambiguous', 'transaction response exceeds size limit');
         if ((completed.httpStatus === 400 || completed.httpStatus === 413) && result.case === 'rejected') {
             throw new TransactionSubmissionError('ambiguous', `indexer reported rejection (HTTP ${completed.httpStatus}); transaction inclusion is unknown`);
         }

@@ -550,6 +550,21 @@ button:disabled {
     white-space: nowrap;
 }
 
+.epoch-proof {
+    display: flex;
+    width: min(1180px, 100%);
+    align-items: baseline;
+    flex-wrap: wrap;
+    color: var(--theme-text-dim);
+    font-size: var(--text-sm);
+    gap: var(--space-sm) var(--space-md);
+}
+
+.epoch-proof .copyable {
+    flex: 1 0 15ch;
+    width: auto;
+}
+
 .block-log {
     flex: 1 1 auto;
     min-height: 0;

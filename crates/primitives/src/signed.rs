@@ -8,8 +8,7 @@
 //!   providing a one-step `seal_and_sign` method.
 
 use crate::{
-    PublicKeyCache, Sealable, Sealed, SignedTransaction, Transaction, TransactionSignature,
-    auth::verify_signatures,
+    Sealable, Sealed, SignedTransaction, Transaction, TransactionSignature, auth::verify_signatures,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
@@ -18,7 +17,6 @@ use commonware_codec::{
 };
 use commonware_cryptography::{Hasher, PublicKey, Signature, Signer, Verifier};
 use commonware_parallel::Strategy;
-use rand::CryptoRng;
 use std::sync::{Arc, OnceLock};
 
 /// A [`Sealed`] object with an attached signature over its seal.
@@ -459,80 +457,44 @@ where
     transaction.value().sender().is_some()
 }
 
-/// Verifies the signatures of lazily encoded signed transactions.
-///
-/// Every Ed25519 signature is checked in one randomized batch on `strategy`,
-/// and secp256r1 signatures are checked against keys resolved through
-/// `cache`. `rng` must be unpredictable to whoever assembled `transactions`.
-/// Decoding is forced on the calling thread, so callers should warm large
-/// slices with [`preload_transaction_slice`] first.
-///
-/// Returns `true` if every transaction decodes and all signatures verify,
-/// `false` otherwise.
-pub fn verify_transaction_batch<H, St>(
+/// Checks the WOTS+C signature and wallet path of every transaction on the worker pool.
+pub fn verify_transaction_batch<H: Hasher, St: Strategy>(
     namespace: &[u8],
-    rng: &mut impl CryptoRng,
-    cache: &PublicKeyCache,
     transactions: &[LazySignedTransaction<H>],
     strategy: &St,
-) -> bool
-where
-    H: Hasher,
-    St: Strategy,
-{
+) -> bool {
     verify_signatures(
         namespace,
-        rng,
-        cache,
         transactions,
         LazySignedTransaction::get,
         strategy,
     )
 }
 
-/// Verifies the signatures of decoded signed transactions.
-///
-/// See [`verify_transaction_batch`] for the verification contract.
-pub fn verify_transactions<H, St>(
+/// Checks a batch of decoded transactions before admission.
+pub fn verify_transactions<H: Hasher, St: Strategy>(
     namespace: &[u8],
-    rng: &mut impl CryptoRng,
-    cache: &PublicKeyCache,
     transactions: &[SignedTransaction<H>],
     strategy: &St,
-) -> bool
-where
-    H: Hasher,
-    St: Strategy,
-{
-    verify_signatures(
-        namespace,
-        rng,
-        cache,
-        transactions,
-        |transaction| Some(transaction),
-        strategy,
-    )
+) -> bool {
+    verify_signatures(namespace, transactions, |tx| Some(tx), strategy)
 }
 
 #[cfg(test)]
 mod test {
     use crate::{
-        LazySignedTransaction, PublicKeyCache, Sealable, Sealed, SignedTransaction, Transaction,
-        TransactionPublicKey,
-        auth::tests::{ed25519_signer, ed25519_transaction, webauthn_signer, webauthn_transaction},
-        signed::Signable,
+        LazySignedTransaction, Sealable, Sealed, SignedTransaction, Transaction,
+        TransactionPublicKey, Wallet, epoch::PrivateKey, signed::Signable,
     };
     use bytes::Bytes;
     use commonware_codec::{
         Copying, DecodeExt as _, Encode as _, EncodeSize as _, FixedSize as _, ReadExt as _,
         Write as _,
     };
-    use commonware_cryptography::{Hasher, Signer, secp256r1::standard as secp256r1, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::{Hasher, Signer, Verifier as _, blake3};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{NZUsize, test_rng};
+    use commonware_utils::test_rng;
     use core::num::NonZeroU64;
 
     const NAMESPACE: &[u8] = b"test namespace";
@@ -541,7 +503,7 @@ mod test {
     struct MockValue([u8; 4]);
 
     impl Sealable for MockValue {
-        type SealDigest = sha256::Digest;
+        type SealDigest = blake3::Digest;
 
         fn seal<H: Hasher<Digest = Self::SealDigest>>(
             self,
@@ -554,27 +516,18 @@ mod test {
     }
 
     #[test]
-    fn signed_verify_works_for_ed25519() {
-        let hasher = &mut sha256::Sha256::default();
-        let private_key = ed25519::SigningKey::random(test_rng());
+    fn signed_verify_works_for_slh_dsa() {
+        let hasher = &mut blake3::Blake3::default();
+        let private_key = PrivateKey::random(test_rng());
         let signed = MockValue([1, 2, 3, 4]).seal_and_sign(&private_key, NAMESPACE, hasher);
 
         assert!(signed.verify(NAMESPACE, &private_key.public_key()));
     }
 
     #[test]
-    fn signed_verify_works_for_secp256r1() {
-        let hasher = &mut sha256::Sha256::default();
-        let private_key = secp256r1::PrivateKey::random(test_rng());
-        let signed = MockValue([5, 6, 7, 8]).seal_and_sign(&private_key, NAMESPACE, hasher);
-
-        assert!(signed.verify(NAMESPACE, &private_key.public_key()));
-    }
-
-    #[test]
     fn signed_into_inner_returns_sealed() {
-        let hasher = &mut sha256::Sha256::default();
-        let private_key = ed25519::SigningKey::random(test_rng());
+        let hasher = &mut blake3::Blake3::default();
+        let private_key = PrivateKey::random(test_rng());
         let signed = MockValue([9, 10, 11, 12]).seal_and_sign(&private_key, NAMESPACE, hasher);
 
         let seal = *signed.message_digest();
@@ -586,8 +539,8 @@ mod test {
 
     #[test]
     fn wrong_namespace_fails_verification() {
-        let hasher = &mut sha256::Sha256::default();
-        let private_key = ed25519::SigningKey::random(test_rng());
+        let hasher = &mut blake3::Blake3::default();
+        let private_key = PrivateKey::random(test_rng());
         let signed = MockValue([1, 2, 3, 4]).seal_and_sign(&private_key, NAMESPACE, hasher);
 
         assert!(!signed.verify(b"wrong namespace", &private_key.public_key()));
@@ -604,45 +557,37 @@ mod test {
 
     #[test]
     fn signed_transaction_exposes_sender_public_key() {
-        deterministic::Runner::default().start(|context| async move {
-            let cache = PublicKeyCache::new(context, NZUsize!(16));
-            let hasher = &mut sha256::Sha256::default();
-            let private_key = ed25519::SigningKey::random(test_rng());
-            let public_key = TransactionPublicKey::ed25519(private_key.public_key());
-            let signed = Transaction::new(
-                public_key.clone(),
-                public_key.clone(),
-                NonZeroU64::new(1).expect("test value should be non-zero"),
-                0,
-            )
-            .seal_and_sign(&private_key, NAMESPACE, hasher);
-
-            assert_eq!(signed.value().sender(), Some(&public_key));
-
-            // The signature verifies through the lazy batch path.
-            let lazy = [LazySignedTransaction::new(signed)];
-            assert!(super::verify_transaction_batch(
-                NAMESPACE,
-                &mut test_rng(),
-                &cache,
-                &lazy,
-                &Sequential,
-            ));
-        });
+        let [signed, other] = lazy_signed_view_fixtures();
+        assert!(signed.value().sender().is_some());
+        let lazy = [
+            LazySignedTransaction::new(signed),
+            LazySignedTransaction::new(other),
+        ];
+        assert!(super::verify_transaction_batch(
+            NAMESPACE,
+            &lazy,
+            &Sequential
+        ));
+        assert!(!super::verify_transaction_batch(
+            b"wrong",
+            &lazy,
+            &Sequential
+        ));
     }
 
     #[test]
     fn preload_transaction_chunks_forces_nested_signature_inputs() {
-        let hasher = &mut sha256::Sha256::default();
-        let private_key = ed25519::SigningKey::random(test_rng());
-        let public_key = TransactionPublicKey::ed25519(private_key.public_key());
+        let hasher = &mut blake3::Blake3::default();
+        let private_key = Wallet::restore([42; 32], 0, 0).unwrap();
+        let public_key = private_key.public_key();
         let signed = Transaction::new(
             public_key.clone(),
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
             0,
         )
-        .seal_and_sign(&private_key, NAMESPACE, hasher);
+        .seal_and_sign(&private_key, NAMESPACE, hasher)
+        .unwrap();
 
         let mut transaction = Vec::with_capacity(signed.encode_size());
         signed.write(&mut transaction);
@@ -652,7 +597,7 @@ mod test {
         transaction.len().write(&mut encoded);
         encoded.extend_from_slice(&transaction);
 
-        let lazy = LazySignedTransaction::<sha256::Sha256>::read(&mut Bytes::from(encoded))
+        let lazy = LazySignedTransaction::<blake3::Blake3>::read(&mut Bytes::from(encoded))
             .expect("outer transaction should decode");
         assert!(
             lazy.get().is_some(),
@@ -667,16 +612,17 @@ mod test {
 
     #[test]
     fn lazy_signed_transaction_exposes_pending_bytes_without_materializing() {
-        let hasher = &mut sha256::Sha256::default();
-        let private_key = ed25519::SigningKey::random(test_rng());
-        let public_key = TransactionPublicKey::ed25519(private_key.public_key());
+        let hasher = &mut blake3::Blake3::default();
+        let private_key = Wallet::restore([42; 32], 0, 0).unwrap();
+        let public_key = private_key.public_key();
         let signed = Transaction::new(
             public_key.clone(),
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
             0,
         )
-        .seal_and_sign(&private_key, NAMESPACE, hasher);
+        .seal_and_sign(&private_key, NAMESPACE, hasher)
+        .unwrap();
 
         let mut transaction = Vec::with_capacity(signed.encode_size());
         signed.write(&mut transaction);
@@ -686,7 +632,7 @@ mod test {
         transaction.len().write(&mut encoded);
         encoded.extend_from_slice(&transaction);
 
-        let lazy = LazySignedTransaction::<sha256::Sha256>::read(&mut Bytes::from(encoded))
+        let lazy = LazySignedTransaction::<blake3::Blake3>::read(&mut Bytes::from(encoded))
             .expect("outer transaction should decode");
 
         assert_eq!(lazy.encoded_signed_transaction().as_ref(), transaction);
@@ -700,19 +646,20 @@ mod test {
         );
     }
 
-    /// Returns one valid transaction for each signature scheme.
-    fn lazy_signed_view_fixtures() -> [SignedTransaction<sha256::Sha256>; 2] {
-        [
-            ed25519_transaction(&ed25519_signer(0), 0),
-            webauthn_transaction(&webauthn_signer(0), 1),
-        ]
+    fn lazy_signed_view_fixtures() -> [SignedTransaction<blake3::Blake3>; 2] {
+        [0, 2].map(|height| {
+            let wallet = Wallet::restore([height; 32], height, 0).unwrap();
+            Transaction::new(wallet.public_key(), wallet.public_key(), NonZeroU64::MIN, 0)
+                .seal_and_sign(&wallet, NAMESPACE, &mut blake3::Blake3::default())
+                .unwrap()
+        })
     }
 
     /// Reads a lazy transaction from `payload` behind its length prefix,
     /// deferring decoding of the payload itself.
     fn lazy_signed_view_read(
         payload: &[u8],
-    ) -> Result<LazySignedTransaction<sha256::Sha256>, commonware_codec::Error> {
+    ) -> Result<LazySignedTransaction<blake3::Blake3>, commonware_codec::Error> {
         let mut encoded = Vec::new();
         payload.len().write(&mut encoded);
         encoded.extend_from_slice(payload);
@@ -724,7 +671,7 @@ mod test {
         for transaction in lazy_signed_view_fixtures() {
             // Decode the same payload eagerly and lazily.
             let payload = transaction.encode();
-            let expected = SignedTransaction::<sha256::Sha256>::decode(payload.clone()).unwrap();
+            let expected = SignedTransaction::<blake3::Blake3>::decode(payload.clone()).unwrap();
             let lazy = lazy_signed_view_read(&payload).unwrap();
 
             // The lazy value matches the eager one, and its pending bytes stay
@@ -744,7 +691,7 @@ mod test {
             let mut payload = transaction.encode().to_vec();
             payload[..TransactionPublicKey::SIZE].copy_from_slice(&invalid_public_key_bytes());
             let expected =
-                SignedTransaction::<sha256::Sha256>::decode(Bytes::copy_from_slice(&payload))
+                SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(&payload))
                     .unwrap();
             let lazy = lazy_signed_view_read(&payload).unwrap();
 
@@ -766,7 +713,7 @@ mod test {
             for end in 0..payload.len() {
                 let truncated = &payload[..end];
                 assert!(
-                    SignedTransaction::<sha256::Sha256>::decode(Bytes::copy_from_slice(truncated))
+                    SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(truncated))
                         .is_err()
                 );
                 if let Ok(lazy) = lazy_signed_view_read(truncated) {
@@ -781,7 +728,7 @@ mod test {
             let mut trailing = payload.to_vec();
             trailing.push(0);
             assert!(matches!(
-                SignedTransaction::<sha256::Sha256>::decode(Bytes::copy_from_slice(&trailing)),
+                SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(&trailing)),
                 Err(commonware_codec::Error::ExtraData(1))
             ));
             assert!(lazy_signed_view_read(&trailing).unwrap().get().is_none());
@@ -791,7 +738,7 @@ mod test {
             let value_start = TransactionPublicKey::SIZE + crate::AccountKey::SIZE;
             zero_value[value_start..value_start + u64::SIZE].fill(0);
             assert!(
-                SignedTransaction::<sha256::Sha256>::decode(Bytes::copy_from_slice(&zero_value))
+                SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(&zero_value))
                     .is_err()
             );
             assert!(lazy_signed_view_read(&zero_value).unwrap().get().is_none());
@@ -859,7 +806,7 @@ mod test {
     fn decoded_transactions_encode_to_the_bytes_they_were_read_from() {
         for transaction in lazy_signed_view_fixtures() {
             // Replace each byte of the payload with every other value. This reaches the scheme
-            // bytes, the key padding, the transfer value and both WebAuthn length prefixes.
+            // byte, the transfer value, the signing slot and the wallet path length.
             let payload = transaction.encode();
             let mut accepted = 0;
             for position in 0..payload.len() {
@@ -869,7 +816,7 @@ mod test {
 
                     // Any payload the decoder accepts is the only encoding of its value.
                     let Ok(decoded) =
-                        SignedTransaction::<sha256::Sha256>::decode(Copying(&mutated))
+                        SignedTransaction::<blake3::Blake3>::decode(Copying(&mutated))
                     else {
                         continue;
                     };
@@ -887,7 +834,7 @@ mod test {
 
     #[test]
     fn packed_transactions_encode_from_one_buffer_without_changing_a_byte() {
-        // Collect transactions of both signature schemes that hold only a value, only deferred
+        // Collect transactions with different proof lengths that hold only a value, only deferred
         // bytes, and deferred bytes that do not decode.
         let mut transactions = Vec::new();
         for transaction in lazy_signed_view_fixtures() {
@@ -951,7 +898,7 @@ mod test {
         assert!(last.is_unique());
 
         // An empty list packs to nothing.
-        LazySignedTransaction::<sha256::Sha256>::pack(&mut []);
+        LazySignedTransaction::<blake3::Blake3>::pack(&mut []);
     }
 
     fn invalid_public_key_bytes() -> [u8; TransactionPublicKey::SIZE] {

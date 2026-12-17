@@ -1,10 +1,9 @@
-//! Proposal budgets for the canonical SHA-256 and Ed25519 validator stack.
+//! Proposal budgets for the canonical BLAKE3 and SLH-DSA validator stack.
 
-use crate::{StateSyncProof, Transaction, TransactionSignature};
+use crate::{StateSyncProof, Transaction, TransactionSignature, epoch::Identity};
 use commonware_codec::{EncodeSize, FixedSize, varint::UInt};
 use commonware_consensus::types::coding::COMMITMENT_SIZE;
-use commonware_cryptography::sha256;
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography::blake3;
 
 /// Maximum encoded block size accepted by consensus, including its header and body framing.
 pub const MAXIMUM_BLOCK_SIZE: usize = 31 * 1024 * 1024;
@@ -22,10 +21,10 @@ pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
     }
     let body_bytes = block_bytes
         .checked_sub(maximum_header_size())?
-        .checked_sub(StateSyncProof::<sha256::Digest>::max_encode_size())?;
+        .checked_sub(StateSyncProof::<blake3::Digest>::max_encode_size())?;
 
     // Counting minimum-size transactions reserves enough two-byte prefixes for any signature mix.
-    let minimum_transaction = Transaction::<sha256::Digest>::SIZE + TransactionSignature::MIN_SIZE;
+    let minimum_transaction = Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE;
     let max_transaction_count = body_bytes / minimum_transaction;
     let framing = max_transaction_count.encode_size()
         + max_transaction_count * minimum_transaction.encode_size();
@@ -35,18 +34,19 @@ pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
 fn maximum_header_size() -> usize {
     // Epoch and the two views use varints. The remaining header counters are fixed width.
     3 * UInt(u64::MAX).encode_size()
-        + ed25519::VerifyingKey::SIZE
+        + Identity::SIZE
         + COMMITMENT_SIZE
-        + 3 * sha256::Digest::SIZE
+        + 3 * blake3::Digest::SIZE
         + 6 * u64::SIZE
+        + 1
+        + crate::epoch::Checkpoint::SIZE
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        Block, Header, Sealable, SealedBlock, SignedTransaction, StateSyncProof,
-        TRANSACTION_NAMESPACE, TransactionPublicKey,
+        Block, Header, SealedBlock, SignedTransaction, StateSyncProof, TRANSACTION_NAMESPACE,
     };
     use commonware_codec::Encode;
     use commonware_coding::ReedSolomon;
@@ -54,67 +54,62 @@ mod tests {
         simplex::types::Context,
         types::{Epoch, Round, View, coding::Commitment as CodingCommitment},
     };
-    use commonware_cryptography::{Digest, Signer, secp256r1::standard as secp256r1};
-    use commonware_math::algebra::Random;
+    use commonware_cryptography::{Digest, Signer};
     use commonware_utils::non_empty_range;
     use std::num::NonZeroU64;
 
     type Commitment = CodingCommitment<
-        SealedBlock<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>,
-        ReedSolomon<sha256::Sha256>,
-        sha256::Sha256,
+        SealedBlock<blake3::Digest, Identity, blake3::Blake3>,
+        ReedSolomon<blake3::Blake3>,
+        blake3::Blake3,
     >;
 
-    fn maximum_header() -> Header<Commitment, sha256::Digest, ed25519::VerifyingKey> {
+    fn maximum_header() -> Header<Commitment, blake3::Digest, Identity> {
         Header {
             context: Context {
                 round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
-                leader: ed25519::SigningKey::from_seed(0).public_key(),
+                leader: crate::epoch::PrivateKey::from_seed(0).public_key(),
                 parent: (View::new(u64::MAX), Commitment::default()),
             },
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: u64::MAX,
             timestamp: u64::MAX,
-            state_root: sha256::Digest::EMPTY,
+            state_root: blake3::Digest::EMPTY,
             state_range: non_empty_range!(u64::MAX - 1, u64::MAX),
-            transactions_root: sha256::Digest::EMPTY,
+            transactions_root: blake3::Digest::EMPTY,
+            next_epoch: Some(crate::epoch::Checkpoint {
+                epoch: 1,
+                participants: 4,
+                root: [42; 32].into(),
+            }),
             transactions_range: non_empty_range!(u64::MAX - 1, u64::MAX),
         }
     }
 
-    fn signature_size_extremes() -> [SignedTransaction<sha256::Sha256>; 2] {
-        let signer = ed25519::SigningKey::from_seed(1);
-        let key = TransactionPublicKey::ed25519(signer.public_key());
-        let transaction = Transaction::new(key.clone(), key, NonZeroU64::MIN, 0);
-        let minimum = transaction.seal_and_sign(
-            &signer,
-            TRANSACTION_NAMESPACE,
-            &mut sha256::Sha256::default(),
-        );
-        assert_eq!(
-            minimum.signature().encode_size(),
-            TransactionSignature::MIN_SIZE
-        );
+    fn signature_size_extremes() -> [SignedTransaction<blake3::Blake3>; 2] {
+        use commonware_codec::DecodeExt as _;
 
-        let signer = secp256r1::PrivateKey::random(commonware_utils::test_rng());
-        let key = TransactionPublicKey::secp256r1(signer.public_key());
-        let transaction = Transaction::new(key.clone(), key, NonZeroU64::MIN, 0)
-            .seal(&mut sha256::Sha256::default());
-        let mut client_data_json = br#"{"type":"webauthn.get","challenge":"test"}"#.to_vec();
-        client_data_json.resize(512, b' ');
-        let signature = TransactionSignature::secp256r1(
-            signer.sign(TRANSACTION_NAMESPACE, transaction.seal().as_ref()),
-            vec![0; 256],
-            client_data_json,
-        )
-        .expect("maximum WebAuthn fields should encode");
-        assert_eq!(signature.encode_size(), TransactionSignature::MAX_SIZE);
-        let maximum = SignedTransaction::new_unchecked(transaction, signature);
-        [minimum, maximum]
+        let wallet = crate::Wallet::restore([1; 32], 0, 0).unwrap();
+        let minimum =
+            Transaction::new(wallet.public_key(), wallet.public_key(), NonZeroU64::MIN, 0)
+                .seal_and_sign(
+                    &wallet,
+                    TRANSACTION_NAMESPACE,
+                    &mut blake3::Blake3::default(),
+                )
+                .unwrap();
+
+        // Only the encoding matters for the budget. Extend the path without
+        // generating a tree with millions of one-time signing keys.
+        let mut bytes = minimum.encode().to_vec();
+        let extra = TransactionSignature::MAX_SIZE - TransactionSignature::MIN_SIZE;
+        *bytes.last_mut().unwrap() = u8::try_from(extra / blake3::Digest::SIZE).unwrap();
+        bytes.resize(bytes.len() + extra, 0);
+        [minimum, SignedTransaction::decode(bytes).unwrap()]
     }
 
-    fn maximum_state_sync() -> StateSyncProof<sha256::Digest> {
-        let mut proof = StateSyncProof::initial::<sha256::Sha256>();
+    fn maximum_state_sync() -> StateSyncProof<blake3::Digest> {
+        let mut proof = StateSyncProof::initial::<blake3::Blake3>();
         proof.witness.partial_chunk.as_mut().unwrap().0 = u64::MAX;
         proof
     }
@@ -122,10 +117,10 @@ mod tests {
     #[test]
     fn empty_block_bound_matches_maximum_header_codec() {
         let block =
-            Block::<_, _, sha256::Sha256>::new(maximum_header(), Vec::new(), maximum_state_sync());
+            Block::<_, _, blake3::Blake3>::new(maximum_header(), Vec::new(), maximum_state_sync());
         assert_eq!(
             maximum_header_size()
-                + StateSyncProof::<sha256::Digest>::max_encode_size()
+                + StateSyncProof::<blake3::Digest>::max_encode_size()
                 + 0usize.encode_size(),
             block.encode().len()
         );

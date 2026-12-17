@@ -5,17 +5,12 @@ use super::{
 use commonware_codec::{DecodeExt as _, Encode, EncodeSize as _, Write as _};
 use commonware_consensus::{
     Handoff,
-    marshal::ancestry,
-    simplex::{
-        scheme::bls12381_threshold::standard as threshold, types::Context as SimplexContext,
-    },
+    simplex::{marshal::ancestry, types::Context as SimplexContext},
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{
-    Digest, Digested, Digestible as _, Hasher as _, Signer as _,
-    bls12381::primitives::variant::MinSig, secp256r1::standard as secp256r1, sha256,
+    Digest, Digested, Digestible as _, Hasher as _, Signer as _, blake3,
 };
-use commonware_cryptography_curve25519::signing as ed25519;
 use commonware_glue::stateful::{
     Application as StatefulApplication, Finality, Input,
     db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
@@ -25,54 +20,56 @@ use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::{
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::{Family as _, full::Config as MmrConfig, mem::Mem, mmr},
-    qmdb::{current::FixedConfig, keyless::fixed as keyless_fixed},
+    merkle::{Family as _, mem::Mem, mmr},
+    qmdb::{current::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, AccountKey, Block, Header, LazySignedTransaction, Nonce, PublicKeyCache, Sealable,
-    SealedBlock, SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry,
-    TransactionPublicKey, TransactionSignature, proposal::MAXIMUM_BLOCK_SIZE,
+    Account, AccountKey, Block, Header, LazySignedTransaction, Nonce, Sealable, SealedBlock,
+    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
+    epoch::{Identity, PrivateKey},
+    fixtures::wallet,
+    proposal::MAXIMUM_BLOCK_SIZE,
 };
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 type TestApp = Application<
     deterministic::Context,
-    sha256::Sha256,
-    sha256::Digest,
-    threshold::Scheme<ed25519::VerifyingKey, MinSig>,
-    ed25519::VerifyingKey,
-    StaticTransactionSource<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>,
+    blake3::Blake3,
+    blake3::Digest,
+    constantinople_primitives::epoch::VoteScheme,
+    Identity,
+    StaticTransactionSource<blake3::Digest, Identity, blake3::Blake3>,
     Sequential,
 >;
-type TestDbs = Databases<deterministic::Context, sha256::Sha256, EightCap, Sequential>;
+type TestDbs = Databases<deterministic::Context, blake3::Blake3, EightCap, Sequential>;
 
 const TEST_TX_NS: &[u8] = b"constantinople-application-test-transactions";
 
-fn empty_state_target() -> StateSyncTarget<sha256::Digest> {
-    StateSyncTarget::new(
-        StateSyncProof::initial::<sha256::Sha256>().ops_root,
-        non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
-    )
+fn empty_state_target() -> StateSyncTarget<blake3::Digest> {
+    StateSyncTarget {
+        root: StateSyncProof::initial::<blake3::Blake3>().ops_root,
+        range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
+    }
 }
 
 fn state_config(cache: CacheRef) -> FixedConfig<EightCap, Sequential> {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "verify-invalid-state-merkle-journal".into(),
-            metadata_partition: "verify-invalid-state-merkle-metadata".into(),
-            items_per_blob: NZU64!(1024),
-            write_buffer: NZUsize!(4096),
+        merkle: MerkleConfig {
+            partition: "verify-invalid-state-merkle-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(4096),
             strategy: Sequential,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "verify-invalid-state-log".into(),
             items_per_blob: NZU64!(1024),
             page_cache: cache,
@@ -83,7 +80,7 @@ fn state_config(cache: CacheRef) -> FixedConfig<EightCap, Sequential> {
         translator: EightCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -99,11 +96,10 @@ fn transaction_config(cache: CacheRef) -> keyless_fixed::CompactConfig<Sequentia
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
         },
-        commit_codec_config: (),
     }
 }
 
-type TestBlock = SealedBlock<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+type TestBlock = SealedBlock<blake3::Digest, Identity, blake3::Blake3>;
 
 /// Genesis-backed fixture shared by the propose/verify tests.
 ///
@@ -113,12 +109,12 @@ struct VerifyHarness {
     app: TestApp,
     dbs: TestDbs,
     parent: TestBlock,
-    leader: ed25519::SigningKey,
-    sender: ed25519::SigningKey,
-    alt_sender: ed25519::SigningKey,
-    recipient: ed25519::SigningKey,
-    state_target: StateSyncTarget<sha256::Digest>,
-    transaction_target: TransactionHistoryTarget<sha256::Digest>,
+    leader: PrivateKey,
+    sender: Wallet,
+    alt_sender: Wallet,
+    recipient: Wallet,
+    state_target: StateSyncTarget<blake3::Digest>,
+    transaction_target: TransactionHistoryTarget<blake3::Digest>,
 }
 
 async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
@@ -133,15 +129,15 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     )
     .await;
 
-    let leader = ed25519::SigningKey::from_seed(21);
-    let sender = ed25519::SigningKey::from_seed(22);
-    let recipient = ed25519::SigningKey::from_seed(23);
-    let alt_sender = ed25519::SigningKey::from_seed(24);
+    let leader = PrivateKey::from_seed(21);
+    let sender = wallet(22);
+    let recipient = wallet(23);
+    let alt_sender = wallet(24);
 
     let (mut state_batch, transaction_batch) = dbs.new_batches().await;
     for funded in [&sender, &alt_sender] {
         state_batch = state_batch.write(
-            AccountKey::from_public_key(&TransactionPublicKey::ed25519(funded.public_key())),
+            AccountKey::from_public_key(&funded.public_key()),
             Some(Account {
                 balance: 1_000_000,
                 nonce: Nonce::default(),
@@ -158,47 +154,50 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
         ops_root: state.ops_root(),
         witness: state.ops_root_witness().clone(),
     };
-    let state_target = StateSyncTarget::new(
-        state.ops_root(),
-        non_empty_range!(state.sync_boundary(), state.bounds().tip.size),
-    );
+    let state_target = StateSyncTarget {
+        root: state.ops_root(),
+        range: non_empty_range!(state.sync_boundary(), state.bounds().tip.size),
+    };
     let transaction_target = TransactionHistoryTarget {
         root: transactions.root(),
-        size: transactions.bounds().tip.size,
+        range: non_empty_range!(
+            commonware_storage::mmr::Location::new(transactions.bounds().tip.size.as_u64() - 1),
+            transactions.bounds().tip.size
+        ),
     };
     dbs.apply((state, transactions)).await;
     assert!(dbs.finalize().await.durable().await);
 
-    let parent = Block::<sha256::Digest, _, sha256::Sha256>::new(
+    let parent = Block::<blake3::Digest, _, blake3::Blake3>::new(
         Header {
             context: SimplexContext {
                 round: Round::zero(),
                 leader: leader.public_key(),
-                parent: (View::zero(), sha256::Digest::EMPTY),
+                parent: (View::zero(), blake3::Digest::EMPTY),
             },
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
-            state_root: state_sync.root::<sha256::Sha256>(),
+            state_root: state_sync.root::<blake3::Blake3>(),
             state_range: non_empty_range!(
                 state_target.range.start().as_u64(),
                 state_target.range.end().as_u64()
             ),
             transactions_root: transaction_target.root,
-            transactions_range: non_empty_range!(0, transaction_target.size.as_u64()),
+            next_epoch: None,
+            transactions_range: non_empty_range!(0, transaction_target.range.end().as_u64()),
         },
         Vec::new(),
         state_sync,
     )
-    .seal(&mut sha256::Sha256::default());
+    .seal(&mut blake3::Blake3::default());
     VerifyHarness {
         app: TestApp::new(
             context.child("app"),
             Sequential,
             leader.public_key(),
-            sha256::Digest::EMPTY,
+            blake3::Digest::EMPTY,
             TEST_TX_NS,
-            PublicKeyCache::new(context.child("public_key_cache"), NZUsize!(64)),
             state_target.clone(),
             transaction_target.clone(),
         ),
@@ -213,27 +212,24 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     }
 }
 
-type TestSource = StaticTransactionSource<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+type TestSource = StaticTransactionSource<blake3::Digest, Identity, blake3::Blake3>;
 
-fn transfer(
-    sender: &ed25519::SigningKey,
-    recipient: &ed25519::SigningKey,
-    value: u64,
-) -> SignedTransaction<sha256::Sha256> {
+fn transfer(sender: &Wallet, recipient: &Wallet, value: u64) -> SignedTransaction<blake3::Blake3> {
     Transaction::new(
-        TransactionPublicKey::ed25519(sender.public_key()),
-        TransactionPublicKey::ed25519(recipient.public_key()),
+        sender.public_key(),
+        recipient.public_key(),
         NonZeroU64::new(value).expect("test value should be non-zero"),
         0,
     )
-    .seal_and_sign(sender, TEST_TX_NS, &mut sha256::Sha256::default())
+    .seal_and_sign(sender, TEST_TX_NS, &mut blake3::Blake3::default())
+    .unwrap()
 }
 
 /// Builds a child header that reuses the parent's commitments.
 fn unexecuted_child_header(
     parent: &TestBlock,
-    consensus_context: &SimplexContext<sha256::Digest, ed25519::VerifyingKey>,
-) -> Header<sha256::Digest, sha256::Digest, ed25519::VerifyingKey> {
+    consensus_context: &SimplexContext<blake3::Digest, Identity>,
+) -> Header<blake3::Digest, blake3::Digest, Identity> {
     Header {
         context: consensus_context.clone(),
         parent: *parent.seal(),
@@ -242,20 +238,21 @@ fn unexecuted_child_header(
         state_root: parent.header.state_root,
         state_range: parent.header.state_range.clone(),
         transactions_root: parent.header.transactions_root,
+        next_epoch: None,
         transactions_range: parent.header.transactions_range.clone(),
     }
 }
 
 fn sized_unverified_block(
-    header: Header<sha256::Digest, sha256::Digest, ed25519::VerifyingKey>,
-    state_sync: StateSyncProof<sha256::Digest>,
+    header: Header<blake3::Digest, blake3::Digest, Identity>,
+    state_sync: StateSyncProof<blake3::Digest>,
     encoded_size: usize,
 ) -> TestBlock {
     let lazy = |payload_size: usize| {
         let mut encoded = Vec::new();
         payload_size.write(&mut encoded);
         encoded.resize(encoded.len() + payload_size, 0xff);
-        LazySignedTransaction::<sha256::Sha256>::decode(encoded)
+        LazySignedTransaction::<blake3::Blake3>::decode(encoded)
             .expect("lazy framing should decode without materializing the invalid payload")
     };
     let transaction = lazy(256);
@@ -273,7 +270,7 @@ fn sized_unverified_block(
         state_sync,
         body: body.into(),
     }
-    .seal(&mut sha256::Sha256::default());
+    .seal(&mut blake3::Blake3::default());
     assert_eq!(block.encode_size(), encoded_size);
     assert_eq!(block.encode().len(), encoded_size);
     block
@@ -344,21 +341,23 @@ fn propose_rejects_oversized_transaction_source_output() {
             parent: (View::zero(), *parent.seal()),
         };
 
-        // A custom source can bypass admission. Inflate an unchecked
-        // signature so the final guard runs after executing just one transfer.
-        let signer = secp256r1::PrivateKey::from_seed(25);
-        let signature = TransactionSignature::Secp256r1 {
-            signature: signer.sign(TEST_TX_NS, b"unchecked source"),
-            authenticator_data: Vec::new(),
-            client_data_json: Vec::new(),
-            encoded: vec![0; MAXIMUM_BLOCK_SIZE],
-        };
-        let transaction = SignedTransaction::new_unchecked(
-            transfer(&sender, &recipient, 1).into_inner(),
-            signature,
-        );
-        assert!(transaction.encode_size() > MAXIMUM_BLOCK_SIZE);
-        let mut input = StaticTransactionSource::new(vec![vec![transaction]]);
+        // The application trusts its transaction source. Supply consecutive
+        // affordable debits with unchecked signatures to isolate the size guard.
+        let sample = transfer(&sender, &recipient, 1);
+        let count = MAXIMUM_BLOCK_SIZE / sample.encode_size() + 1;
+        let transactions = (0..count)
+            .map(|nonce| {
+                let unsigned = Transaction::new(
+                    sender.public_key(),
+                    recipient.public_key(),
+                    NonZeroU64::MIN,
+                    nonce as u64,
+                )
+                .seal(&mut blake3::Blake3::default());
+                SignedTransaction::new_unchecked(unsigned, sample.signature().clone())
+            })
+            .collect();
+        let mut input = StaticTransactionSource::new(vec![transactions]);
         let proposed = app
             .propose_child(
                 (context.child("propose_size"), consensus_context),
@@ -369,6 +368,71 @@ fn propose_rejects_oversized_transaction_source_output() {
             .await;
 
         assert!(proposed.is_none());
+    });
+}
+
+#[test]
+fn only_the_registered_successor_can_be_finalized_at_the_boundary() {
+    use constantinople_primitives::{epoch::EPOCH_LENGTH, fixtures::Committee};
+
+    deterministic::Runner::default().start(|context| async move {
+        // Use a parent one block before the end of epoch zero.
+        let VerifyHarness {
+            app,
+            dbs,
+            parent,
+            leader,
+            ..
+        } = Box::pin(verify_harness(&context)).await;
+        let mut parent = parent.into_inner();
+        parent.header.height = EPOCH_LENGTH - 2;
+        let parent = Arc::new(parent.seal(&mut blake3::Blake3::default()));
+        let current = Committee::new(0).checkpoint;
+        let next = Committee::new(1).checkpoint;
+        let mut app = app.with_checkpoints(Arc::from([current, next]));
+        let round = SimplexContext {
+            round: Round::new(Epoch::zero(), View::new(EPOCH_LENGTH - 1)),
+            leader: leader.public_key(),
+            parent: (View::new(EPOCH_LENGTH - 2), *parent.seal()),
+        };
+
+        // The proposal binds the next committee to the signed block digest.
+        let proposed = app
+            .propose_child(
+                (context.child("propose_boundary"), round.clone()),
+                parent.clone(),
+                dbs.new_batches().await,
+                &mut TestSource::new(Vec::new()),
+            )
+            .await
+            .unwrap()
+            .block;
+        assert_eq!(proposed.header.height, EPOCH_LENGTH - 1);
+        assert_eq!(proposed.header.next_epoch, Some(next));
+
+        // Reseal each candidate so the application checks the checkpoint itself.
+        let wrong_root = constantinople_primitives::epoch::Checkpoint {
+            root: current.root,
+            ..next
+        };
+        for checkpoint in [Some(next), None, Some(wrong_root), Some(current)] {
+            let mut block = proposed.clone().into_inner();
+            block.header.next_epoch = checkpoint;
+            let block = block.seal(&mut blake3::Blake3::default());
+            assert_eq!(
+                block.digest() == proposed.digest(),
+                checkpoint == Some(next)
+            );
+            let verified = app
+                .verify_child(
+                    (context.child("verify_boundary"), round.clone()),
+                    Arc::new(block),
+                    std::future::ready(Some(parent.clone())),
+                    dbs.new_batches().await,
+                )
+                .await;
+            assert_eq!(verified.is_some(), checkpoint == Some(next));
+        }
     });
 }
 
@@ -432,17 +496,17 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
         for corrupt_ops in [true, false] {
             let mut invalid = proposed.block.clone().into_inner();
             if corrupt_ops {
-                assert_ne!(invalid.state_sync.ops_root, sha256::Digest::EMPTY);
-                invalid.state_sync.ops_root = sha256::Digest::EMPTY;
+                assert_ne!(invalid.state_sync.ops_root, blake3::Digest::EMPTY);
+                invalid.state_sync.ops_root = blake3::Digest::EMPTY;
             } else {
                 assert_ne!(
                     invalid.state_sync.witness.grafted_root,
-                    sha256::Digest::EMPTY
+                    blake3::Digest::EMPTY
                 );
-                invalid.state_sync.witness.grafted_root = sha256::Digest::EMPTY;
+                invalid.state_sync.witness.grafted_root = blake3::Digest::EMPTY;
             }
             assert!(!invalid.verify_state_root());
-            let invalid = invalid.seal(&mut sha256::Sha256::default());
+            let invalid = invalid.seal(&mut blake3::Blake3::default());
             assert_eq!(invalid.digest(), proposed.block.digest());
             assert!(
                 app.verify_child(
@@ -494,7 +558,7 @@ fn verify_rejects_invalid_body() {
             parent: (View::zero(), *parent.seal()),
         };
         let header = unexecuted_child_header(&parent, &consensus_context);
-        let block = Block::<sha256::Digest, _, sha256::Sha256>::new(
+        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
             header,
             vec![
                 transfer(&sender, &recipient, 1),
@@ -502,7 +566,7 @@ fn verify_rejects_invalid_body() {
             ],
             parent.state_sync.clone(),
         )
-        .seal(&mut sha256::Sha256::default());
+        .seal(&mut blake3::Blake3::default());
 
         let result = app
             .verify_child(
@@ -538,7 +602,7 @@ fn replay_rejects_invalid_body() {
 
         // Both transfers spend the sender's nonce 0, so the body cannot settle.
         let header = unexecuted_child_header(&parent, &consensus_context);
-        let block = Block::<sha256::Digest, _, sha256::Sha256>::new(
+        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
             header,
             vec![
                 transfer(&sender, &recipient, 1),
@@ -546,7 +610,7 @@ fn replay_rejects_invalid_body() {
             ],
             parent.state_sync.clone(),
         )
-        .seal(&mut sha256::Sha256::default());
+        .seal(&mut blake3::Blake3::default());
 
         // Replaying the block as finalized must reject it.
         let result = StatefulApplication::process(
@@ -586,12 +650,12 @@ fn replay_rejects_transaction_floor_past_commit() {
         let commit = parent.header.transactions_range.end();
         let mut header = unexecuted_child_header(&parent, &consensus_context);
         header.transactions_range = non_empty_range!(commit + 1, commit + 2);
-        let block = Block::<sha256::Digest, _, sha256::Sha256>::new(
+        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
             header,
             Vec::new(),
             parent.state_sync.clone(),
         )
-        .seal(&mut sha256::Sha256::default());
+        .seal(&mut blake3::Blake3::default());
 
         // Replay must reject the floor as invalid instead of panicking.
         let result = StatefulApplication::process(
@@ -626,12 +690,12 @@ fn verify_rejects_missing_parent() {
             parent: (View::zero(), *parent.seal()),
         };
         let header = unexecuted_child_header(&parent, &consensus_context);
-        let block = Block::<sha256::Digest, _, sha256::Sha256>::new(
+        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
             header,
             vec![transfer(&sender, &recipient, 1)],
             parent.state_sync.clone(),
         )
-        .seal(&mut sha256::Sha256::default());
+        .seal(&mut blake3::Blake3::default());
 
         // Signature verification dispatches before the parent resolves; a
         // parent that never arrives must still reject the block.
@@ -729,7 +793,7 @@ fn propose_drops_inapplicable_and_refills() {
             .operations
             .iter()
             .filter_map(|op| match op {
-                super::TransactionHistoryOperation::<sha256::Sha256>::Append(entry) => Some(*entry),
+                super::TransactionHistoryOperation::<blake3::Blake3>::Append(entry) => Some(*entry),
                 _ => None,
             })
             .collect();
@@ -958,7 +1022,7 @@ fn prepare_restages_on_a_replacement_parent() {
             state_sync,
             body,
         }
-        .seal(&mut sha256::Sha256::default());
+        .seal(&mut blake3::Blake3::default());
         let p2_state = p2.merkleized;
 
         // Each request for view 2 offers the sender's nonce-0 transfer.
@@ -1101,10 +1165,10 @@ fn prepare_waits_without_a_parent() {
 }
 
 fn finalized_range_root<Op: Encode>(
-    range: &super::FinalizedRange<sha256::Digest, Op>,
+    range: &super::FinalizedRange<blake3::Digest, Op>,
     floor: u64,
-) -> sha256::Digest {
-    let hasher = commonware_storage::qmdb::hasher::<sha256::Sha256>();
+) -> blake3::Digest {
+    let hasher = commonware_storage::qmdb::hasher::<blake3::Blake3>();
     let mut memory =
         Mem::<mmr::Family, _>::from_components(Vec::new(), range.start, range.pinned_nodes.clone())
             .expect("captured frontier initializes the prefix");
@@ -1211,7 +1275,7 @@ fn finalized_capture_preserves_both_authenticated_ranges() {
                 );
             }
 
-            dbs.apply(proposed.merkleized).await;
+            Box::pin(dbs.apply(proposed.merkleized)).await;
             parent = proposed.block;
         }
     });
@@ -1233,7 +1297,7 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
         // takes the parent's timestamp.
         let mut parent = parent.into_inner();
         parent.header.timestamp = 10_000;
-        let parent = parent.seal(&mut sha256::Sha256::default());
+        let parent = parent.seal(&mut blake3::Blake3::default());
 
         // Propose an empty child while the local clock is still behind the
         // parent.
@@ -1293,8 +1357,8 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
             "stale block must mirror the empty proposal"
         );
         header.timestamp = parent.header.timestamp - 1;
-        let stale = Block::<sha256::Digest, _, sha256::Sha256>::new(header, Vec::new(), state_sync)
-            .seal(&mut sha256::Sha256::default());
+        let stale = Block::<blake3::Digest, _, blake3::Blake3>::new(header, Vec::new(), state_sync)
+            .seal(&mut blake3::Blake3::default());
         let rejected = app
             .verify_child(
                 (context.child("verify_stale"), consensus_context),
@@ -1309,14 +1373,18 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
 
 #[test]
 fn parent_inactivity_floor_skips_the_parent_commit() {
-    let leader = ed25519::SigningKey::from_seed(7);
-    let recipient = ed25519::SigningKey::from_seed(8);
+    let leader = PrivateKey::from_seed(7);
+    let payer = wallet(7);
+    let recipient = wallet(8);
     let genesis_target = TransactionHistoryTarget {
-        root: sha256::Digest::EMPTY,
-        size: commonware_storage::mmr::Location::new(1),
+        root: blake3::Digest::EMPTY,
+        range: non_empty_range!(
+            commonware_storage::mmr::Location::new(0),
+            commonware_storage::mmr::Location::new(1)
+        ),
     };
-    let mut header = genesis_block::<sha256::Digest, _, sha256::Sha256>(
-        &mut sha256::Sha256::default(),
+    let mut header = genesis_block::<blake3::Digest, _, blake3::Blake3>(
+        &mut blake3::Blake3::default(),
         leader.public_key(),
         0,
         empty_state_target(),
@@ -1327,26 +1395,27 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
     header.transactions_range = non_empty_range!(5, 10);
 
     let to = recipient.public_key();
-    let parent = Block::<sha256::Digest, _, sha256::Sha256>::new(
+    let parent = Block::<blake3::Digest, _, blake3::Blake3>::new(
         header,
         (0..3)
             .map(|nonce| {
                 Transaction::new(
-                    TransactionPublicKey::ed25519(leader.public_key()),
-                    TransactionPublicKey::ed25519(to.clone()),
+                    payer.public_key(),
+                    to.clone(),
                     NonZeroU64::new(nonce + 1).expect("test value should be non-zero"),
                     nonce,
                 )
                 .seal_and_sign(
-                    &leader,
+                    &payer,
                     constantinople_primitives::TRANSACTION_NAMESPACE,
-                    &mut sha256::Sha256::default(),
+                    &mut blake3::Blake3::default(),
                 )
+                .unwrap()
             })
             .collect(),
-        StateSyncProof::initial::<sha256::Sha256>(),
+        StateSyncProof::initial::<blake3::Blake3>(),
     )
-    .seal(&mut sha256::Sha256::default());
+    .seal(&mut blake3::Blake3::default());
 
     assert_eq!(
         parent_transactions_inactivity_floor(&parent),
@@ -1366,28 +1435,25 @@ fn initial_state_sync_proof_matches_native_empty_database() {
         .await;
         let readers = dbs.readers();
         let state = readers.0.read().await;
-        let proof = StateSyncProof::initial::<sha256::Sha256>();
+        let proof = StateSyncProof::initial::<blake3::Blake3>();
         assert_eq!(proof.ops_root, state.ops_root());
-        assert_eq!(
-            proof.witness,
-            state.ops_root_witness().await.expect("native witness")
-        );
-        assert_eq!(proof.root::<sha256::Sha256>(), state.root());
-        assert!(proof.verify::<sha256::Sha256>(&state.root()));
+        assert_eq!(proof.witness, state.ops_root_witness().clone());
+        assert_eq!(proof.root::<blake3::Blake3>(), state.root());
+        assert!(proof.verify::<blake3::Blake3>(&state.root()));
         assert_eq!(state.sync_boundary(), mmr::Location::new(0));
         assert_eq!(state.bounds().end, mmr::Location::new(1));
 
-        let block = genesis_block::<sha256::Digest, _, sha256::Sha256>(
-            &mut sha256::Sha256::default(),
-            ed25519::SigningKey::from_seed(11).public_key(),
+        let block = genesis_block::<blake3::Digest, _, blake3::Blake3>(
+            &mut blake3::Blake3::default(),
+            PrivateKey::from_seed(11).public_key(),
             0,
-            StateSyncTarget::new(
-                state.ops_root(),
-                non_empty_range!(state.sync_boundary(), state.bounds().end),
-            ),
+            StateSyncTarget {
+                root: state.ops_root(),
+                range: non_empty_range!(state.sync_boundary(), state.bounds().end),
+            },
             TransactionHistoryTarget {
-                root: sha256::Digest::EMPTY,
-                size: mmr::Location::new(1),
+                root: blake3::Digest::EMPTY,
+                range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
             },
         );
         assert_eq!(block.header.state_root, state.root());
@@ -1397,14 +1463,17 @@ fn initial_state_sync_proof_matches_native_empty_database() {
 
 #[test]
 fn genesis_block_uses_the_initialized_transaction_target() {
-    let leader = ed25519::SigningKey::from_seed(11).public_key();
+    let leader = PrivateKey::from_seed(11).public_key();
     let target = TransactionHistoryTarget {
-        root: sha256::Sha256::hash(&[b"genesis"]),
-        size: commonware_storage::mmr::Location::new(1),
+        root: blake3::Blake3::hash(&[b"genesis"]),
+        range: non_empty_range!(
+            commonware_storage::mmr::Location::new(0),
+            commonware_storage::mmr::Location::new(1)
+        ),
     };
 
-    let block = genesis_block::<sha256::Digest, _, sha256::Sha256>(
-        &mut sha256::Sha256::default(),
+    let block = genesis_block::<blake3::Digest, _, blake3::Blake3>(
+        &mut blake3::Blake3::default(),
         leader,
         0,
         empty_state_target(),
@@ -1416,7 +1485,7 @@ fn genesis_block_uses_the_initialized_transaction_target() {
 }
 
 /// Digests of a sealed block's body transactions.
-fn body_digests(block: &TestBlock) -> Vec<sha256::Digest> {
+fn body_digests(block: &TestBlock) -> Vec<blake3::Digest> {
     block
         .body
         .iter()
@@ -1448,23 +1517,22 @@ impl Clone for DelayedSource {
     }
 }
 
-impl
-    constantinople_mempool::TransactionSource<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>
+impl constantinople_mempool::TransactionSource<blake3::Digest, Identity, blake3::Blake3>
     for DelayedSource
 {
     async fn propose(
         &mut self,
-        parent: &Header<sha256::Digest, sha256::Digest, ed25519::VerifyingKey>,
+        parent: &Header<blake3::Digest, blake3::Digest, Identity>,
         round: Round,
         filled: usize,
-    ) -> Vec<constantinople_primitives::LazySignedTransaction<sha256::Sha256>> {
+    ) -> Vec<constantinople_primitives::LazySignedTransaction<blake3::Blake3>> {
         self.context.sleep(self.delay).await;
         self.inner.propose(parent, round, filled).await
     }
 }
 
 impl commonware_consensus::Reporter for DelayedSource {
-    type Activity = commonware_consensus::marshal::Update<TestBlock>;
+    type Activity = commonware_consensus::simplex::marshal::Update<TestBlock>;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
         self.inner.report(activity)
@@ -1489,19 +1557,18 @@ fn build_timeout_bounds_refill_rounds() {
         };
         let mut app: Application<
             deterministic::Context,
-            sha256::Sha256,
-            sha256::Digest,
-            threshold::Scheme<ed25519::VerifyingKey, MinSig>,
-            ed25519::VerifyingKey,
+            blake3::Blake3,
+            blake3::Digest,
+            constantinople_primitives::epoch::VoteScheme,
+            Identity,
             DelayedSource,
             Sequential,
         > = Application::new(
             context.child("deadline_app"),
             Sequential,
             harness.leader.public_key(),
-            sha256::Digest::EMPTY,
+            blake3::Digest::EMPTY,
             TEST_TX_NS,
-            PublicKeyCache::new(context.child("deadline_pkc"), NZUsize!(64)),
             harness.state_target.clone(),
             harness.transaction_target.clone(),
         );

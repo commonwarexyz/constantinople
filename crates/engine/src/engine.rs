@@ -1,52 +1,38 @@
-//! Fixed-epoch engine assembly.
-//!
-//! The engine keeps the consensus stack deliberately small:
-//!
-//! - `constantinople-application` owns execution
-//! - `commonware-glue::stateful` owns QMDB lifecycle and startup sync
-//! - erasure-coded marshal owns finalized block availability
-//! - one simplex engine runs forever in epoch zero
-//!
-//! There is no DKG actor and no epoch orchestrator. The validator set and
-//! threshold scheme are fixed at startup from the supplied threshold output and
-//! optional local share.
+//! Marshal and the databases span epochs. Each Simplex instance owns one voting
+//! tree and its durable journal.
 
 use crate::{
     application::{EngineApplication, EngineReporter},
     block::ApplicationBlock,
+    epochs::{Boundary, Epochs},
     shard_filter::ShardFilter,
     types::*,
 };
 use commonware_coding::Config as CodingConfig;
 use commonware_consensus::{
     Reporter, Reporters,
-    marshal::{
-        self, Update,
-        coding::{Marshaled, MarshaledConfig, shards, types::coding_config_for_participants},
-        core::Actor as MarshalActor,
-        resolver::p2p as marshal_resolver,
-    },
     simplex::{
         self,
         config::{Floor as SimplexFloor, ForwardPolicy, SkipBudget, SkipPolicy},
         elector::{Config as Elector, Elector as _},
+        marshal::{
+            self, Update,
+            coding::{Marshaled, MarshaledConfig, shards, types::coding_config_for_participants},
+            core::Actor as MarshalActor,
+            resolver::p2p as marshal_resolver,
+        },
     },
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
-    Committable, Digest, Digested, Hasher, PublicKey, Signer,
-    bls12381::{
-        dkg::feldman_desmedt::Output,
-        primitives::{group, variant::Variant},
-    },
-    certificate::{ConstantProvider, Verifier},
+    Committable, Digest, Digested, Hasher, PublicKey, Signer, certificate::Provider,
 };
 use commonware_glue::stateful::{
     Config as StatefulConfig, PruneConfig, Stateful, SyncPlan,
     db::{ManagedDb, SyncEngineConfig, p2p as qmdb_resolver},
 };
 use commonware_macros::boxed;
-use commonware_p2p::{Blocker, Manager, Receiver, Sender};
+use commonware_p2p::{Blocker, Provider as PeerProvider, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Clock, ContextCell, Handle, Metrics, Network, Spawner, Storage,
@@ -55,20 +41,25 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{prunable, prunable::Archive as PrunableArchive},
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::full::Config as MmrConfig,
     mmr,
-    qmdb::{current::FixedConfig, keyless::fixed as keyless_fixed},
+    qmdb::{current::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
-use commonware_utils::{NZDuration, NZU64, NZUsize, non_empty_range, union};
+use commonware_utils::{NZDuration, NZU64, NZUsize, non_empty_range};
 use constantinople_application::consensus::{
     Application, StateSyncTarget, TransactionHistoryTarget,
 };
 use constantinople_mempool::TransactionSource;
-use constantinople_primitives::{BlockCfg, PublicKeyCache};
+use constantinople_primitives::{
+    BlockCfg,
+    epoch::{EPOCH_LENGTH, EpochConfig, Schedule, VoteScheme},
+};
 use futures::future::try_join_all;
 use rand::CryptoRng;
 use std::{
@@ -78,10 +69,6 @@ use std::{
 };
 use tracing::{error, info, warn};
 
-/// The fixed threshold scheme used by simplex and marshal.
-pub type ThresholdScheme<P, V> = simplex::scheme::bls12381_threshold::standard::Scheme<P, V>;
-
-const FIXED_EPOCH_LENGTH: NonZero<u64> = NZU64!(u64::MAX);
 const MAILBOX_SIZE: NonZero<usize> = NZUsize!(1024);
 const ACTIVITY_TIMEOUT: ViewDelta = ViewDelta::new(256);
 const FREEZER_VALUE_COMPRESSION: Option<u8> = None;
@@ -136,8 +123,8 @@ pub const CHANNELS: [u64; 8] = [
 pub struct Channels<P, S, R>
 where
     P: PublicKey,
-    S: Sender<PublicKey = P>,
-    R: Receiver<PublicKey = P>,
+    S: Sender<Name = P>,
+    R: Receiver<Name = P>,
 {
     pub votes: (S, R),
     pub certificates: (S, R),
@@ -162,9 +149,9 @@ pub enum StartupMode {
 pub struct Config<C, M, B, V, St, I, H, O>
 where
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey>,
-    B: Blocker<PublicKey = C::PublicKey>,
-    V: Variant,
+    M: PeerProvider<Name = C::PublicKey>,
+    B: Blocker<Name = C::PublicKey>,
+    V: EpochConfig,
     St: Strategy,
     H: Hasher,
     O: Reporter<Activity = EngineActivity<C::PublicKey, V, H>>,
@@ -172,13 +159,10 @@ where
     pub signer: C,
     pub manager: M,
     pub blocker: B,
-    pub namespace: Vec<u8>,
-    pub output: Output<V, C::PublicKey>,
-    pub share: Option<group::Share>,
+    pub schedule: Schedule<C::PublicKey, V>,
     pub input: I,
     pub partition_prefix: String,
     pub strategy: St,
-    pub public_key_cache: PublicKeyCache,
     pub startup: StartupMode,
     /// Whether requested or interrupted peer state sync may skip local execution.
     pub allow_state_sync: bool,
@@ -219,11 +203,11 @@ pub struct Engine<E, C, M, B, H, V, L, St, I, O>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey>,
-    B: Blocker<PublicKey = C::PublicKey>,
+    M: PeerProvider<Name = C::PublicKey>,
+    B: Blocker<Name = C::PublicKey>,
     H: Hasher,
-    V: Variant,
-    L: Elector<ThresholdScheme<C::PublicKey, V>> + Default,
+    V: EpochConfig,
+    L: Elector<VoteScheme<C::PublicKey, V>> + Default,
     St: Strategy,
     I: TransactionSource<EngineCommitment<H, C::PublicKey>, C::PublicKey, H> + Clone + Sync,
     O: Reporter<Activity = EngineActivity<C::PublicKey, V, H>>,
@@ -258,18 +242,30 @@ where
     startup_sync_floor: Option<EngineFinalization<C::PublicKey, V, H>>,
     #[cfg(all(test, feature = "test-utils"))]
     genesis_commitment: EngineCommitment<H, C::PublicKey>,
-    simplex: SimplexEngine<E, B, H, C::PublicKey, V, L, St, I, O>,
+    epochs: Epochs<E, H, C::PublicKey, V>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "Simplex shares the engine type parameters"
+    )]
+    simplex: Box<
+        dyn Fn(
+                E,
+                Epoch,
+                SimplexFloor<VoteScheme<C::PublicKey, V>, EngineCommitment<H, C::PublicKey>>,
+            ) -> SimplexEngine<E, B, H, C::PublicKey, V, L, St, I, O>
+            + Send,
+    >,
 }
 
 impl<E, C, M, B, H, V, L, St, I, O> Engine<E, C, M, B, H, V, L, St, I, O>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
     C: Signer,
-    M: Manager<PublicKey = C::PublicKey>,
-    B: Blocker<PublicKey = C::PublicKey>,
+    M: PeerProvider<Name = C::PublicKey>,
+    B: Blocker<Name = C::PublicKey>,
     H: Hasher,
-    V: Variant,
-    L: Elector<ThresholdScheme<C::PublicKey, V>> + Default,
+    V: EpochConfig,
+    L: Elector<VoteScheme<C::PublicKey, V>> + Default,
     St: Strategy,
     I: TransactionSource<EngineCommitment<H, C::PublicKey>, C::PublicKey, H> + Clone + Sync,
     O: Reporter<Activity = EngineActivity<C::PublicKey, V, H>>,
@@ -282,7 +278,12 @@ where
 
     /// Returns a handle for reading finalization certificates stored by marshal.
     pub fn finalization_reader(&self) -> FinalizationReader<H, C::PublicKey, V> {
-        FinalizationReader::new(self.marshal_mailbox.clone())
+        FinalizationReader::new(self.marshal_mailbox.clone(), self.epochs.schedule.clone())
+    }
+
+    #[cfg(all(test, feature = "test-utils"))]
+    pub(crate) const fn startup_epoch(&self) -> Epoch {
+        self.epochs.epoch
     }
 
     #[cfg(all(test, feature = "test-utils"))]
@@ -324,12 +325,8 @@ where
     pub async fn new(context: E, config: Config<C, M, B, V, St, I, H, O>) -> Self {
         let state_page_cache = page_cache("state", config.state_page_cache_bytes);
         let history_page_cache = page_cache("history", config.history_page_cache_bytes);
-        let consensus_namespace = union(&config.namespace, b"_CONSENSUS");
-        let epocher = FixedEpocher::new(FIXED_EPOCH_LENGTH);
-        let scheme =
-            threshold_scheme::<C, V>(&consensus_namespace, &config.output, config.share.clone());
-        let provider =
-            ConstantProvider::<ThresholdScheme<C::PublicKey, V>, Epoch>::new(scheme.clone());
+        let epocher = FixedEpocher::new(NZU64!(EPOCH_LENGTH));
+        let provider = config.schedule;
 
         let (state_resolver, state_sync_resolver) =
             StateResolverActor::<_, C::PublicKey, _, _, H, St>::new(
@@ -338,6 +335,7 @@ where
                     peer_provider: config.manager.clone(),
                     blocker: config.blocker.clone(),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: MAILBOX_SIZE,
                     me: Some(config.signer.public_key()),
                     fetch_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
@@ -354,6 +352,7 @@ where
                     peer_provider: config.manager.clone(),
                     blocker: config.blocker.clone(),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: MAILBOX_SIZE,
                     me: Some(config.signer.public_key()),
                     fetch_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
@@ -363,7 +362,7 @@ where
                     max_serve_ops: NZU64!(4096),
                 },
             );
-        let n_participants = u16::try_from(config.output.players().len())
+        let n_participants = u16::try_from(provider.participants().len())
             .expect("participant count must fit in u16");
         let coding_config = coding_config_for_participants(n_participants);
         let genesis_parent = EngineCommitment::<H, C::PublicKey>::from((
@@ -380,6 +379,7 @@ where
                 &history_page_cache,
                 &config.partition_prefix,
                 prunable_items_per_section,
+                provider.participants().len(),
             ),
             init_finalized_blocks_archive::<E, H, C::PublicKey>(
                 &context,
@@ -397,9 +397,10 @@ where
         let stateful_partition_prefix = format!("{}_stateful", config.partition_prefix);
         let stateful_startup_context = context.child("stateful_startup");
         let mut startup_plan =
-            SyncPlan::<E, ThresholdScheme<C::PublicKey, V>, EngineVariant<H, C::PublicKey>>::init(
+            SyncPlan::<E, VoteScheme<C::PublicKey, V>, EngineVariant<H, C::PublicKey>>::init(
                 stateful_startup_context,
                 stateful_partition_prefix.clone(),
+                provider.certificate_codec_config_unbounded(),
             )
             .await;
 
@@ -442,13 +443,15 @@ where
 
         #[cfg(all(test, feature = "test-utils"))]
         let startup_sync_floor = startup_plan.floor().cloned();
-        // Simplex adopts the peer floor only for state sync. Otherwise it independently replays
-        // its journal from canonical genesis while marshal restores application progress.
         let genesis_commitment = coded_genesis.commitment();
-        let simplex_floor = startup_plan.floor().map_or_else(
-            || SimplexFloor::Genesis(genesis_commitment),
-            |finalization| SimplexFloor::Finalized(finalization.clone()),
-        );
+        let epochs = Epochs::recover(
+            context.child("epochs"),
+            &config.partition_prefix,
+            provider.clone(),
+            genesis_commitment,
+            startup_plan.floor(),
+        )
+        .await;
         let marshal_start = startup_plan.marshal_start(coded_genesis);
 
         let (marshal, marshal_mailbox, marshal_floor) = MarshalActor::init(
@@ -485,7 +488,7 @@ where
         let elector = L::default();
         let optimistic_views = elector
             .clone()
-            .build(config.output.players())
+            .build(provider.participants())
             .terms()
             .optimistic_views()
             .get();
@@ -500,7 +503,7 @@ where
         let (shards, shard_mailbox) = shards::Engine::new(
             context.child("shards"),
             shards::Config {
-                scheme_provider: provider.clone(),
+                verifier_provider: provider.clone(),
                 blocker: config.blocker.clone(),
                 block_codec_config: config.block_codec.clone(),
                 strategy: config.strategy.clone(),
@@ -517,10 +520,10 @@ where
                 config.genesis_leader.clone(),
                 genesis_parent,
                 config.transaction_namespace,
-                config.public_key_cache,
                 application_state_target,
                 application_transactions_target,
-            ),
+            )
+            .with_checkpoints(provider.checkpoints()),
             config.finalized_hook,
             config.finalized_transactions_hook,
         );
@@ -553,7 +556,7 @@ where
                 application: stateful_mailbox.clone(),
                 marshal: marshal_mailbox.clone(),
                 shards: shard_mailbox.clone(),
-                scheme_provider: provider,
+                verifier_provider: provider.clone(),
                 strategy: config.strategy.clone(),
                 epocher,
             },
@@ -566,37 +569,45 @@ where
 
         // Retain votes for late equivocation reports. The upstream wall-clock skip policy
         // avoids waiting on silent leaders while a quorum remains active.
-        let simplex = simplex::Engine::new(
-            context.child("simplex"),
-            simplex::Config {
-                scheme,
-                elector,
-                blocker: config.blocker.clone(),
-                automaton: application.clone(),
-                relay: application,
-                reporter: simplex_reporter,
-                track_historical_votes: true,
-                strategy: config.strategy.clone(),
-                partition: format!("{}_simplex", config.partition_prefix),
-                mailbox_size: MAILBOX_SIZE,
-                epoch: Epoch::zero(),
-                floor: simplex_floor,
-                replay_buffer: NZUsize!(1024 * 1024),
-                write_buffer: NZUsize!(1024 * 1024),
-                page_cache: history_page_cache,
-                leader_timeout: Duration::from_secs(4),
-                certification_timeout: Duration::from_secs(8),
-                timeout_retry: Duration::from_secs(10),
-                fetch_timeout: NZDuration!(Duration::from_secs(4)),
-                fetch_retry_delay: Duration::from_secs(4),
-                view_retention: ACTIVITY_TIMEOUT,
-                skip: SkipPolicy::Enabled {
-                    timeout: Duration::from_secs(11),
-                    budget: SkipBudget::Participants,
+        let blocker = config.blocker.clone();
+        let simplex = Box::new(move |context: E, epoch: Epoch, floor| {
+            simplex::Engine::new(
+                context,
+                simplex::Config {
+                    scheme: provider
+                        .verifier(epoch)
+                        .expect("missing voting tree")
+                        .as_ref()
+                        .clone(),
+                    elector: elector.clone(),
+                    blocker: blocker.clone(),
+                    automaton: application.clone(),
+                    relay: application.clone(),
+                    reporter: simplex_reporter.clone(),
+                    track_historical_votes: true,
+                    strategy: config.strategy.clone(),
+                    partition: format!("{}_simplex_{epoch}", config.partition_prefix),
+                    mailbox_size: MAILBOX_SIZE,
+                    epoch,
+                    floor,
+                    views_per_section: NZU64!(64),
+                    replay_buffer: NZUsize!(1024 * 1024),
+                    write_buffer: NZUsize!(1024 * 1024),
+                    page_cache: history_page_cache.clone(),
+                    leader_timeout: NZDuration!(Duration::from_secs(4)),
+                    certification_timeout: Duration::from_secs(8),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
+                    fetch_timeout: NZDuration!(Duration::from_secs(4)),
+                    fetch_retry_delay: Duration::from_secs(4),
+                    view_retention: ACTIVITY_TIMEOUT,
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(11),
+                        budget: SkipBudget::Participants,
+                    },
+                    forward: ForwardPolicy::Disabled,
                 },
-                forward: ForwardPolicy::Disabled,
-            },
-        );
+            )
+        });
 
         Self {
             context: ContextCell::new(context),
@@ -617,6 +628,7 @@ where
             startup_sync_floor,
             #[cfg(all(test, feature = "test-utils"))]
             genesis_commitment,
+            epochs,
             simplex,
         }
     }
@@ -628,8 +640,8 @@ where
         reporter: Option<Rep>,
     ) -> Handle<()>
     where
-        Sx: Sender<PublicKey = C::PublicKey> + Send + 'static,
-        Rx: Receiver<PublicKey = C::PublicKey> + Send + 'static,
+        Sx: Sender<Name = C::PublicKey> + Send + 'static,
+        Rx: Receiver<Name = C::PublicKey> + Send + 'static,
         Rep: Reporter<Activity = Update<ApplicationBlock<H, C::PublicKey>>>,
     {
         spawn_cell!(self.context, self.run(channels, reporter))
@@ -637,15 +649,15 @@ where
 
     async fn run<Sx, Rx, Rep>(self, channels: Channels<C::PublicKey, Sx, Rx>, reporter: Option<Rep>)
     where
-        Sx: Sender<PublicKey = C::PublicKey>,
-        Rx: Receiver<PublicKey = C::PublicKey>,
+        Sx: Sender<Name = C::PublicKey>,
+        Rx: Receiver<Name = C::PublicKey>,
         Rep: Reporter<Activity = Update<ApplicationBlock<H, C::PublicKey>>>,
     {
         let resolver_context = self.context.into_present();
         let marshal_resolver = marshal_resolver::init(
             resolver_context,
             marshal_resolver::Config {
-                public_key: self.signer.public_key(),
+                name: self.signer.public_key(),
                 peer_provider: self.manager.clone(),
                 blocker: self.blocker.clone(),
                 mailbox_size: MAILBOX_SIZE,
@@ -670,12 +682,21 @@ where
         let reporter = reporter.map(EngineReporter::new);
         let reporters: EngineMarshalReporters<E, H, C::PublicKey, V, I, St, Rep> =
             EngineMarshalReporters::from((self.stateful_mailbox, reporter));
+        let (boundary, deliveries) = Boundary::channel();
+        let reporters = Reporters::from((reporters, boundary));
         let marshal_handle = self
             .marshal
             .start(reporters, self.shard_mailbox, marshal_resolver);
-        let simplex_handle =
-            self.simplex
-                .start(channels.votes, channels.certificates, channels.resolver);
+        let simplex_handle = self.epochs.start(
+            self.marshal_mailbox,
+            deliveries,
+            channels.votes,
+            channels.certificates,
+            channels.resolver,
+            move |context, epoch, floor, votes, certificates, resolver| {
+                (self.simplex)(context, epoch, floor).start(votes, certificates, resolver)
+            },
+        );
 
         if let Err(error) = try_join_all(vec![
             state_resolver_handle,
@@ -691,25 +712,6 @@ where
         } else {
             warn!("engine stopped");
         }
-    }
-}
-
-fn threshold_scheme<C, V>(
-    namespace: &[u8],
-    output: &Output<V, C::PublicKey>,
-    share: Option<group::Share>,
-) -> ThresholdScheme<C::PublicKey, V>
-where
-    C: Signer,
-    V: Variant,
-{
-    let participants = output.players().clone();
-    match share {
-        Some(share) => {
-            ThresholdScheme::signer(namespace, participants, output.public().clone(), share)
-                .expect("share must belong to the configured threshold output")
-        }
-        None => ThresholdScheme::verifier(namespace, participants, output.public().clone()),
     }
 }
 
@@ -735,16 +737,19 @@ where
     P: PublicKey,
 {
     (
-        StateSyncTarget::new(
-            block.state_sync.ops_root,
-            non_empty_range!(
+        StateSyncTarget {
+            root: block.state_sync.ops_root,
+            range: non_empty_range!(
                 mmr::Location::new(block.header.state_range.start()),
                 mmr::Location::new(block.header.state_range.end())
             ),
-        ),
+        },
         TransactionHistoryTarget {
             root: block.header.transactions_root,
-            size: mmr::Location::new(block.header.transactions_range.end()),
+            range: non_empty_range!(
+                mmr::Location::new(block.header.transactions_range.end() - 1),
+                mmr::Location::new(block.header.transactions_range.end())
+            ),
         },
     )
 }
@@ -754,12 +759,13 @@ async fn init_finalizations_archive<E, H, P, V>(
     page_cache: &CacheRef,
     partition_prefix: &str,
     items_per_section: NonZero<u64>,
+    participants: usize,
 ) -> PrunableArchive<EightCap, E, H::Digest, EngineFinalization<P, V, H>>
 where
     E: Spawner + Metrics + CryptoRng + Clock + Storage + Network,
     H: Hasher,
     P: PublicKey,
-    V: Variant,
+    V: EpochConfig,
 {
     let start = Instant::now();
     let archive = prunable::Archive::init(
@@ -772,7 +778,7 @@ where
             value_partition: format!("{partition_prefix}-finalizations-by-height-value"),
             compression: FREEZER_VALUE_COMPRESSION,
             items_per_section,
-            codec_config: ThresholdScheme::<P, V>::certificate_codec_config_unbounded(),
+            codec_config: participants,
             replay_buffer: REPLAY_BUFFER,
             key_write_buffer: WRITE_BUFFER,
             value_write_buffer: WRITE_BUFFER,
@@ -828,16 +834,13 @@ where
     T: Strategy,
 {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: format!("{partition_prefix}-state-journal"),
-            metadata_partition: format!("{partition_prefix}-state-metadata"),
-            items_per_blob: ITEMS_PER_BLOB,
-            write_buffer: DB_WRITE_BUFFER,
+        merkle: MerkleConfig {
+            partition: format!("{partition_prefix}-state-metadata"),
+            resident_height: ResidentHeight::default(),
             replay_buffer: REPLAY_BUFFER,
             strategy,
-            page_cache: page_cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: format!("{partition_prefix}-state-log"),
             items_per_blob: ITEMS_PER_BLOB,
             page_cache: page_cache.clone(),
@@ -847,7 +850,7 @@ where
         translator: EightCap,
         init_cache: Some(STATE_INIT_CACHE_SIZE),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
         grafted_metadata_partition: format!("{partition_prefix}-state-grafted-metadata"),
     }
 }
@@ -871,7 +874,6 @@ where
             write_buffer: DB_WRITE_BUFFER,
             replay_buffer: REPLAY_BUFFER,
         },
-        commit_codec_config: (),
     }
 }
 
@@ -881,17 +883,16 @@ mod unit_tests {
     use commonware_codec::{Decode, Encode, EncodeSize};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_consensus::{
-        marshal::coding::types::Shard,
-        simplex::types::Context,
+        simplex::{marshal::coding::types::Shard, types::Context},
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::{Digest, Digestible, Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::{Digest, Digestible, Signer, blake3};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{NZU16, non_empty_range};
     use constantinople_primitives::{
-        Block, Header, Sealable, Transaction, TransactionPublicKey,
+        Block, Header, Sealable, Transaction,
+        epoch::{Identity, PrivateKey},
         proposal::{MAXIMUM_BLOCK_SIZE, MAXIMUM_MESSAGE_SIZE, max_transaction_bytes},
     };
     use futures::FutureExt;
@@ -901,15 +902,15 @@ mod unit_tests {
     #[test]
     fn engine_block_preserves_inner_wire_encoding() {
         let mut rng = StdRng::from_seed([17u8; 32]);
-        let signer = ed25519::SigningKey::random(&mut rng);
+        let signer = PrivateKey::random(&mut rng);
         let coding_config = CodingConfig {
             minimum_shards: NZU16!(2),
             extra_shards: NZU16!(2),
         };
-        let parent = EngineCommitment::<sha256::Sha256, ed25519::VerifyingKey>::from((
-            sha256::Digest::EMPTY,
-            sha256::Digest::EMPTY,
-            sha256::Digest::EMPTY,
+        let parent = EngineCommitment::<blake3::Blake3, Identity>::from((
+            blake3::Digest::EMPTY,
+            blake3::Digest::EMPTY,
+            blake3::Digest::EMPTY,
             coding_config,
         ));
         let header = constantinople_primitives::Header {
@@ -918,27 +919,28 @@ mod unit_tests {
                 leader: signer.public_key(),
                 parent: (View::zero(), parent),
             },
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
-            state_root: constantinople_primitives::StateSyncProof::initial::<sha256::Sha256>()
-                .root::<sha256::Sha256>(),
+            state_root: constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>()
+                .root::<blake3::Blake3>(),
             state_range: non_empty_range!(0, 1),
-            transactions_root: sha256::Digest::EMPTY,
+            transactions_root: blake3::Digest::EMPTY,
+            next_epoch: None,
             transactions_range: non_empty_range!(0, 1),
         };
         let inner = Block::new(
             header,
             Vec::new(),
-            constantinople_primitives::StateSyncProof::initial::<sha256::Sha256>(),
+            constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>(),
         )
-        .seal(&mut sha256::Sha256::default());
+        .seal(&mut blake3::Blake3::default());
         let encoded = inner.encode();
-        let block: EngineBlock<sha256::Sha256, ed25519::VerifyingKey> = inner.into();
+        let block: EngineBlock<blake3::Blake3, Identity> = inner.into();
 
         assert_eq!(block.encode(), encoded);
         assert_eq!(
-            EngineBlock::<sha256::Sha256, ed25519::VerifyingKey>::decode_cfg(
+            EngineBlock::<blake3::Blake3, Identity>::decode_cfg(
                 encoded.clone(),
                 &BlockCfg::default(),
             )
@@ -950,9 +952,9 @@ mod unit_tests {
 
     #[test]
     fn shard_limit_accepts_maximum_proposals() {
-        let signer = ed25519::SigningKey::from_seed(13);
-        let public_key = TransactionPublicKey::ed25519(signer.public_key());
-        let transaction = Transaction::<sha256::Digest>::new(
+        let signer = constantinople_primitives::fixtures::wallet(13);
+        let public_key = signer.public_key();
+        let transaction = Transaction::<blake3::Digest>::new(
             public_key.clone(),
             public_key,
             NonZeroU64::new(1).unwrap(),
@@ -961,34 +963,36 @@ mod unit_tests {
         .seal_and_sign(
             &signer,
             constantinople_primitives::TRANSACTION_NAMESPACE,
-            &mut sha256::Sha256::default(),
-        );
+            &mut blake3::Blake3::default(),
+        )
+        .unwrap();
         let proposal_bytes = max_transaction_bytes(MAXIMUM_BLOCK_SIZE).unwrap();
         let transaction_count = proposal_bytes / transaction.encode_size();
         let header = Header {
             context: Context {
                 round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
-                leader: signer.public_key(),
+                leader: PrivateKey::from_seed(13).public_key(),
                 parent: (
                     View::new(u64::MAX),
-                    EngineCommitment::<sha256::Sha256, ed25519::VerifyingKey>::default(),
+                    EngineCommitment::<blake3::Blake3, Identity>::default(),
                 ),
             },
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: u64::MAX,
             timestamp: u64::MAX,
-            state_root: constantinople_primitives::StateSyncProof::initial::<sha256::Sha256>()
-                .root::<sha256::Sha256>(),
+            state_root: constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>()
+                .root::<blake3::Blake3>(),
             state_range: non_empty_range!(u64::MAX - 1, u64::MAX),
-            transactions_root: sha256::Digest::EMPTY,
+            transactions_root: blake3::Digest::EMPTY,
+            next_epoch: None,
             transactions_range: non_empty_range!(u64::MAX - 1, u64::MAX),
         };
-        let block: EngineBlock<sha256::Sha256, ed25519::VerifyingKey> = Block::new(
+        let block: EngineBlock<blake3::Blake3, Identity> = Block::new(
             header,
             vec![transaction; transaction_count],
-            constantinople_primitives::StateSyncProof::initial::<sha256::Sha256>(),
+            constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>(),
         )
-        .seal(&mut sha256::Sha256::default())
+        .seal(&mut blake3::Blake3::default())
         .into();
         assert!(block.encode_size() <= MAXIMUM_BLOCK_SIZE);
 
@@ -996,9 +1000,9 @@ mod unit_tests {
         // proposal leaves grows with the block size.
         assert!(MAXIMUM_BLOCK_SIZE - block.encode_size() < MAXIMUM_BLOCK_SIZE / 4096);
         type TestShard = Shard<
-            EngineBlock<sha256::Sha256, ed25519::VerifyingKey>,
-            ReedSolomon<sha256::Sha256>,
-            sha256::Sha256,
+            EngineBlock<blake3::Blake3, Identity>,
+            ReedSolomon<blake3::Blake3>,
+            blake3::Blake3,
         >;
         for validators in [4, 7, 50] {
             let coding_config = coding_config_for_participants(validators);

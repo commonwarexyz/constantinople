@@ -61,6 +61,7 @@ pub struct TransferAccount(pub Account);
 
 impl transfers::Account for TransferAccount {
     /// A sender consumes its nonce; a recipient only advances its history count.
+    type Amount = u64;
     type Effect = Option<u64>;
 
     fn balance(&self) -> u64 {
@@ -89,7 +90,7 @@ impl Transfer for PreparedTransfer {
 
     /// Each distinct participant advances its history count. The sender also consumes its nonce.
     /// A self-transfer credits its sender without applying a second effect.
-    fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<Option<u64>>)> {
+    fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<TransferAccount>)> {
         let credit = Change::credit(self.value);
         let credit = if self.sender == self.recipient {
             credit

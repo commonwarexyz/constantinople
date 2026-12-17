@@ -3,7 +3,7 @@
 use super::actor::{IngestStatus, StoredBatchStatus, TxStatus};
 use crate::TransactionSource;
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal::Update, types::Round};
+use commonware_consensus::{Reporter, simplex::marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_utils::channel::fallible::AsyncFallibleExt;
 use constantinople_primitives::{Header, LazySignedTransaction, SealedBlock, VerifiedTransaction};

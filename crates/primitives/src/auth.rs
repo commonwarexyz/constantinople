@@ -1,110 +1,74 @@
-//! Transaction account keys and signatures.
+//! WOTS+C transfers. A sender commits to a tree of one-time public keys.
+//!
+//! The signing slot is independent of the payment nonce. Dropping a request burns a
+//! key without creating a gap in the account's nonce window.
+//!
+//! ```text
+//!   (label, slot, signature, transfer digest) -> one-time key
+//!   (label, one-time key) + path at slot     -> account root
+//! ```
 
-use crate::{PublicKeyCache, SignedTransaction};
+use crate::SignedTransaction;
 use bytes::BufMut;
-use commonware_codec::{Buf, Copying, EncodeSize, Error, FixedSize, Read, ReadExt as _, Write};
-use commonware_cryptography::{
-    BatchEntry, BatchVerifier, Hasher, secp256r1::standard as secp256r1, sha256,
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, ReadRangeExt, Write};
+use commonware_cryptography::{Blake3, Hasher, Secret, blake3::Digest};
+use commonware_cryptography_wots_c::{Label, PreparedKey, Signature, WotsCBlake3W16};
 use commonware_parallel::Strategy;
+use commonware_storage::{
+    merkle::{Location, Proof, mem::Mem, mmr},
+    qmdb,
+};
 use commonware_utils::{Array, Span};
 use core::{
-    fmt::{Debug, Display},
-    hash::Hash,
+    fmt,
     ops::Deref,
+    sync::atomic::{AtomicU32, Ordering},
 };
-use p256::ecdsa::{Signature as P256Signature, VerifyingKey, signature::Verifier as _};
-use rand::CryptoRng;
 
-pub(crate) const ED25519_SCHEME: u8 = 0;
-pub(crate) const SECP256R1_SCHEME: u8 = 1;
-const KEY_BYTES: usize = secp256r1::PublicKey::SIZE;
-const SIGNATURE_BYTES: usize = ed25519::Signature::SIZE;
-const ED25519_SIGNATURE_BYTES: usize = 1 + SIGNATURE_BYTES;
-const WEBAUTHN_AUTHENTICATOR_DATA_BYTES: usize = 256;
-const WEBAUTHN_CLIENT_DATA_JSON_BYTES: usize = 512;
-const WEBAUTHN_USER_VERIFIED_FLAG: u8 = 0x04;
+const SCHEME: u8 = 2;
+const MAX_HEIGHT: u8 = 24;
+type Key = PreparedKey<WotsCBlake3W16>;
+type OneTimeSignature = Signature<WotsCBlake3W16>;
 
-/// A transaction account public key.
-///
-/// The first byte is the signature scheme. The remaining bytes hold the
-/// scheme's compressed public key bytes. Ed25519 keys are padded with
-/// one trailing zero byte to keep this type compatible with Commonware's
-/// fixed-size public-key traits.
-///
-/// Decoding is intentionally cheap: it validates only the scheme byte and (for
-/// Ed25519) the trailing padding. Point decompression is deferred to signature
-/// verification. Ed25519 batch verification decompresses each distinct key
-/// once per batch, and secp256r1 keys are served from a shared
-/// [`PublicKeyCache`] so a recurring sender's key is decompressed at most once
-/// while it stays cached. A key that is not a curve point fails verification.
+/// Scheme byte followed by the BLAKE3 MMR root of the wallet.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum TransactionPublicKey {
-    /// Commonware Ed25519.
-    Ed25519 {
-        /// Fixed transaction encoding.
-        encoded: [u8; Self::SIZE],
-    },
-    /// Commonware secp256r1 standard.
-    Secp256r1 {
-        /// Fixed transaction encoding.
-        encoded: [u8; Self::SIZE],
-    },
-}
+pub struct TransactionPublicKey([u8; 33]);
 
 impl TransactionPublicKey {
-    /// Creates an Ed25519 transaction public key.
-    pub fn ed25519(key: ed25519::VerifyingKey) -> Self {
-        let mut encoded = [0; Self::SIZE];
-        encoded[0] = ED25519_SCHEME;
-        encoded[1..1 + ed25519::VerifyingKey::SIZE].copy_from_slice(key.as_ref());
-        Self::Ed25519 { encoded }
+    pub fn from_root(root: Digest) -> Self {
+        let mut bytes = [SCHEME; Self::SIZE];
+        bytes[1..].copy_from_slice(root.as_ref());
+        Self(bytes)
     }
 
-    /// Creates a secp256r1 transaction public key.
-    pub fn secp256r1(key: secp256r1::PublicKey) -> Self {
-        let mut encoded = [0; Self::SIZE];
-        encoded[0] = SECP256R1_SCHEME;
-        encoded[1..].copy_from_slice(key.as_ref());
-        Self::Secp256r1 { encoded }
+    pub fn root(&self) -> Digest {
+        Digest(self.0[1..].try_into().expect("fixed-width root"))
     }
 }
 
 impl Write for TransactionPublicKey {
     fn write(&self, buf: &mut impl BufMut) {
-        buf.put_slice(self.as_ref());
+        buf.put_slice(&self.0);
     }
 }
 
 impl Read for TransactionPublicKey {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
-        if buf.remaining() < Self::SIZE {
-            return Err(Error::EndOfBuffer);
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let bytes = <[u8; Self::SIZE]>::read(buf)?;
+        if bytes[0] != SCHEME {
+            return Err(Error::Invalid(
+                "TransactionPublicKey",
+                "unknown wallet scheme",
+            ));
         }
-
-        let mut encoded = [0; Self::SIZE];
-        buf.copy_to_slice(&mut encoded);
-        match encoded[0] {
-            ED25519_SCHEME => {
-                if encoded[1 + ed25519::VerifyingKey::SIZE..]
-                    .iter()
-                    .any(|byte| *byte != 0)
-                {
-                    return Err(Error::Invalid("TransactionPublicKey", "non-zero padding"));
-                }
-                Ok(Self::Ed25519 { encoded })
-            }
-            SECP256R1_SCHEME => Ok(Self::Secp256r1 { encoded }),
-            _ => Err(Error::Invalid("TransactionPublicKey", "unknown scheme")),
-        }
+        Ok(Self(bytes))
     }
 }
 
 impl FixedSize for TransactionPublicKey {
-    const SIZE: usize = 1 + KEY_BYTES;
+    const SIZE: usize = 1 + Digest::SIZE;
 }
 
 impl Span for TransactionPublicKey {}
@@ -112,924 +76,270 @@ impl Array for TransactionPublicKey {}
 
 impl AsRef<[u8]> for TransactionPublicKey {
     fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Ed25519 { encoded } => encoded,
-            Self::Secp256r1 { encoded } => encoded,
-        }
+        &self.0
     }
 }
 
 impl Deref for TransactionPublicKey {
     type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &[u8] {
         self.as_ref()
     }
 }
 
-impl Debug for TransactionPublicKey {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        Display::fmt(self, f)
+impl fmt::Debug for TransactionPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
-impl Display for TransactionPublicKey {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for byte in self.as_ref() {
-            write!(f, "{byte:02x}")?;
+impl fmt::Display for TransactionPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        commonware_formatting::Hex(&self.0).fmt(f)
+    }
+}
+
+/// A wallet has exactly one leaf for every signing slot.
+pub struct Wallet {
+    seed: Secret<[u8; 32]>,
+    label: Label,
+    tree: Mem<mmr::Family, Digest>,
+    public_key: TransactionPublicKey,
+    next: AtomicU32,
+}
+
+impl Wallet {
+    /// Derives a wallet with `2^height` keys. Use a fresh, secret seed for each wallet.
+    /// After a restart, resume at the first slot that has never been reserved.
+    pub fn restore(seed: [u8; 32], height: u8, next: u32) -> Option<Self> {
+        if height > MAX_HEIGHT || next > 1 << height {
+            return None;
         }
-        Ok(())
+
+        // Bind the tree dimensions to the key material, including for a one-leaf wallet.
+        let seed = Blake3::hash(&[b"constantinople/wallet/w16/v1", &[height], &seed]).0;
+        let label = *Blake3::hash(&[b"constantinople/wallet/label", &seed])
+            .first_chunk()
+            .expect("digest contains a label");
+        let hasher = qmdb::hasher::<Blake3>();
+        let mut tree = Mem::new();
+        let mut batch = tree.new_batch();
+        for slot in 0..1u64 << height {
+            let key = Key::public_key_only(&seed, label, slot);
+            batch = batch.add(&hasher, &leaf(label, &key));
+        }
+        tree.apply_batch(&batch.merkleize(&tree, &hasher)).ok()?;
+        let public_key = TransactionPublicKey::from_root(tree.root(&hasher, 0).ok()?);
+        Some(Self {
+            seed: Secret::new(seed),
+            label,
+            tree,
+            public_key,
+            next: AtomicU32::new(next),
+        })
+    }
+
+    pub fn public_key(&self) -> TransactionPublicKey {
+        self.public_key.clone()
+    }
+
+    pub fn remaining(&self) -> u32 {
+        self.tree.leaves().as_u64() as u32 - self.next.load(Ordering::Relaxed)
+    }
+
+    /// Signs from a fresh, process-local wallet. Persistent wallets must reserve on disk first.
+    pub fn sign(&self, namespace: &[u8], message: &[u8]) -> Option<TransactionSignature> {
+        let slot = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (u64::from(n) < self.tree.leaves().as_u64()).then_some(n + 1)
+            })
+            .ok()?;
+        Some(self.spend(slot, namespace, message))
+    }
+
+    /// Signs only after the caller has durably advanced the wallet past `slot`.
+    /// A reservation lost to a crash or overtaken by another tab stays spent.
+    pub fn sign_reserved(
+        &self,
+        slot: u32,
+        namespace: &[u8],
+        message: &[u8],
+    ) -> Option<TransactionSignature> {
+        if u64::from(slot) >= self.tree.leaves().as_u64()
+            || self.next.fetch_max(slot + 1, Ordering::Relaxed) > slot
+        {
+            return None;
+        }
+        Some(self.spend(slot, namespace, message))
+    }
+
+    fn spend(&self, slot: u32, namespace: &[u8], message: &[u8]) -> TransactionSignature {
+        let proof = self
+            .tree
+            .proof(&qmdb::hasher::<Blake3>(), Location::new(slot.into()), 0)
+            .expect("reserved wallet leaf exists");
+        let signature = self
+            .seed
+            .expose(|seed| Key::sign_stateless(seed, self.label, slot.into(), namespace, message));
+        TransactionSignature {
+            slot,
+            label: self.label,
+            signature,
+            siblings: proof.digests,
+        }
     }
 }
 
-impl From<ed25519::VerifyingKey> for TransactionPublicKey {
-    fn from(key: ed25519::VerifyingKey) -> Self {
-        Self::ed25519(key)
-    }
+fn leaf(label: Label, key: &[u8]) -> Digest {
+    Blake3::hash(&[b"constantinople/wallet/leaf/w16/v1", &label, key])
 }
 
-impl From<secp256r1::PublicKey> for TransactionPublicKey {
-    fn from(key: secp256r1::PublicKey) -> Self {
-        Self::secp256r1(key)
-    }
-}
-
-/// A transaction signature.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum TransactionSignature {
-    /// Commonware Ed25519.
-    Ed25519 {
-        /// Parsed signature.
-        signature: ed25519::Signature,
-        /// Transaction encoding.
-        encoded: [u8; ED25519_SIGNATURE_BYTES],
-    },
-    /// WebAuthn secp256r1 assertion.
-    Secp256r1 {
-        /// Parsed assertion signature.
-        signature: secp256r1::Signature,
-        /// Authenticator data from the assertion response.
-        authenticator_data: Vec<u8>,
-        /// Client data JSON from the assertion response.
-        client_data_json: Vec<u8>,
-        /// Transaction encoding.
-        encoded: Vec<u8>,
-    },
+/// A WOTS+C signature and an opening of the signing leaf in the sender's tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransactionSignature {
+    slot: u32,
+    label: Label,
+    signature: OneTimeSignature,
+    siblings: Vec<Digest>,
 }
 
 impl TransactionSignature {
-    /// Minimum encoded transaction signature size.
-    pub const MIN_SIZE: usize = 1 + SIGNATURE_BYTES;
-    /// Maximum encoded transaction signature size.
-    pub const MAX_SIZE: usize = 1
-        + SIGNATURE_BYTES
-        + u16::SIZE
-        + WEBAUTHN_AUTHENTICATOR_DATA_BYTES
-        + u16::SIZE
-        + WEBAUTHN_CLIENT_DATA_JSON_BYTES;
+    /// Slot, label, one-time signature and the one-byte path length.
+    pub const MIN_SIZE: usize = u32::SIZE + Label::SIZE + OneTimeSignature::SIZE + 1;
+    pub const MAX_SIZE: usize = Self::MIN_SIZE + MAX_HEIGHT as usize * Digest::SIZE;
 
-    /// Creates an Ed25519 transaction signature.
-    pub fn ed25519(signature: ed25519::Signature) -> Self {
-        let mut encoded = [0; ED25519_SIGNATURE_BYTES];
-        encoded[0] = ED25519_SCHEME;
-        encoded[1..].copy_from_slice(signature.as_ref());
-        Self::Ed25519 { signature, encoded }
-    }
-
-    /// Creates a WebAuthn secp256r1 transaction signature.
-    pub fn secp256r1(
-        signature: secp256r1::Signature,
-        authenticator_data: Vec<u8>,
-        client_data_json: Vec<u8>,
-    ) -> Result<Self, Error> {
-        if authenticator_data.len() > WEBAUTHN_AUTHENTICATOR_DATA_BYTES {
-            return Err(Error::Invalid(
-                "TransactionSignature",
-                "authenticator data too large",
-            ));
-        }
-        if client_data_json.len() > WEBAUTHN_CLIENT_DATA_JSON_BYTES {
-            return Err(Error::Invalid(
-                "TransactionSignature",
-                "client data JSON too large",
-            ));
-        }
-
-        let mut encoded = Vec::with_capacity(
-            1 + SIGNATURE_BYTES
-                + u16::SIZE
-                + authenticator_data.len()
-                + u16::SIZE
-                + client_data_json.len(),
-        );
-        encoded.push(SECP256R1_SCHEME);
-        encoded.extend_from_slice(signature.as_ref());
-        (authenticator_data.len() as u16).write(&mut encoded);
-        encoded.extend_from_slice(&authenticator_data);
-        (client_data_json.len() as u16).write(&mut encoded);
-        encoded.extend_from_slice(&client_data_json);
-
-        Ok(Self::Secp256r1 {
-            signature,
-            authenticator_data,
-            client_data_json,
-            encoded,
-        })
+    pub fn verify(&self, sender: &TransactionPublicKey, namespace: &[u8], message: &[u8]) -> bool {
+        let Some(key) =
+            self.signature
+                .recover_public_key(self.label, self.slot.into(), namespace, message)
+        else {
+            return false;
+        };
+        let proof = Proof::<mmr::Family, _> {
+            leaves: Location::new(1 << self.siblings.len()),
+            inactive_peaks: 0,
+            digests: self.siblings.clone(),
+        };
+        proof.verify_element_inclusion(
+            &qmdb::hasher::<Blake3>(),
+            Location::new(self.slot.into()),
+            &leaf(self.label, &key),
+            &sender.root(),
+        )
     }
 }
 
 impl Write for TransactionSignature {
     fn write(&self, buf: &mut impl BufMut) {
-        buf.put_slice(self.as_ref());
+        self.slot.write(buf);
+        self.label.write(buf);
+        self.signature.write(buf);
+        self.siblings.write(buf);
+    }
+}
+
+impl EncodeSize for TransactionSignature {
+    fn encode_size(&self) -> usize {
+        Self::MIN_SIZE + self.siblings.len() * Digest::SIZE
     }
 }
 
 impl Read for TransactionSignature {
     type Cfg = ();
 
-    fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
-        if buf.remaining() < 1 + SIGNATURE_BYTES {
-            return Err(Error::EndOfBuffer);
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let slot = u32::read(buf)?;
+        let label = Label::read(buf)?;
+        let signature = OneTimeSignature::read(buf)?;
+        let siblings = Vec::<Digest>::read_range(buf, ..=usize::from(MAX_HEIGHT))?;
+        if slot >= 1 << siblings.len() {
+            return Err(Error::Invalid(
+                "TransactionSignature",
+                "slot outside wallet tree",
+            ));
         }
-
-        let scheme = u8::read(buf)?;
-        match scheme {
-            ED25519_SCHEME => {
-                let signature = ed25519::Signature::read(buf)?;
-                let mut encoded = [0; ED25519_SIGNATURE_BYTES];
-                encoded[0] = ED25519_SCHEME;
-                encoded[1..].copy_from_slice(signature.as_ref());
-                Ok(Self::Ed25519 { signature, encoded })
-            }
-            SECP256R1_SCHEME => {
-                let signature = secp256r1::Signature::read(buf)?;
-                let authenticator_data_len = u16::read(buf)? as usize;
-                if authenticator_data_len > WEBAUTHN_AUTHENTICATOR_DATA_BYTES {
-                    return Err(Error::Invalid(
-                        "TransactionSignature",
-                        "authenticator data too large",
-                    ));
-                }
-                if buf.remaining() < authenticator_data_len + u16::SIZE {
-                    return Err(Error::EndOfBuffer);
-                }
-                let authenticator_data = buf.copy_to_bytes(authenticator_data_len).to_vec();
-
-                let client_data_json_len = u16::read(buf)? as usize;
-                if client_data_json_len > WEBAUTHN_CLIENT_DATA_JSON_BYTES {
-                    return Err(Error::Invalid(
-                        "TransactionSignature",
-                        "client data JSON too large",
-                    ));
-                }
-                if buf.remaining() < client_data_json_len {
-                    return Err(Error::EndOfBuffer);
-                }
-                let client_data_json = buf.copy_to_bytes(client_data_json_len).to_vec();
-
-                let mut encoded = Vec::with_capacity(
-                    1 + SIGNATURE_BYTES
-                        + u16::SIZE
-                        + authenticator_data.len()
-                        + u16::SIZE
-                        + client_data_json.len(),
-                );
-                encoded.push(SECP256R1_SCHEME);
-                encoded.extend_from_slice(signature.as_ref());
-                (authenticator_data.len() as u16).write(&mut encoded);
-                encoded.extend_from_slice(&authenticator_data);
-                (client_data_json.len() as u16).write(&mut encoded);
-                encoded.extend_from_slice(&client_data_json);
-
-                Ok(Self::Secp256r1 {
-                    signature,
-                    authenticator_data,
-                    client_data_json,
-                    encoded,
-                })
-            }
-            _ => Err(Error::Invalid("TransactionSignature", "unknown scheme")),
-        }
+        Ok(Self {
+            slot,
+            label,
+            signature,
+            siblings,
+        })
     }
 }
 
-impl EncodeSize for TransactionSignature {
-    fn encode_size(&self) -> usize {
-        self.as_ref().len()
-    }
-}
-
-impl AsRef<[u8]> for TransactionSignature {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Ed25519 { encoded, .. } => encoded,
-            Self::Secp256r1 { encoded, .. } => encoded,
-        }
-    }
-}
-
-impl Deref for TransactionSignature {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_ref()
-    }
-}
-
-impl Debug for TransactionSignature {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        Display::fmt(self, f)
-    }
-}
-
-impl Display for TransactionSignature {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for byte in self.as_ref() {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
-impl From<ed25519::Signature> for TransactionSignature {
-    fn from(signature: ed25519::Signature) -> Self {
-        Self::ed25519(signature)
-    }
-}
-
-/// Verifies the signature of the transaction that `transaction` projects from
-/// each of `items`.
-///
-/// Every Ed25519 signature is checked in one randomized batch on `strategy`.
-/// The batch verifier groups signers by their raw key encoding and
-/// decompresses each distinct key once, so Ed25519 keys bypass `cache`.
-/// Secp256r1 (WebAuthn) signatures are checked individually against keys
-/// resolved through `cache`.
-///
-/// `rng` seeds the batch's random coefficients and must be unpredictable to
-/// whoever assembled `items`.
-///
-/// Returns `false` if any item fails to decode, pairs a key with a signature
-/// of another scheme, or carries an invalid signature.
-pub(crate) fn verify_signatures<T, H>(
+pub(crate) fn verify_signatures<T: Sync, H: Hasher>(
     namespace: &[u8],
-    rng: &mut impl CryptoRng,
-    cache: &PublicKeyCache,
-    items: &[T],
-    transaction: impl Fn(&T) -> Option<&SignedTransaction<H>> + Sync,
-    strategy: &impl Strategy,
-) -> bool
-where
-    T: Sync,
-    H: Hasher,
-{
-    // Split the items by scheme and reject any item that fails to decode or
-    // pairs a key with another scheme's signature. Batch entries borrow a
-    // verifying key that the transaction encoding does not hold, so Ed25519
-    // keys are copied out in item order.
-    let mut ed25519_keys = Vec::with_capacity(items.len());
-    let mut secp256r1 = Vec::new();
-    for item in items {
-        let Some(transaction) = transaction(item) else {
-            return false;
-        };
-        let Some(sender) = transaction.value().sender() else {
-            return false;
-        };
-        match (sender, transaction.signature()) {
-            (TransactionPublicKey::Ed25519 { encoded }, TransactionSignature::Ed25519 { .. }) => {
-                ed25519_keys.push(ed25519_key(encoded));
-            }
-            (TransactionPublicKey::Secp256r1 { .. }, TransactionSignature::Secp256r1 { .. }) => {
-                secp256r1.push(transaction);
-            }
-            _ => return false,
-        }
-    }
-
-    // Batch verification rejects empty input, so a batch without Ed25519
-    // signatures skips it. When every item is Ed25519, entries are projected
-    // straight from `items`.
-    let ed25519_valid = if ed25519_keys.is_empty() {
-        true
-    } else if secp256r1.is_empty() {
-        ed25519::VerifyingKey::verify_batch(
-            rng,
-            items,
-            |index, item| {
-                let transaction = transaction(item).expect("every item must have decoded above");
-                ed25519_entry(namespace, transaction, &ed25519_keys[index])
-            },
-            strategy,
-        )
-    } else {
-        // A mixed batch collects its Ed25519 transactions in item order, so
-        // each batch index lines up with its key in `ed25519_keys`.
-        let transactions: Vec<_> = items
-            .iter()
-            .filter_map(&transaction)
-            .filter(|transaction| {
-                matches!(
-                    transaction.signature(),
-                    TransactionSignature::Ed25519 { .. }
-                )
-            })
-            .collect();
-        ed25519::VerifyingKey::verify_batch(
-            rng,
-            &transactions,
-            |index, transaction| ed25519_entry(namespace, transaction, &ed25519_keys[index]),
-            strategy,
-        )
-    };
-    ed25519_valid && verify_secp256r1(cache, &secp256r1, strategy)
-}
-
-/// Returns the Ed25519 key held by an Ed25519 transaction public key encoding.
-///
-/// Every 32-byte string decodes, and an encoding that is not a curve point
-/// fails signature verification.
-fn ed25519_key(encoded: &[u8; TransactionPublicKey::SIZE]) -> ed25519::VerifyingKey {
-    ed25519::VerifyingKey::read(&mut Copying(&encoded[1..1 + ed25519::VerifyingKey::SIZE]))
-        .expect("Ed25519 verifying key decoding must accept any 32 bytes")
-}
-
-/// Builds the batch entry for an Ed25519 transaction from its signed digest
-/// and the sender key copied out by [`ed25519_key`].
-fn ed25519_entry<'a, H: Hasher>(
-    namespace: &'a [u8],
-    transaction: &'a SignedTransaction<H>,
-    key: &'a ed25519::VerifyingKey,
-) -> BatchEntry<'a, ed25519::VerifyingKey> {
-    let TransactionSignature::Ed25519 { signature, .. } = transaction.signature() else {
-        unreachable!("batched transactions must carry Ed25519 signatures");
-    };
-    BatchEntry {
-        namespace,
-        message: transaction.message_digest().as_ref(),
-        public_key: key,
-        signature,
-    }
-}
-
-/// Verifies secp256r1 WebAuthn assertions. Each assertion's challenge must be
-/// the signed digest of its transaction.
-fn verify_secp256r1<H: Hasher>(
-    cache: &PublicKeyCache,
-    transactions: &[&SignedTransaction<H>],
+    transactions: &[T],
+    get: impl Fn(&T) -> Option<&SignedTransaction<H>> + Sync + Send,
     strategy: &impl Strategy,
 ) -> bool {
-    if transactions.is_empty() {
-        return true;
-    }
-
-    // Resolve every sender through the shared cache. Any sender that is not a
-    // valid secp256r1 point fails the whole batch.
-    let senders: Vec<_> = transactions
-        .iter()
-        .map(|transaction| {
-            transaction
-                .value()
-                .sender()
-                .expect("every queued sender must have decoded")
-        })
-        .collect();
-    let Some(keys) = cache.decompress(&senders, strategy) else {
-        return false;
-    };
-
-    // Check each assertion against its resolved key and fold the results on
-    // `strategy`.
     strategy.fold(
-        transactions.iter().zip(&keys),
+        transactions,
         || true,
-        |valid, (transaction, key)| {
-            let TransactionSignature::Secp256r1 {
-                signature,
-                authenticator_data,
-                client_data_json,
-                ..
-            } = transaction.signature()
-            else {
-                unreachable!("queued transactions must carry secp256r1 signatures");
-            };
+        |valid, tx| {
             valid
-                && verify_webauthn_assertion(
-                    key,
-                    transaction.message_digest().as_ref(),
-                    signature,
-                    authenticator_data,
-                    client_data_json,
-                )
+                && get(tx).is_some_and(|tx| {
+                    tx.value().sender().is_some_and(|sender| {
+                        tx.signature()
+                            .verify(sender, namespace, tx.message_digest().as_ref())
+                    })
+                })
         },
         |left, right| left && right,
     )
 }
 
-fn verify_webauthn_assertion(
-    verifying_key: &VerifyingKey,
-    challenge: &[u8],
-    signature: &secp256r1::Signature,
-    authenticator_data: &[u8],
-    client_data_json: &[u8],
-) -> bool {
-    if authenticator_data.len() < 37 {
-        return false;
-    }
-    if authenticator_data[32] & WEBAUTHN_USER_VERIFIED_FLAG == 0 {
-        return false;
-    }
-
-    let Ok(client_data) = serde_json::from_slice::<serde_json::Value>(client_data_json) else {
-        return false;
-    };
-    if client_data.get("type").and_then(serde_json::Value::as_str) != Some("webauthn.get") {
-        return false;
-    }
-    if client_data
-        .get("challenge")
-        .and_then(serde_json::Value::as_str)
-        != Some(base64_url_no_pad(challenge).as_str())
-    {
-        return false;
-    }
-
-    let client_data_hash = sha256::Sha256::hash(&[client_data_json]);
-    let mut payload =
-        Vec::with_capacity(authenticator_data.len() + client_data_hash.as_ref().len());
-    payload.extend_from_slice(authenticator_data);
-    payload.extend_from_slice(client_data_hash.as_ref());
-    verify_raw_secp256r1(verifying_key, &payload, signature)
-}
-
-fn verify_raw_secp256r1(
-    verifying_key: &VerifyingKey,
-    payload: &[u8],
-    signature: &secp256r1::Signature,
-) -> bool {
-    let Ok(signature) = P256Signature::from_slice(signature.as_ref()) else {
-        return false;
-    };
-    verifying_key.verify(payload, &signature).is_ok()
-}
-
-fn base64_url_no_pad(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-
-        out.push(ALPHABET[(first >> 2) as usize] as char);
-        out.push(ALPHABET[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(third & 0x3f) as usize] as char);
-        }
-    }
-
-    out
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::{Sealable as _, Transaction, verify_transactions};
-    use commonware_codec::{Copying, DecodeExt as _, Encode as _};
-    use commonware_cryptography::{Signer as _, sha256::Sha256};
-    use commonware_formatting::from_hex;
-    use commonware_math::algebra::Random as _;
-    use commonware_parallel::{Rayon, Sequential};
-    use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{NZUsize, test_rng};
-    use core::num::NonZeroU64;
-    use p256::{
-        ecdsa::{SigningKey, signature::Signer as _},
-        elliptic_curve::Generate as _,
-    };
+    use commonware_codec::{DecodeExt, Encode};
 
-    const NAMESPACE: &[u8] = b"constantinople-tx";
+    #[test]
+    fn reserved_slots_survive_a_gap_and_exhaustion() {
+        let wallet = Wallet::restore([7; 32], 2, 0).unwrap();
+        let sender = wallet.public_key();
+        let signature = wallet.sign_reserved(1, b"tx", b"a").unwrap();
+        assert!(signature.verify(&sender, b"tx", b"a"));
+        assert!(!signature.verify(&sender, b"tx", b"b"));
+        assert!(!signature.verify(&sender, b"other", b"a"));
+        assert!(wallet.sign_reserved(1, b"tx", b"b").is_none());
+        assert!(wallet.sign_reserved(0, b"tx", b"b").is_none());
 
-    /// The Ed25519 encoding of `y = 2`. No curve point has that `y`
-    /// coordinate.
-    const NOT_A_POINT: [u8; 32] = {
-        let mut bytes = [0; 32];
-        bytes[0] = 2;
-        bytes
-    };
-
-    /// Returns the deterministic Ed25519 signer for `seed`.
-    pub(crate) fn ed25519_signer(seed: u64) -> ed25519::SigningKey {
-        <ed25519::SigningKey as commonware_cryptography::Signer>::from_seed(seed)
-    }
-
-    /// Builds an unsigned transfer of one unit from `sender` to itself.
-    fn unsigned(
-        sender: TransactionPublicKey,
-        nonce: u64,
-    ) -> Transaction<<Sha256 as Hasher>::Digest> {
-        Transaction::new(
-            sender.clone(),
-            sender,
-            NonZeroU64::new(1).expect("transfer value must be non-zero"),
-            nonce,
-        )
-    }
-
-    /// Builds a transfer from `signer` that carries a valid Ed25519 signature.
-    pub(crate) fn ed25519_transaction(
-        signer: &ed25519::SigningKey,
-        nonce: u64,
-    ) -> SignedTransaction<Sha256> {
-        unsigned(TransactionPublicKey::ed25519(signer.public_key()), nonce).seal_and_sign(
-            signer,
-            NAMESPACE,
-            &mut Sha256::default(),
-        )
-    }
-
-    /// Replaces the transaction's signature with `signature`.
-    fn resign(
-        transaction: &SignedTransaction<Sha256>,
-        signature: TransactionSignature,
-    ) -> SignedTransaction<Sha256> {
-        SignedTransaction::new_unchecked(transaction.inner().clone(), signature)
-    }
-
-    /// Re-signs the transaction with `signer` over a different message.
-    fn forge(
-        transaction: &SignedTransaction<Sha256>,
-        signer: &ed25519::SigningKey,
-    ) -> SignedTransaction<Sha256> {
-        resign(
-            transaction,
-            TransactionSignature::ed25519(signer.sign(NAMESPACE, b"another message")),
-        )
-    }
-
-    /// Returns a deterministic P-256 signer that differs for each `seed`.
-    pub(crate) fn webauthn_signer(seed: u8) -> SigningKey {
-        let mut rng = test_rng();
-        for _ in 0..seed {
-            let _ = SigningKey::generate_from_rng(&mut rng);
-        }
-        SigningKey::generate_from_rng(&mut rng)
-    }
-
-    /// Returns the secp256r1 transaction public key of `signer`.
-    fn webauthn_public_key(signer: &SigningKey) -> TransactionPublicKey {
-        TransactionPublicKey::secp256r1(
-            secp256r1::PublicKey::decode(Copying(
-                signer.verifying_key().to_sec1_point(true).as_bytes(),
-            ))
-            .unwrap(),
-        )
-    }
-
-    /// Builds a WebAuthn assertion by `signer` over `challenge`.
-    ///
-    /// Empty `authenticator_data` is replaced by 37 bytes with only the
-    /// user-verified flag set.
-    fn webauthn_signature_with(
-        signer: &SigningKey,
-        challenge: &[u8],
-        mut authenticator_data: Vec<u8>,
-    ) -> TransactionSignature {
-        if authenticator_data.is_empty() {
-            authenticator_data = vec![0; 37];
-            authenticator_data[32] = WEBAUTHN_USER_VERIFIED_FLAG;
-        }
-
-        // The authenticator signs its data followed by the SHA-256 digest of
-        // the client data JSON that embeds the challenge.
-        let client_data_json = format!(
-            r#"{{"type":"webauthn.get","challenge":"{}"}}"#,
-            base64_url_no_pad(challenge)
-        )
-        .into_bytes();
-        let client_data_hash = sha256::Sha256::hash(&[client_data_json.as_ref()]);
-        let mut payload = authenticator_data.clone();
-        payload.extend_from_slice(client_data_hash.as_ref());
-
-        let raw_signature: p256::ecdsa::Signature = signer.sign(&payload);
-        let raw_signature = raw_signature.normalize_s();
-        let signature =
-            secp256r1::Signature::decode(Copying(raw_signature.to_bytes().as_slice())).unwrap();
-        TransactionSignature::secp256r1(signature, authenticator_data, client_data_json).unwrap()
-    }
-
-    /// Builds a transfer from `signer` whose WebAuthn assertion challenges the
-    /// transaction's signed digest.
-    pub(crate) fn webauthn_transaction(
-        signer: &SigningKey,
-        nonce: u64,
-    ) -> SignedTransaction<Sha256> {
-        let sealed = unsigned(webauthn_public_key(signer), nonce).seal(&mut Sha256::default());
-        let signature = webauthn_signature_with(signer, sealed.seal().as_ref(), Vec::new());
-        SignedTransaction::new_unchecked(sealed, signature)
-    }
-
-    /// Verifies `transactions` on a fresh cache, sequentially and on a
-    /// multi-worker pool, and checks that both agree.
-    fn verify(transactions: &[SignedTransaction<Sha256>]) -> bool {
-        deterministic::Runner::default().start(|context| async move {
-            let cache = PublicKeyCache::new(context, NZUsize!(16));
-            let rayon = Rayon::new(NZUsize!(4)).unwrap();
-            let sequential = verify_transactions(
-                NAMESPACE,
-                &mut test_rng(),
-                &cache,
-                transactions,
-                &Sequential,
-            );
-            let parallel =
-                verify_transactions(NAMESPACE, &mut test_rng(), &cache, transactions, &rayon);
-            assert_eq!(sequential, parallel);
-            sequential
-        })
+        // A crash after reserving slot two loses it. Only slot three remains.
+        let wallet = Wallet::restore([7; 32], 2, 3).unwrap();
+        assert!(wallet.sign_reserved(2, b"tx", b"b").is_none());
+        let signature = wallet.sign(b"tx", b"c").unwrap();
+        assert!(signature.verify(&sender, b"tx", b"c"));
+        assert_eq!(wallet.remaining(), 0);
+        assert!(wallet.sign(b"tx", b"d").is_none());
+        assert!(wallet.sign_reserved(u32::MAX, b"tx", b"d").is_none());
     }
 
     #[test]
-    fn public_key_codec_carries_scheme_byte() {
-        let signer = secp256r1::PrivateKey::random(test_rng());
-        let key = TransactionPublicKey::secp256r1(signer.public_key());
-        let encoded = key.encode();
-
-        assert_eq!(encoded[0], SECP256R1_SCHEME);
-        assert_eq!(TransactionPublicKey::decode(encoded).unwrap(), key);
-    }
-
-    #[test]
-    fn signature_codec_carries_scheme_byte() {
-        let signer = ed25519::SigningKey::random(test_rng());
-        let signature = TransactionSignature::ed25519(signer.sign(NAMESPACE, b"hello"));
+    fn authenticates_the_position_label_path_and_sender() {
+        let wallet = Wallet::restore([8; 32], 2, 0).unwrap();
+        let sender = wallet.public_key();
+        let signature = wallet.sign(b"tx", b"transfer").unwrap();
         let encoded = signature.encode();
-
-        assert_eq!(encoded[0], ED25519_SCHEME);
-        assert_eq!(TransactionSignature::decode(encoded).unwrap(), signature);
-    }
-
-    #[test]
-    fn empty_batch_is_valid() {
-        assert!(verify(&[]));
-    }
-
-    #[test]
-    fn ed25519_batch_with_distinct_and_repeated_signers() {
-        // Three signers rotate across the batch, so each key repeats within it.
-        let signers: Vec<_> = (0..3).map(ed25519_signer).collect();
-        let transactions: Vec<_> = (0..12)
-            .map(|nonce| ed25519_transaction(&signers[nonce as usize % 3], nonce))
-            .collect();
-        assert!(verify(&transactions));
-        assert!(verify(&transactions[..1]));
-
-        // One signer for every transaction.
-        let repeated: Vec<_> = (0..8)
-            .map(|nonce| ed25519_transaction(&signers[0], nonce))
-            .collect();
-        assert!(verify(&repeated));
-    }
-
-    #[test]
-    fn ed25519_batch_rejects_invalid_signature_at_any_position() {
-        let signers: Vec<_> = (0..3).map(ed25519_signer).collect();
-        let transactions: Vec<_> = (0..9)
-            .map(|nonce| ed25519_transaction(&signers[nonce as usize % 3], nonce))
-            .collect();
-        for position in [0, 4, 8] {
-            // Forge one signature and expect the whole batch to fail.
-            let mut batch = transactions.clone();
-            batch[position] = forge(&batch[position], &signers[position % 3]);
-            assert!(
-                !verify(&batch),
-                "batch with an invalid signature at {position} must fail"
-            );
-        }
-    }
-
-    #[test]
-    fn mixed_batch_accepts_both_schemes() {
-        let ed25519 = ed25519_signer(0);
-        let webauthn = webauthn_signer(0);
-        let transactions = vec![
-            ed25519_transaction(&ed25519, 0),
-            webauthn_transaction(&webauthn, 1),
-            ed25519_transaction(&ed25519, 2),
-            ed25519_transaction(&ed25519_signer(1), 3),
-            webauthn_transaction(&webauthn_signer(1), 4),
-            ed25519_transaction(&ed25519, 5),
-        ];
-        assert!(verify(&transactions));
-    }
-
-    #[test]
-    fn mixed_batch_rejects_invalid_signature_at_any_position() {
-        let ed25519 = ed25519_signer(0);
-        let webauthn = webauthn_signer(0);
-        let transactions = vec![
-            ed25519_transaction(&ed25519, 0),
-            webauthn_transaction(&webauthn, 1),
-            ed25519_transaction(&ed25519, 2),
-            webauthn_transaction(&webauthn, 3),
-            ed25519_transaction(&ed25519, 4),
-        ];
-
-        // Forging any Ed25519 signature fails the batch, whatever its position
-        // between WebAuthn transactions.
-        for position in [0, 2, 4] {
-            let mut batch = transactions.clone();
-            batch[position] = forge(&batch[position], &ed25519);
-            assert!(
-                !verify(&batch),
-                "batch with an invalid Ed25519 signature at {position} must fail"
-            );
-        }
-
-        // A WebAuthn assertion over another transaction's digest.
-        let mut batch = transactions;
-        batch[3] = resign(&batch[3], batch[1].signature().clone());
-        assert!(!verify(&batch));
-    }
-
-    #[test]
-    fn secp256r1_only_batch_skips_ed25519_verification() {
-        let transactions = vec![
-            webauthn_transaction(&webauthn_signer(0), 0),
-            webauthn_transaction(&webauthn_signer(1), 1),
-        ];
-        assert!(verify(&transactions));
-    }
-
-    #[test]
-    fn undecodable_ed25519_key_fails_verification() {
-        // Build a sender whose Ed25519 key decodes but is not a curve point.
-        let mut encoded = [0; TransactionPublicKey::SIZE];
-        encoded[1..1 + ed25519::VerifyingKey::SIZE].copy_from_slice(&NOT_A_POINT);
-        let sender = TransactionPublicKey::decode(Copying(&encoded[..]))
-            .expect("Ed25519 key decoding must accept encodings that are not curve points");
-
-        // A transaction from that sender fails alone, inside an Ed25519
-        // batch, and inside a mixed batch.
-        let signer = ed25519_signer(0);
-        let sealed = unsigned(sender, 0).seal(&mut Sha256::default());
-        let signature =
-            TransactionSignature::ed25519(signer.sign(NAMESPACE, sealed.seal().as_ref()));
-        let invalid = SignedTransaction::new_unchecked(sealed, signature);
-        assert!(!verify(core::slice::from_ref(&invalid)));
-
-        let valid = ed25519_transaction(&signer, 1);
-        assert!(!verify(&[valid.clone(), invalid.clone(), valid]));
-        assert!(!verify(&[
-            invalid,
-            webauthn_transaction(&webauthn_signer(0), 2)
-        ]));
-    }
-
-    #[test]
-    fn non_canonical_ed25519_scalar_is_rejected() {
-        // The group order L, little-endian.
-        const L: [u8; 32] = [
-            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
-            0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
-        ];
-        let signer = ed25519_signer(0);
-        let valid = ed25519_transaction(&signer, 0);
-        let TransactionSignature::Ed25519 { signature, .. } = valid.signature() else {
-            unreachable!("transaction must carry an Ed25519 signature");
-        };
-
-        // Encode the same scalar as `s + L`. The sum still fits in 32 bytes.
-        let mut bytes: [u8; 64] = signature.as_ref().try_into().unwrap();
-        let mut carry = 0u16;
-        for (byte, l) in bytes[32..].iter_mut().zip(L) {
-            let sum = u16::from(*byte) + u16::from(l) + carry;
-            *byte = sum as u8;
-            carry = sum >> 8;
-        }
-        assert_eq!(carry, 0);
-        let malleated = TransactionSignature::decode(Copying(
-            &[&[ED25519_SCHEME][..], &bytes[..]].concat()[..],
-        ))
-        .expect("signature decoding must accept any 64 bytes");
-
-        let other = ed25519_transaction(&ed25519_signer(1), 1);
-
-        // The malleated encoding fails a batch that the canonical encoding
-        // passes.
-        assert!(verify(&[valid.clone(), other.clone()]));
-        assert!(!verify(&[resign(&valid, malleated), other]));
-    }
-
-    #[test]
-    fn ed25519_batch_rejects_wrong_namespace() {
-        let signer = ed25519_signer(0);
-        let valid = ed25519_transaction(&signer, 0);
-        let wrong_namespace = resign(
-            &valid,
-            TransactionSignature::ed25519(
-                signer.sign(b"other-namespace", valid.message_digest().as_ref()),
-            ),
+        assert_eq!(
+            TransactionSignature::decode(encoded.clone()).unwrap(),
+            signature
         );
-        assert!(!verify(core::slice::from_ref(&wrong_namespace)));
-        assert!(!verify(&[ed25519_transaction(&signer, 1), wrong_namespace]));
-    }
-
-    #[test]
-    fn batch_rejects_scheme_mismatch() {
-        let ed25519 = ed25519_transaction(&ed25519_signer(0), 0);
-        let webauthn = webauthn_transaction(&webauthn_signer(0), 1);
-        assert!(!verify(&[resign(&ed25519, webauthn.signature().clone())]));
-        assert!(!verify(&[resign(&webauthn, ed25519.signature().clone())]));
-    }
-
-    #[test]
-    fn webauthn_signature_rejects_wrong_challenge() {
-        let signer = webauthn_signer(0);
-        let transaction = webauthn_transaction(&signer, 0);
-        let signature = webauthn_signature_with(&signer, b"wrong challenge", Vec::new());
-        assert!(!verify(&[resign(&transaction, signature)]));
-    }
-
-    #[test]
-    fn webauthn_signature_rejects_missing_user_verification() {
-        let signer = webauthn_signer(0);
-        let transaction = webauthn_transaction(&signer, 0);
-        let signature =
-            webauthn_signature_with(&signer, transaction.message_digest().as_ref(), vec![0; 37]);
-        assert!(!verify(&[resign(&transaction, signature)]));
-    }
-
-    // The challenge and flags are valid, so only the P-256 signature check
-    // rejects the assertion.
-    #[test]
-    fn webauthn_signature_rejects_wrong_signer() {
-        let transaction = webauthn_transaction(&webauthn_signer(0), 0);
-        let signature = webauthn_signature_with(
-            &webauthn_signer(1),
-            transaction.message_digest().as_ref(),
-            Vec::new(),
-        );
-        let forged = resign(&transaction, signature);
-        assert!(!verify(core::slice::from_ref(&forged)));
-        assert!(!verify(&[
-            ed25519_transaction(&ed25519_signer(0), 1),
-            forged
-        ]));
-    }
-
-    #[test]
-    fn webauthn_verifier_checks_raw_browser_signature_payload() {
-        let public_key = secp256r1::PublicKey::decode(
-            from_hex("03e424dc61d4bb3cb7ef4344a7f8957a0c5134e16f7a67c074f82e6e12f49abf3c").unwrap(),
-        )
-        .unwrap();
-        let verifying_key = VerifyingKey::from_sec1_bytes(public_key.as_ref()).unwrap();
-        let signature = secp256r1::Signature::decode(
-            from_hex(
-                "bf96b99aa49c705c910be33142017c642ff540c76349b9dab72f981fd9347f4f\
-                 17c55095819089c2e03b9cd415abdf12444e323075d98f31920b9e0f57ec871c",
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let message = from_hex(
-            "e1130af6a38ccb412a9c8d13e15dbfc9e69a16385af3c3f1e5da954fd5e7c45f\
-             d75e2b8c36699228e92840c0562fbf3772f07e17f1add56588dd45f7450e1217\
-             ad239922dd9c32695dc71ff2424ca0dec1321aa47064a044b7fe3c2b97d03ce\
-             470a592304c5ef21eed9f93da56bb232d1eeb0035f9bf0dfafdcc4606272b20a3",
-        )
-        .unwrap();
-
-        assert!(verify_raw_secp256r1(&verifying_key, &message, &signature));
-    }
-
-    /// Only secp256r1 senders populate the cache. Ed25519 senders are batch
-    /// verified from their raw encodings.
-    #[test]
-    fn verification_caches_only_secp256r1_keys() {
-        deterministic::Runner::default().start(|context| async move {
-            let cache = PublicKeyCache::new(context, NZUsize!(16));
-            let webauthn = webauthn_signer(0);
-            let transactions = vec![
-                ed25519_transaction(&ed25519_signer(0), 0),
-                webauthn_transaction(&webauthn, 1),
-            ];
-            for _ in 0..2 {
-                assert!(verify_transactions(
-                    NAMESPACE,
-                    &mut test_rng(),
-                    &cache,
-                    &transactions,
-                    &Sequential
-                ));
-                assert_eq!(cache.len(), 1);
-                assert!(cache.contains(&webauthn_public_key(&webauthn)));
-            }
-        });
+        for byte in [3, 4, 20, encoded.len() - 1] {
+            let mut changed = encoded.to_vec();
+            changed[byte] ^= 1;
+            let changed = TransactionSignature::decode(changed).unwrap();
+            assert!(!changed.verify(&sender, b"tx", b"transfer"));
+        }
+        let mut other = signature.clone();
+        other.slot = 4;
+        assert!(TransactionSignature::decode(other.encode()).is_err());
+        other
+            .siblings
+            .resize(usize::from(MAX_HEIGHT) + 1, Digest([0; 32]));
+        assert!(TransactionSignature::decode(other.encode()).is_err());
+        let stranger = Wallet::restore([9; 32], 2, 0).unwrap();
+        assert!(!signature.verify(&stranger.public_key(), b"tx", b"transfer"));
     }
 }

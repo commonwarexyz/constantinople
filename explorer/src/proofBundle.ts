@@ -1,13 +1,14 @@
 import { accountHistoryPage } from './accountPage.ts';
 import { initQmdbWasm, QmdbProofVerifier } from '@exowarexyz/qmdb';
 import { initAccountProofWasm, verifyCurrentAccount } from './accountProof.ts';
-import { type SimplexCertificateVerifier, type VerifiedSimplexCertificate } from '@exowarexyz/simplex';
+import { verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
+import { EpochVerifier } from './epochs.ts';
 import { createExplorerClient } from './rpc.ts';
 import { type ProofBundle, type WatchBlocksResponse } from './gen/constantinople/explorer/v1/explorer_pb.ts';
-import { accountKeyFromPublicKey, bytesEqual, fromHex, parseAccountKeyHex, toArrayBuffer, toHex } from './codec.ts';
+import { bytesEqual, fromHex, parseAccountKeyHex, toHex } from './codec.ts';
 import {
-    authenticatedHeader, decodeAccountValue, finalizedTargetFromCertificate,
-    readU64Be, simplexFinalizationVerifier,
+    authenticatedHeader, decodeAccountValue,
+    readU64Be,
     MAX_ANCESTRY_HEADERS, MAX_EXECUTION_HEADER_BYTES, MAX_FINALIZATION_CERTIFICATE_BYTES, TRANSACTION_PAGE,
     type AccountTransactionPage, type DecodedBlockHeader,
     type LatestProofTarget, type VerifiedAccountProof, type VerifiedFinalizationTarget,
@@ -22,9 +23,6 @@ const MAX_PROOF_BYTES = 1024 * 1024;
 /** Maximum number of ancestry headers between a covering certificate and the requested block. */
 const MAX_HEADERS = MAX_ANCESTRY_HEADERS;
 
-/** Size of the unsigned transaction body whose SHA-256 hash is the transaction digest. */
-const TRANSACTION_BODY_BYTES = 82;
-
 /** Size of an encoded fixed account update: tag, 32-byte key and 32-byte account value. */
 const ACCOUNT_OPERATION_BYTES = 65;
 
@@ -32,14 +30,13 @@ const ACCOUNT_OPERATION_BYTES = 65;
  * Maximum signed transaction size. Mirrors `Transaction::SIZE + TransactionSignature::MAX_SIZE` in
  * the Rust primitives crate.
  */
-const MAX_TRANSACTION_BYTES = 919;
+const MAX_TRANSACTION_BYTES = 81 + 4 + 16 + 528 + 1 + 24 * 32;
 
-/** Verifies the SHA-256 MMR transaction log proofs. */
-const verifier = new QmdbProofVerifier({ merkleFamily: 'mmr', hashFamily: 'sha256' });
+/** Verifies the BLAKE3 MMR transaction log proofs. */
+const verifier = new QmdbProofVerifier({ merkleFamily: 'mmr', hashFamily: 'blake3' });
 
-type CertificateVerifier = SimplexCertificateVerifier<VerifiedSimplexCertificate, VerifiedSimplexCertificate>;
 interface CertificateContext {
-    readonly verifier: CertificateVerifier;
+    readonly verifier: EpochVerifier;
 
     /** Last verified certificate and target, reused while later responses repeat its bytes. */
     lastVerified?: { readonly certificate: Uint8Array; readonly target: Omit<CertifiedTarget, 'sequenceNumber'> };
@@ -119,7 +116,7 @@ export interface VerifiedBlockBatch {
 }
 
 /** Owns one material-bound stream cursor independently of the certificate memo. */
-export function createBlockBatchVerifier(simplexVerificationMaterial: string, after?: 0n) {
+export function createBlockBatchVerifier(simplexVerificationMaterial: string, after?: 0n, indexerUrl = "") {
     if (after !== undefined && after !== 0n) throw new Error('a new block feed can only resume from canonical genesis');
     const material = simplexVerificationMaterial.trim().toLowerCase();
     let cursor: { readonly height: bigint; readonly digest: Uint8Array } | undefined;
@@ -138,7 +135,7 @@ export function createBlockBatchVerifier(simplexVerificationMaterial: string, af
                 certificate: message.certificate.slice(), headers: message.headers.map((header) => header.slice()),
                 sequenceNumber: u64(message.sequenceNumber, 'Store sequence'),
             };
-            const target = await certifiedTarget({ simplexVerificationMaterial: material, signal }, envelope);
+            const target = await certifiedTarget({ simplexVerificationMaterial: material, indexerUrl, signal }, envelope);
             signal?.throwIfAborted();
             if (cursor && target.height <= cursor.height) {
                 if (target.height === cursor.height && !bytesEqual(target.blockDigest, cursor.digest)) {
@@ -393,7 +390,7 @@ export function proofBundleInput(bundle: ProofBundle, kind: BundleKind): unknown
 }
 
 async function certifiedTarget(
-    options: Pick<CommonOptions, 'simplexVerificationMaterial' | 'signal'>,
+    options: Pick<CommonOptions, 'simplexVerificationMaterial' | 'indexerUrl' | 'signal'>,
     envelope: Pick<Envelope, 'certificate' | 'sequenceNumber'>,
 ): Promise<CertifiedTarget> {
     options.signal?.throwIfAborted();
@@ -404,14 +401,11 @@ async function certifiedTarget(
     // Reuse the cached target only for byte-identical certificates, since the certificate bytes
     // include the execution header bound to the signed commitment.
     if (!verified || !bytesEqual(verified.certificate, envelope.certificate)) {
-        const certificate = await context.verifier.verifyFinalization(envelope.certificate, {
-            kind: 'finalization', index: 'latest', height: 0n,
-            key: new Uint8Array(), value: envelope.certificate, source: 'get',
-        });
-        if (!certificate) throw new Error('aggregate finalization certificate is invalid');
-        const target = await finalizedTargetFromCertificate(certificate);
-
-        if (target.height === 0n) throw new Error('invalid certified execution header');
+        const target = await context.verifier.verify(envelope.certificate, async (firstEpoch, count) => {
+            const client = createExplorerClient(options.indexerUrl);
+            const response = await client.getEpochHandoffs({ firstEpoch, count }, { signal: options.signal });
+            return response.certificates;
+        }, options.signal);
         verified = { certificate: envelope.certificate.slice(), target };
     }
 
@@ -447,7 +441,7 @@ async function authenticatedChain(target: CertifiedTarget, headers: readonly Uin
     if (lowest < 1n || lowest > target.height || BigInt(headers.length) !== target.height - lowest) {
         throw new Error('aggregate ancestry does not cover the exact owning block and parent');
     }
-    let current: DecodedBlockHeader = { ...target, view: target.contextView, endOffset: 0 };
+    let current: DecodedBlockHeader = { ...target, view: target.contextView };
     let digest = target.blockDigest;
     const chain = [{ header: current, digest }];
     for (const bytes of headers) {
@@ -526,7 +520,7 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
         expectations.set(row.location, value);
     }
     const expected = [...expectations].sort(([left], [right]) => left < right ? -1 : 1).map(([location, value]) => ({ location, value }));
-    const proof = await verifier.verifyFixedKeylessAppendMany(envelope.transactionsProof, { tip: target.transactionsTip - 1n }, target.transactionsRoot, expected);
+    const proof = await verifier.verifyFixedKeylessAppends(envelope.transactionsProof, { tip: target.transactionsTip - 1n }, target.transactionsRoot, expected);
     return transactions.map((transaction) => ({ ...transaction, proof: {
         location: transaction.location, tip: target.transactionsTip - 1n,
         height: target.height, view: target.view, proofSizeBytes: proof.proofSizeBytes,
@@ -534,33 +528,14 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
 }
 
 async function decodeTransaction(row: TransactionRow): Promise<CanonicalTransaction> {
-    // Check the sender scheme's signature encoding. Ed25519 signatures are fixed size, while
-    // WebAuthn signatures carry bounded authenticator data and client JSON with no trailing bytes.
+    // The native decoder verifies the complete signature and wallet path
+    // before any field contributes to the page or its inclusion proof.
     const body = row.body;
-    if (body.length < TRANSACTION_BODY_BYTES + 65) throw new Error('signed transaction is truncated');
-    const key = body.slice(0, 34);
-    if ((key[0] === 0 && key[33] !== 0) || (key[0] !== 0 && key[0] !== 1)) throw new Error('transaction sender encoding is invalid');
-    if (body[82] !== key[0]) throw new Error('transaction signature scheme does not match sender');
-    if (key[0] === 0 && body.length !== 147) throw new Error('Ed25519 transaction has trailing bytes');
-    if (key[0] === 1) {
-        if (key[1] !== 2 && key[1] !== 3) throw new Error('invalid compressed P-256 sender');
-        const signature = new DataView(body.buffer, body.byteOffset, body.byteLength);
-        if (body.length < 151) throw new Error('WebAuthn transaction is truncated');
-        const authLength = signature.getUint16(147);
-        const jsonOffset = 149 + authLength;
-        if (authLength > 256 || jsonOffset + 2 > body.length) throw new Error('WebAuthn authenticator data is truncated');
-        const jsonLength = signature.getUint16(jsonOffset);
-        if (jsonLength > 512 || jsonOffset + 2 + jsonLength !== body.length) throw new Error('WebAuthn client data length is invalid');
-    }
-
-    // The digest covers only the unsigned body, and the sender account derives from its public key.
-    const value = readU64Be(body, 66);
-    if (value === 0n) throw new Error('transaction value must be nonzero');
-    const [digest, sender] = await Promise.all([
-        crypto.subtle.digest('SHA-256', toArrayBuffer(body.slice(0, TRANSACTION_BODY_BYTES))),
-        accountKeyFromPublicKey(key),
-    ]);
-    return { digest: toHex(new Uint8Array(digest)), sender: toHex(sender), recipient: toHex(body.slice(34, 66)), value, nonce: readU64Be(body, 74), location: row.location };
+    const digest = verify_transaction(body);
+    return {
+        digest: toHex(digest), sender: toHex(body.slice(1, 33)), recipient: toHex(body.slice(33, 65)),
+        value: readU64Be(body, 65), nonce: readU64Be(body, 73), location: row.location,
+    };
 }
 
 /** Checks the response shape and every size bound before any cryptographic work. */
@@ -587,13 +562,13 @@ function parseEnvelope(raw: unknown, pageSize: number): Envelope {
 
 function certificateContext(material: string): Promise<CertificateContext> {
     const key = material.trim().toLowerCase();
-    if (!/^(?:[0-9a-f]{2})+$/.test(key) || key.length > 2 * 1024 * 1024) throw new Error('invalid Simplex verification material');
+    if (!/^[0-9a-f]{88}$/.test(key)) throw new Error('invalid Simplex verification material');
     let pending = certificateInitializations.get(key);
 
     // Share one initialization per material. A failure is evicted so the next request retries, and
     // the oldest entry is evicted beyond four.
     if (!pending) {
-        pending = simplexFinalizationVerifier(key).then((verifier) => ({ verifier }));
+        pending = initAccountProofWasm().then(() => ({ verifier: new EpochVerifier(fromHex(key)) }));
         certificateInitializations.set(key, pending);
         pending.catch(() => { if (certificateInitializations.get(key) === pending) certificateInitializations.delete(key); });
         if (certificateInitializations.size > 4) certificateInitializations.delete(certificateInitializations.keys().next().value!);

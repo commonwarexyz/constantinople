@@ -15,7 +15,6 @@
         "@connectrpc/connect": "2.1.1",
         "@connectrpc/connect-web": "2.1.1",
         "@exowarexyz/qmdb": "file:../.exoware/qmdb/ts",
-        "@exowarexyz/simplex": "file:../.exoware/simplex/ts",
         "react": "^19.2.0",
         "react-dom": "^19.2.0"
     },

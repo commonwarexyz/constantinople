@@ -20,7 +20,9 @@ The producer retrieves the height finalization from the marshal archive when
 one was stored and verifies that it certifies the block commitment. Marshal
 stores a per-height certificate only when it observed one. Heights finalized
 through a descendant certificate, or backfilled after downtime, may have no
-certificate available at capture. The producer requires consecutive heights
+certificate available at capture. The last block of each epoch instead waits
+for its own quorum proof so the browser can authenticate the next super root.
+The producer requires consecutive heights
 and operation ranges. The first captured block is height one and both ranges
 start at location one, after their authenticated genesis sentinels.
 
@@ -33,7 +35,7 @@ Each payload contains:
 Payloads live in one blob per height. A small fixed-size queue record holds the
 block's capture receipt and its payload descriptor. The receipt is the height,
 block digest, and both range ends. The descriptor is the payload length and
-checksum. The producer syncs the payload before committing its record. Consumer
+BLAKE3 digest. The producer syncs the payload before committing its record. Consumer
 admission opens only after that record is durable.
 
 The queue tail is the capture receipt while records remain. The producer keeps

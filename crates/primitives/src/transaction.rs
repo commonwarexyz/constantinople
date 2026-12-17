@@ -5,7 +5,7 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy,
 };
-use commonware_cryptography::{Digest, Hasher, Signer};
+use commonware_cryptography::{Digest, Hasher};
 use core::num::NonZeroU64;
 
 /// A signed transaction accepted by the canonical block format.
@@ -183,21 +183,19 @@ impl<D: Digest> Transaction<D> {
         crate::finalize_in_place(hasher)
     }
 
-    /// Seals and signs this transaction with a supported transaction signer.
-    pub fn seal_and_sign<H, S>(
+    /// Spends one key from the sender's wallet. Returns `None` on mismatch or exhaustion.
+    pub fn seal_and_sign<H: Hasher<Digest = D>>(
         self,
-        signer: &S,
+        signer: &crate::Wallet,
         namespace: &[u8],
         hasher: &mut H,
-    ) -> SignedTransaction<H>
-    where
-        H: Hasher<Digest = D>,
-        S: Signer,
-        TransactionSignature: From<S::Signature>,
-    {
+    ) -> Option<SignedTransaction<H>> {
+        if self.sender()? != &signer.public_key() {
+            return None;
+        }
         let sealed = self.seal(hasher);
-        let signature = TransactionSignature::from(signer.sign(namespace, sealed.seal().as_ref()));
-        SignedTransaction::new_unchecked(sealed, signature)
+        let signature = signer.sign(namespace, sealed.seal().as_ref())?;
+        Some(SignedTransaction::new_unchecked(sealed, signature))
     }
 }
 
@@ -246,11 +244,9 @@ impl<D: Digest> Sealable for Transaction<D> {
 #[cfg(any(test, feature = "arbitrary"))]
 impl<D: Digest> arbitrary::Arbitrary<'_> for Transaction<D> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let sender = commonware_cryptography_curve25519::signing::VerifyingKey::arbitrary(u)?;
-        let to = commonware_cryptography_curve25519::signing::VerifyingKey::arbitrary(u)?;
         Ok(Self {
-            sender: Lazy::new(TransactionPublicKey::ed25519(sender)),
-            to: AccountKey::from_public_key(&TransactionPublicKey::ed25519(to)),
+            sender: Lazy::new(TransactionPublicKey::from_root(u.arbitrary()?)),
+            to: AccountKey::from(<[u8; 32]>::arbitrary(u)?),
             value: NonZeroU64::new(u.int_in_range(1..=u64::MAX)?)
                 .expect("arbitrary non-zero value should construct"),
             nonce: u.arbitrary()?,
@@ -265,27 +261,22 @@ mod test {
     use crate::Sealable;
     use arbitrary::{Arbitrary, unstructured::Unstructured};
     use commonware_codec::{Copying, DecodeExt, EncodeSize};
-    use commonware_cryptography::{Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
-    use commonware_math::algebra::Random;
-    use core::num::NonZeroU64;
-    use rand::{SeedableRng, rngs::StdRng};
+    use commonware_cryptography::blake3;
 
     fn test_sender() -> TransactionPublicKey {
-        let mut rng = StdRng::from_seed([7u8; 32]);
-        TransactionPublicKey::ed25519(ed25519::SigningKey::random(&mut rng).public_key())
+        TransactionPublicKey::from_root(blake3::Digest([7; 32]))
     }
 
     #[test]
     fn test_roundtrip_transaction_consensus() {
-        let reference_tx: Transaction<sha256::Digest> =
+        let reference_tx: Transaction<blake3::Digest> =
             Transaction::arbitrary(&mut Unstructured::new(&[])).unwrap();
 
         let mut encoded = Vec::with_capacity(reference_tx.encode_size());
         reference_tx.write(&mut encoded);
 
         let decoded =
-            Transaction::<sha256::Digest>::decode(encoded).expect("decoding should succeed");
+            Transaction::<blake3::Digest>::decode(encoded).expect("decoding should succeed");
 
         assert_eq!(
             decoded, reference_tx,
@@ -295,9 +286,9 @@ mod test {
 
     #[test]
     fn transaction_hash_slow_deterministic() {
-        let tx: Transaction<sha256::Digest> =
+        let tx: Transaction<blake3::Digest> =
             Transaction::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        let hasher = &mut sha256::Sha256::default();
+        let hasher = &mut blake3::Blake3::default();
 
         let h1 = tx.hash_slow(hasher);
         let h2 = tx.hash_slow(hasher);
@@ -306,9 +297,9 @@ mod test {
 
     #[test]
     fn transaction_seal_matches_hash_slow() {
-        let tx: Transaction<sha256::Digest> =
+        let tx: Transaction<blake3::Digest> =
             Transaction::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        let hasher = &mut sha256::Sha256::default();
+        let hasher = &mut blake3::Blake3::default();
 
         let expected = tx.hash_slow(hasher);
         let sealed = tx.seal(hasher);
@@ -317,7 +308,7 @@ mod test {
 
     #[test]
     fn transaction_roundtrip() {
-        let tx = Transaction::<sha256::Digest>::new(
+        let tx = Transaction::<blake3::Digest>::new(
             test_sender(),
             test_sender(),
             NonZeroU64::new(12_345).expect("test value should be non-zero"),
@@ -327,13 +318,13 @@ mod test {
         let mut buf = Vec::with_capacity(tx.encode_size());
         tx.write(&mut buf);
 
-        let decoded = Transaction::<sha256::Digest>::decode(buf).expect("decoding should succeed");
+        let decoded = Transaction::<blake3::Digest>::decode(buf).expect("decoding should succeed");
         assert_eq!(decoded, tx);
     }
 
     #[test]
     fn transaction_encode_size_matches_written() {
-        let tx = Transaction::<sha256::Digest>::new(
+        let tx = Transaction::<blake3::Digest>::new(
             test_sender(),
             test_sender(),
             NonZeroU64::new(u64::MAX).expect("max value should be non-zero"),
@@ -349,7 +340,7 @@ mod test {
     #[test]
     fn transaction_zero_value_decode_is_rejected() {
         let sender = test_sender();
-        let tx = Transaction::<sha256::Digest>::new(
+        let tx = Transaction::<blake3::Digest>::new(
             sender.clone(),
             test_sender(),
             NonZeroU64::new(1).expect("test value should be non-zero"),
@@ -362,7 +353,7 @@ mod test {
         0u64.write(&mut buf);
         tx.nonce.write(&mut buf);
 
-        let result = Transaction::<sha256::Digest>::decode(buf);
+        let result = Transaction::<blake3::Digest>::decode(buf);
         assert!(result.is_err(), "zero-value transactions must be rejected");
     }
 
@@ -388,7 +379,7 @@ mod test {
         1u64.write(&mut buf);
         9u64.write(&mut buf);
 
-        let decoded = Transaction::<sha256::Digest>::decode(buf)
+        let decoded = Transaction::<blake3::Digest>::decode(buf)
             .expect("decoding should defer sender validation");
 
         assert!(decoded.sender().is_none());

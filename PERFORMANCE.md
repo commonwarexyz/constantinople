@@ -1,9 +1,10 @@
 # Performance
 
-This document describes how a Constantinople fleet performs under the configurations `deploy.sh`
-produces and explains why, so you can pick a configuration and know what to expect from it. Every
-figure comes from runs in November 2026, all but one on 50-validator fleets on AWS, and is quoted
-with the conditions it ran under. Figures marked *derived* are arithmetic on measured values.
+These measurements cover the original signature scheme and transaction sizes.
+The WOTS+C demo has larger transfers and quorum proofs. Its throughput and
+latency need separate measurements. The runs below took place in November 2026,
+all but one on 50-validator fleets on AWS. Figures marked *derived* are arithmetic
+on measured values.
 Explanations marked *inferred* fit the measurements but were not tested on their own.
 
 | Configuration | TPS | Blocks/s | Finalization | Measured on |

@@ -19,7 +19,7 @@ export async function* subscribeBlocks(
     options: SubscribeBlocksOptions,
 ): AsyncGenerator<VerifiedBlockBatch, void, void> {
     if (options.signal?.aborted) return;
-    const verifier = createBlockBatchVerifier(options.simplexVerificationMaterial, options.after);
+    const verifier = createBlockBatchVerifier(options.simplexVerificationMaterial, options.after, indexerUrl);
     const client = createExplorerClient(indexerUrl);
     const controller = new AbortController();
     const abort = () => controller.abort(options.signal?.reason);

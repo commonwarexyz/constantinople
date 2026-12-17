@@ -62,7 +62,8 @@ where
         state_root: state_sync.root::<H>(),
         state_range: non_empty_range!(*state_target.range.start(), *state_target.range.end()),
         transactions_root: transactions_target.root,
-        transactions_range: non_empty_range!(0, *transactions_target.size),
+        next_epoch: None,
+        transactions_range: non_empty_range!(0, *transactions_target.range.end()),
     };
 
     Block::<C, P, H>::new(header, Vec::new(), state_sync).seal(hasher)

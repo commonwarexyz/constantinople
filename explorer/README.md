@@ -3,6 +3,32 @@
 A React + Vite app for finalized blocks, accounts, and wallet transactions.
 The browser authenticates displayed blocks, transaction results, and account state using finalization certificates and QMDB proofs.
 
+## How the browser follows epochs
+
+The trusted deployment supplies the genesis checkpoint in
+`VITE_SIMPLEX_VERIFICATION_MATERIAL`. A checkpoint is the big-endian epoch
+number (8 bytes), BLAKE3 super root (32 bytes) and voter count (4 bytes).
+
+```text
+genesis root  -->  quorum proof at height 255  -->  epoch 1 root
+epoch 1 root  -->  quorum proof at height 511  -->  epoch 2 root
+epoch 2 root  -->  quorum proof at height 512  -->  verified block
+```
+
+The browser checks each signer path and WOTS+C vote, the signed coding
+commitment and the BLAKE3 digest of the complete header. Only a signed
+boundary can introduce a successor root. The latest authenticated checkpoint
+is kept for 30 days in a cookie scoped to this genesis. A reload in the
+same epoch needs no committee request. Missing epochs come from
+`GetEpochHandoffs` in pages of up to seven. Clearing cookies starts verification
+from genesis. Treat the application origin and its storage as trusted.
+
+The demo wallet stores an unencrypted seed in IndexedDB. It reserves a
+one-time slot in a strict read-write transaction before signing, so another
+tab cannot reuse it. A canceled submission can spend a slot. Each wallet
+has 256 slots. Never restore an older copy of wallet storage. Closing a
+wallet keeps it in this browser.
+
 ## What it does
 
 The browser uses one `explorer-indexer` origin through the generated ConnectRPC
@@ -130,14 +156,11 @@ npm run dev
 
 The explorer uses the Node.js major version in [`.nvmrc`](.nvmrc).
 
-The `@exowarexyz/qmdb` and `@exowarexyz/simplex` browser verifiers must match the
-Exoware crates the indexer runs, so they come from the Exoware revision pinned in
-the root [`Cargo.toml`](../Cargo.toml) rather than from npm. `just explorer-install`
-runs [`scripts/build-exoware.sh`](scripts/build-exoware.sh), which checks out that
-revision into `.exoware/` at the repository root and builds its `sdk/ts`,
-`qmdb/ts`, and `simplex/ts` packages, then installs the locked dependencies with
-`npm ci`. `package.json` links the two verifier packages from `.exoware/`. The
-build runs again only when the pinned revision changes.
+`just explorer-install` checks out the Exoware revision pinned in
+[`Cargo.toml`](../Cargo.toml), builds its SDK and QMDB verifier in `.exoware/`
+and installs the locked npm dependencies. The checked-in
+[`constantinople-account-proof`](../crates/account-proof/README.md) WebAssembly
+module verifies consensus, headers, transfers and account updates.
 
 Building the verifiers needs `git`, `wasm-pack`, the Rust
 `wasm32-unknown-unknown` target, and a C compiler that targets wasm32. On macOS,
@@ -149,7 +172,7 @@ The dev server defaults to <http://localhost:5173>. To get live data,
 point a secondary validator at the simulator and start the spammer:
 
 ```sh
-cargo run -p constantinople-deploy -- generate \
+cargo run --release -p constantinople-deploy -- generate \
     --validators 4 --indexer --relayer --output-dir local --spammer \
     local
 mprocs ...   # the deploy job prints the full mprocs invocation

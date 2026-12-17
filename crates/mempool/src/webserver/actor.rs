@@ -10,12 +10,12 @@ use super::{
 };
 use ahash::{AHashMap, AHashSet};
 use commonware_codec::EncodeSize;
-use commonware_consensus::marshal::Update;
+use commonware_consensus::simplex::marshal::Update;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
 use commonware_utils::{Acknowledgement, channel::fallible::OneshotExt};
-use constantinople_primitives::{LazySignedTransaction, PublicKeyCache, VerifiedTransaction};
+use constantinople_primitives::{LazySignedTransaction, VerifiedTransaction};
 use futures::future::{Either, select};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -153,8 +153,6 @@ pub struct Config<St: Strategy> {
     /// extraction and block release in the actor, and hex-encoding digest
     /// lists for status responses.
     pub strategy: St,
-    /// Shared cache of decompressed secp256r1 transaction public keys.
-    pub public_key_cache: PublicKeyCache,
 }
 
 /// A batch of transactions waiting in the pool.
@@ -845,7 +843,6 @@ where
     namespace: &'static [u8],
     drop_grace_blocks: u64,
     strategy: St,
-    public_key_cache: PublicKeyCache,
     account_reader: AccountReaderCell,
 }
 
@@ -887,7 +884,6 @@ where
             namespace: config.namespace,
             drop_grace_blocks: config.drop_grace_blocks,
             strategy: config.strategy,
-            public_key_cache: config.public_key_cache,
             account_reader,
         }
     }
@@ -910,7 +906,6 @@ where
             namespace,
             drop_grace_blocks,
             strategy,
-            public_key_cache,
             account_reader,
         } = self;
 
@@ -923,7 +918,6 @@ where
             background_capacity,
             background_bytes: background_bytes.clone(),
             strategy: strategy.clone(),
-            public_key_cache,
             account_reader,
             ingress_permits: Arc::new(Semaphore::new(
                 http::INGRESS_PERMITS.load(Ordering::Relaxed),
@@ -1205,15 +1199,13 @@ mod tests {
     };
     use ahash::{AHashMap, AHashSet};
     use commonware_codec::{Encode as _, EncodeSize as _};
-    use commonware_cryptography::{Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::blake3;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, Supervisor as _};
-    use commonware_utils::NZUsize;
+    use commonware_runtime::Runner as _;
     use constantinople_primitives::{
-        LazySignedTransaction, PublicKeyCache, TRANSACTION_NAMESPACE, Transaction,
-        TransactionPublicKey, VerifiedTransaction,
+        LazySignedTransaction, TRANSACTION_NAMESPACE, Transaction, VerifiedTransaction,
+        epoch::Identity,
     };
     use core::num::NonZeroU64;
     use rand::{SeedableRng, rngs::StdRng};
@@ -1228,17 +1220,13 @@ mod tests {
     fn background_requires_capacity_beyond_foreground_reserve() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let (mailbox, receiver) =
-                Mailbox::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::channel(1);
+                Mailbox::<blake3::Digest, Identity, blake3::Blake3>::channel(1);
             let config = Config {
                 max_pool_bytes: 1_000,
                 max_propose_bytes: 1_000,
                 namespace: TRANSACTION_NAMESPACE,
                 drop_grace_blocks: 2,
                 strategy: Sequential,
-                public_key_cache: PublicKeyCache::new(
-                    context.child("public_key_cache"),
-                    NZUsize!(16),
-                ),
             };
 
             let _actor = Actor::new(
@@ -1254,23 +1242,23 @@ mod tests {
     #[test]
     fn terminal_batch_statuses_preserve_ingest_truth() {
         assert_eq!(
-            ingest_status_from_batch::<sha256::Digest>(&StoredBatchStatus::Accepted),
+            ingest_status_from_batch::<blake3::Digest>(&StoredBatchStatus::Accepted),
             IngestStatus::Accepted,
         );
         assert_eq!(
-            ingest_status_from_batch::<sha256::Digest>(&StoredBatchStatus::Finalized { height: 7 }),
+            ingest_status_from_batch::<blake3::Digest>(&StoredBatchStatus::Finalized { height: 7 }),
             IngestStatus::Accepted,
         );
         assert_eq!(
             ingest_status_from_batch(&StoredBatchStatus::PartiallyFinalized {
                 height: 7,
-                included: vec![sha256::Digest::from([1; 32])],
-                filtered: vec![sha256::Digest::from([2; 32])],
+                included: vec![blake3::Digest::from([1; 32])],
+                filtered: vec![blake3::Digest::from([2; 32])],
             }),
             IngestStatus::Dropped,
         );
         assert_eq!(
-            ingest_status_from_batch::<sha256::Digest>(&StoredBatchStatus::Dropped),
+            ingest_status_from_batch::<blake3::Digest>(&StoredBatchStatus::Dropped),
             IngestStatus::Dropped,
         );
     }
@@ -1278,9 +1266,9 @@ mod tests {
     #[test]
     fn partial_finalization_reports_filtered_digests() {
         let mut rng = StdRng::from_seed([7; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
-        let third = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
+        let third = blake3::Digest::random(&mut rng);
         let digests = vec![first, second, third];
         let finalized = [first, third].into_iter().collect::<AHashSet<_>>();
 
@@ -1299,8 +1287,8 @@ mod tests {
     #[test]
     fn finalized_status_requires_full_inclusion() {
         let mut rng = StdRng::from_seed([9; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
         let finalized = [first, second].into_iter().collect::<AHashSet<_>>();
 
@@ -1311,19 +1299,20 @@ mod tests {
 
     #[test]
     fn new_transactions_filters_duplicate_digests() {
-        let signer = ed25519::SigningKey::from_seed(1);
-        let recipient = ed25519::SigningKey::from_seed(2).public_key();
+        let signer = constantinople_primitives::fixtures::wallet(1);
+        let recipient = constantinople_primitives::fixtures::wallet(2).public_key();
         let transaction = Transaction::new(
-            TransactionPublicKey::ed25519(signer.public_key()),
-            TransactionPublicKey::ed25519(recipient),
+            signer.public_key(),
+            recipient,
             NonZeroU64::new(1).expect("non-zero"),
             0,
         )
         .seal_and_sign(
             &signer,
             TRANSACTION_NAMESPACE,
-            &mut sha256::Sha256::default(),
-        );
+            &mut blake3::Blake3::default(),
+        )
+        .unwrap();
         let duplicate = transaction.clone();
         let mut known: AHashSet<_> = AHashSet::new();
 
@@ -1337,8 +1326,8 @@ mod tests {
     #[test]
     fn batch_status_waits_for_duplicate_digest_outcomes() {
         let mut rng = StdRng::from_seed([11; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
         let outcomes = [(first, DigestOutcome::Finalized { height: 7 })]
             .into_iter()
@@ -1352,8 +1341,8 @@ mod tests {
     #[test]
     fn batch_status_reports_partially_finalized_duplicate_batch() {
         let mut rng = StdRng::from_seed([13; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
         let outcomes = [
             (first, DigestOutcome::Finalized { height: 7 }),
@@ -1380,8 +1369,8 @@ mod tests {
     #[test]
     fn split_selection_finalizes_across_two_blocks() {
         let mut rng = StdRng::from_seed([17; 32]);
-        let filtered = sha256::Digest::random(&mut rng);
-        let reused = sha256::Digest::random(&mut rng);
+        let filtered = blake3::Digest::random(&mut rng);
+        let reused = blake3::Digest::random(&mut rng);
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![filtered, reused],
@@ -1433,8 +1422,8 @@ mod tests {
     #[test]
     fn split_selection_remainder_drops_after_grace() {
         let mut rng = StdRng::from_seed([19; 32]);
-        let included = sha256::Digest::random(&mut rng);
-        let dead = sha256::Digest::random(&mut rng);
+        let included = blake3::Digest::random(&mut rng);
+        let dead = blake3::Digest::random(&mut rng);
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![included, dead],
@@ -1483,8 +1472,8 @@ mod tests {
     #[test]
     fn whole_selection_finalizes_in_one_block_or_drops_after_grace() {
         let mut rng = StdRng::from_seed([23; 32]);
-        let a = sha256::Digest::random(&mut rng);
-        let b = sha256::Digest::random(&mut rng);
+        let a = blake3::Digest::random(&mut rng);
+        let b = blake3::Digest::random(&mut rng);
 
         // Full inclusion resolves immediately.
         let mut proposed = VecDeque::from([ProposedBatch {
@@ -1510,7 +1499,7 @@ mod tests {
         );
 
         // No inclusion within grace keeps the batch pending, then drops it.
-        let c = sha256::Digest::random(&mut rng);
+        let c = blake3::Digest::random(&mut rng);
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![c],
@@ -1543,34 +1532,35 @@ mod tests {
         );
     }
 
-    fn total_bytes_for(transactions: &[VerifiedTransaction<sha256::Sha256>]) -> usize {
+    fn total_bytes_for(transactions: &[VerifiedTransaction<blake3::Blake3>]) -> usize {
         transactions
             .iter()
             .map(|transaction| transaction.encode_size())
             .sum()
     }
 
-    fn signed_transactions(seed: u64, txs: usize) -> Vec<VerifiedTransaction<sha256::Sha256>> {
-        let signer = ed25519::SigningKey::from_seed(seed);
-        let recipient = ed25519::SigningKey::from_seed(seed + 100).public_key();
+    fn signed_transactions(seed: u64, txs: usize) -> Vec<VerifiedTransaction<blake3::Blake3>> {
+        let signer = constantinople_primitives::fixtures::wallet(seed);
+        let recipient = constantinople_primitives::fixtures::wallet(seed + 100).public_key();
         (0..txs as u64)
             .map(|nonce| {
                 Transaction::new(
-                    TransactionPublicKey::ed25519(signer.public_key()),
-                    TransactionPublicKey::ed25519(recipient.clone()),
+                    signer.public_key(),
+                    recipient.clone(),
                     NonZeroU64::new(1).expect("non-zero"),
                     nonce,
                 )
                 .seal_and_sign(
                     &signer,
                     TRANSACTION_NAMESPACE,
-                    &mut sha256::Sha256::default(),
+                    &mut blake3::Blake3::default(),
                 )
+                .unwrap()
             })
             .collect()
     }
 
-    fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<sha256::Sha256> {
+    fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<blake3::Blake3> {
         let transactions = signed_transactions(seed, txs);
         PoolEntry {
             digests: transactions.iter().map(|tx| *tx.message_digest()).collect(),
@@ -1582,7 +1572,7 @@ mod tests {
         }
     }
 
-    fn digest_of(transaction: &LazySignedTransaction<sha256::Sha256>) -> sha256::Digest {
+    fn digest_of(transaction: &LazySignedTransaction<blake3::Blake3>) -> blake3::Digest {
         *transaction
             .get()
             .expect("pooled transactions are decoded")
@@ -1658,8 +1648,8 @@ mod tests {
         }
     }
 
-    type TestMailbox = Mailbox<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
-    type ActorMessage = Message<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+    type TestMailbox = Mailbox<blake3::Digest, Identity, blake3::Blake3>;
+    type ActorMessage = Message<blake3::Digest, Identity, blake3::Blake3>;
 
     /// Starts an actor with the given pool and proposal budgets.
     async fn start_test_actor(
@@ -1669,7 +1659,6 @@ mod tests {
     ) -> (TestMailbox, mpsc::Sender<ActorMessage>, super::Handle<()>) {
         let (sender, rx) = mpsc::channel(8);
         let mailbox = Mailbox::new(sender.clone());
-        let public_key_cache = PublicKeyCache::new(context.child("cache"), NZUsize!(16));
         let actor = Actor::new(
             context,
             Config {
@@ -1678,7 +1667,6 @@ mod tests {
                 namespace: TRANSACTION_NAMESPACE,
                 drop_grace_blocks: 3,
                 strategy: Sequential,
-                public_key_cache,
             },
             mailbox.clone(),
             ActorReceiver { rx },
@@ -1691,7 +1679,7 @@ mod tests {
     async fn propose(
         sender: &mpsc::Sender<ActorMessage>,
         height: u64,
-    ) -> Vec<LazySignedTransaction<sha256::Sha256>> {
+    ) -> Vec<LazySignedTransaction<blake3::Blake3>> {
         let (response, result) = oneshot::channel();
         sender
             .send(Message::Propose {
@@ -1792,7 +1780,7 @@ mod tests {
         });
     }
 
-    fn digests_of(transactions: &[VerifiedTransaction<sha256::Sha256>]) -> Vec<sha256::Digest> {
+    fn digests_of(transactions: &[VerifiedTransaction<blake3::Blake3>]) -> Vec<blake3::Digest> {
         transactions
             .iter()
             .map(|transaction| *transaction.message_digest())
@@ -1803,7 +1791,7 @@ mod tests {
         mailbox: &TestMailbox,
         lane: SubmissionLane,
         batch_id: &str,
-        transactions: &[VerifiedTransaction<sha256::Sha256>],
+        transactions: &[VerifiedTransaction<blake3::Blake3>],
     ) -> oneshot::Receiver<TxStatus> {
         mailbox
             .try_submit_in_lane(
@@ -1835,7 +1823,7 @@ mod tests {
             );
 
             // A proposal frees room, and the identical batch is then admitted whole.
-            let proposed = |proposal: Vec<LazySignedTransaction<sha256::Sha256>>| {
+            let proposed = |proposal: Vec<LazySignedTransaction<blake3::Blake3>>| {
                 proposal.iter().map(digest_of).collect::<Vec<_>>()
             };
             assert_eq!(proposed(propose(&sender, 1).await), digests_of(&batches[0]));
@@ -2004,13 +1992,13 @@ mod tests {
         ));
     }
 
-    type TestDigest = sha256::Digest;
+    type TestDigest = blake3::Digest;
 
     /// Actor bookkeeping just before a block report: six submitted batches, four of them
     /// proposed and two still pooled, with a waiter on each.
     struct ReportFixture {
-        foreground: PoolLane<sha256::Sha256>,
-        background: PoolLane<sha256::Sha256>,
+        foreground: PoolLane<blake3::Blake3>,
+        background: PoolLane<blake3::Blake3>,
         proposed: VecDeque<ProposedBatch<TestDigest>>,
         finalized: AHashSet<TestDigest>,
         known: AHashSet<TestDigest>,
@@ -2131,7 +2119,7 @@ mod tests {
 
     fn observe(
         mut fixture: ReportFixture,
-        served: &[LazySignedTransaction<sha256::Sha256>],
+        served: &[LazySignedTransaction<blake3::Blake3>],
     ) -> ReportOutcome {
         fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
             items.sort();
@@ -2224,7 +2212,7 @@ mod tests {
         )
     }
 
-    fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<sha256::Sha256>> {
+    fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<blake3::Blake3>> {
         pop_proposal(
             &mut fixture.foreground,
             &mut fixture.background,
@@ -2307,7 +2295,7 @@ mod tests {
     /// in arrival order, and leaves the other messages queued in arrival order.
     #[test]
     fn queued_proposals_are_served_ahead_of_other_messages() {
-        type TestMessage = Message<TestDigest, ed25519::VerifyingKey, sha256::Sha256>;
+        type TestMessage = Message<TestDigest, Identity, blake3::Blake3>;
         let query = |batch_id: &str| -> TestMessage {
             let (response, _) = oneshot::channel();
             TestMessage::QueryStatus {
@@ -2356,7 +2344,7 @@ mod tests {
             &mut fixture.proposed,
             300,
         );
-        let digests = |served: Vec<LazySignedTransaction<sha256::Sha256>>| -> Vec<TestDigest> {
+        let digests = |served: Vec<LazySignedTransaction<blake3::Blake3>>| -> Vec<TestDigest> {
             served.iter().map(digest_of).collect()
         };
         assert_eq!(

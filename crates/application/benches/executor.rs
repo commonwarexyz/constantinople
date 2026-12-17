@@ -4,9 +4,9 @@
 
 use ahash::AHashMap;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_cryptography::{Blake3, Hasher as _};
 use commonware_glue::transfers::Plan;
-use commonware_parallel::{Rayon, Sequential, Strategy};
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use constantinople_application::executor::{PreparedTransfer, account_slots, starting_accounts};
 use constantinople_primitives::{Account, AccountKey, Nonce};
 use core::num::NonZeroUsize;
@@ -32,12 +32,14 @@ const SHARED_FANOUT: usize = 8;
 const WORKERS: usize = 8;
 
 fn key(index: u64) -> AccountKey {
-    AccountKey::try_from(Sha256::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
+    AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
 fn executor(c: &mut Criterion) {
-    let pool = Rayon::new(NonZeroUsize::new(WORKERS).expect("WORKERS must be nonzero"))
-        .expect("rayon pool");
+    let pool = Rayon::new(ThreadPoolBuilder::new(
+        NonZeroUsize::new(WORKERS).expect("WORKERS must be nonzero"),
+    ))
+    .expect("rayon pool");
     let mut group = c.benchmark_group("executor");
     for &transaction_count in TRANSACTION_COUNTS {
         group.throughput(Throughput::Elements(transaction_count as u64));

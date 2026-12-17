@@ -18,10 +18,12 @@ mod history;
 pub use history::TransactionHistoryEntry;
 
 mod auth;
-pub use auth::{TransactionPublicKey, TransactionSignature};
+pub use auth::{TransactionPublicKey, TransactionSignature, Wallet};
 
-mod cache;
-pub use cache::PublicKeyCache;
+pub mod epoch;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixtures;
 
 mod block;
 pub use block::{Block, BlockCfg, Header, SealedBlock, StateSyncProof};

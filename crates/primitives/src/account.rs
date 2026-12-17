@@ -1,13 +1,8 @@
 //! Account model for the Constantinople chain.
 
-use crate::{
-    TransactionPublicKey,
-    auth::{ED25519_SCHEME, SECP256R1_SCHEME},
-};
+use crate::TransactionPublicKey;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography::{Hasher, sha256};
-use commonware_cryptography_curve25519::signing as ed25519;
 use commonware_formatting::hex;
 use commonware_utils::{Array, Span};
 use core::ops::Deref;
@@ -19,17 +14,9 @@ pub const DEFAULT_ACCOUNT_BALANCE: u64 = 100;
 /// Number of future nonce uses tracked on each account.
 pub const NONCE_BITMAP_CAPACITY: u64 = u64::BITS as u64;
 
-// Account keys keep the legacy Ed25519 public-key width. Secp256r1 accounts
-// are hashed into this same fixed-width state key.
-const ACCOUNT_KEY_SIZE: usize = ed25519::VerifyingKey::SIZE;
+const ACCOUNT_KEY_SIZE: usize = 32;
 
-/// Fixed-width account identifier derived from a transaction public key.
-///
-/// An Ed25519 account is keyed by its 32-byte public-key encoding, and a
-/// secp256r1 account by the SHA-256 digest of its transaction public-key
-/// encoding, scheme byte included. Decoding copies bytes without
-/// interpreting them as a curve point, so state-database replay, indexing,
-/// and lookup stay on byte comparisons.
+/// A wallet's BLAKE3 Merkle root, also used as its payment address.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, FixedArray)]
 #[fixed_array(infallible)]
 pub struct AccountKey {
@@ -37,31 +24,15 @@ pub struct AccountKey {
 }
 
 impl AccountKey {
-    /// Creates an account key from a decoded public key.
     pub fn from_public_key(public_key: &TransactionPublicKey) -> Self {
-        match public_key {
-            TransactionPublicKey::Ed25519 { encoded } => {
-                Self::try_from(&encoded[1..1 + Self::SIZE])
-                    .expect("ed25519 account-key slice has account-key length")
-            }
-            TransactionPublicKey::Secp256r1 { encoded } => {
-                Self::try_from(sha256::Sha256::hash(&[encoded]).as_ref())
-                    .expect("sha256 digest has account-key length")
-            }
-        }
+        Self::from(public_key.root().0)
     }
 
-    /// Creates an account key from encoded transaction public-key bytes.
     pub fn from_public_key_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != TransactionPublicKey::SIZE {
-            return None;
-        }
-
-        match bytes[0] {
-            ED25519_SCHEME => Self::try_from(&bytes[1..1 + Self::SIZE]).ok(),
-            SECP256R1_SCHEME => Self::try_from(sha256::Sha256::hash(&[bytes]).as_ref()).ok(),
-            _ => None,
-        }
+        use commonware_codec::{Copying, DecodeExt};
+        Some(Self::from_public_key(
+            &TransactionPublicKey::decode(Copying(bytes)).ok()?,
+        ))
     }
 }
 
@@ -275,9 +246,6 @@ fn consume_current_nonce(base: u64, bitmap: u64) -> Option<Nonce> {
 mod tests {
     use super::*;
     use commonware_codec::{Copying, DecodeExt, FixedSize};
-    use commonware_cryptography::{Hasher, Signer, secp256r1::standard as secp256r1, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
-
     #[test]
     fn account_key_roundtrip_does_not_validate_public_key() {
         let mut raw = vec![0u8; AccountKey::SIZE];
@@ -289,26 +257,13 @@ mod tests {
     }
 
     #[test]
-    fn account_key_from_ed25519_public_key_uses_legacy_key_bytes() {
-        let private_key = ed25519::SigningKey::from_seed(1);
-        let public_key = TransactionPublicKey::ed25519(private_key.public_key());
-
+    fn account_key_uses_the_wallet_root() {
+        let wallet = crate::Wallet::restore([6; 32], 1, 0).unwrap();
+        let public_key = wallet.public_key();
         let key = AccountKey::from_public_key(&public_key);
-
-        assert_eq!(key.as_ref(), &public_key.as_ref()[1..1 + AccountKey::SIZE]);
-    }
-
-    #[test]
-    fn account_key_from_secp256r1_public_key_uses_hash() {
-        let private_key = secp256r1::PrivateKey::from_seed(1);
-        let public_key = TransactionPublicKey::secp256r1(private_key.public_key());
-
-        let key = AccountKey::from_public_key(&public_key);
-
-        assert_eq!(
-            key.as_ref(),
-            sha256::Sha256::hash(&[public_key.as_ref()]).as_ref()
-        );
+        assert_eq!(key.as_ref(), public_key.root().as_ref());
+        assert_eq!(AccountKey::from_public_key_bytes(&public_key), Some(key));
+        assert_eq!(AccountKey::from_public_key_bytes(&public_key[1..]), None);
     }
 
     #[test]
