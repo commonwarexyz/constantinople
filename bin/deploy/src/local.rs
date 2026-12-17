@@ -366,7 +366,7 @@ fn local_run_commands(
         let admission_port = relayer_http_port(args, local).unwrap_or(local.base_http_port);
         commands.push(format!(
             "cargo run --release -p constantinople-indexer --bin {} -- \
-             --store-url http://127.0.0.1:{} --relayer-url http://127.0.0.1:{} --port {}",
+             --batch-page-reads --store-url http://127.0.0.1:{} --relayer-url http://127.0.0.1:{} --port {}",
             EXPLORER_INDEXER_BINARY_FILE,
             local.chain_indexer_port,
             admission_port,
@@ -1143,6 +1143,7 @@ mod tests {
                 .unwrap();
             let port = if relayer { 8083 } else { 8080 };
             assert!(command.contains(&format!("--relayer-url http://127.0.0.1:{port}")));
+            assert!(command.contains("--batch-page-reads"));
             assert!(command.contains("--store-url http://127.0.0.1:8090"));
             assert!(command.contains("--port 8092"));
         }

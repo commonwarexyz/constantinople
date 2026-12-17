@@ -360,6 +360,7 @@ fn explorer_indexer_config(
         metrics_port: Some(METRICS_PORT),
         port: remote.explorer_indexer_port,
         store_url: store_url(remote),
+        batch_page_reads: local_chain_indexer(args, remote),
         api_key: remote.adapter_store_api_key.clone(),
         relayer_url: Some(admission_url(args, remote, material)),
     })
@@ -1233,6 +1234,7 @@ mod tests {
                 if let Some(config) = config {
                     assert_eq!(config.store_url, super::store_url(&remote));
                     assert_eq!(config.api_key, remote.adapter_store_api_key);
+                    assert_eq!(config.batch_page_reads, !external_store);
                     assert_eq!(config.metrics_port, Some(super::METRICS_PORT));
                     let admission_host = if relayer {
                         hex(&material.secondary_public_keys[1].encode())

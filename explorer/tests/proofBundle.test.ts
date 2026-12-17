@@ -16,6 +16,7 @@ import {
 import { ACCOUNT_NOT_FOUND, accountLookupFailure, isRetryableAccountProofError, isRetryableProofError } from '../src/proofRetry.ts';
 import { ProofBundleSchema, type ProofBundle, type TransactionRole } from '../src/gen/constantinople/explorer/v1/explorer_pb.ts';
 import { explorerFetch } from './rpcTest.ts';
+import { forgetReceipt, readReceipt, saveReceipt } from '../src/receipts.ts';
 import { accountCursor } from '../src/accountPage.ts';
 import { nativeActivityFixtureIssue, nativeFixtureSkip, nativeProofFixtureIssue, readFixture } from './fixtureSource.ts';
 import { assertSubmittedTransactionMatches, restoreSubmittedTransaction } from '../src/submissionHistory.ts';
@@ -155,11 +156,14 @@ test('typed proof inputs enforce bounds before certificate verification', () => 
         (bundle) => { bundle.sequenceNumber = 1n << 64n; },
         (bundle) => { bundle.transactions = Array(51).fill(bundle.transactions[0]); },
         (bundle) => { bundle.transactions[0]!.body = new Uint8Array(1399); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(); },
+        (bundle) => { bundle.transactions[0]!.index = 0x100000000; },
         (bundle) => { bundle.transactions[0]!.location = -1n; },
         (bundle) => { bundle.transactions[0]!.senderIndex = -1n; },
         (bundle) => { bundle.transactions[0]!.recipientIndex = 1n << 64n; },
         (bundle) => { bundle.account!.writeHeight = -1n; },
         (bundle) => { bundle.account!.encodedOperation = new Uint8Array(66); },
+        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(64); },
         (bundle) => { bundle.account!.proof = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.transactionsProof = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.nextCursor = { case: 'activityCursor', value: new Uint8Array(25) }; },
@@ -172,6 +176,18 @@ test('typed proof inputs enforce bounds before certificate verification', () => 
         mutate(bundle);
         assert.throws(() => proofBundleInput(bundle, 'account'), /invalid|oversized|exceeds/);
     }
+});
+
+nativeTest('binary input owns the bytes that reach asynchronous verification', async () => {
+    const fixture = await publisherFixture();
+    const raw = rpcBundle(fixture.accountBundle);
+    const input = proofBundleInput(raw, 'account');
+    const mutate = (bytes: Uint8Array) => { bytes[0] ^= 1; };
+    mutate(raw.certificate);
+    mutate(raw.account!.proof);
+    mutate(raw.transactions[0]!.body);
+    mutate(raw.transactionsProof!);
+    assert.deepEqual(input, proofBundleInput(rpcBundle(fixture.accountBundle), 'account'));
 });
 
 test('typed proof cursors must belong to the requested view', () => {
@@ -689,6 +705,42 @@ nativeTest('evidence built from a finalized block verifies exactly as the indexe
         change(changed);
         await assert.rejects(verifyTransactionEvidence(opts, rpcBundle(changed)));
     }
+});
+
+nativeTest('wallet reload verifies saved receipts and replaces only invalid or missing ones', async (t) => {
+    // Give a tab a private receipt cache and a working indexer.
+    const fixture = await publisherFixture();
+    const opts = { ...fixtureOptions(fixture), digest: fixture.walletDigest, historyKey: 'wallet' };
+    const cache = new Map<string, string>();
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+        getItem: (key: string) => cache.get(key) ?? null,
+        setItem: (key: string, value: string) => cache.set(key, value),
+        removeItem: (key: string) => cache.delete(key),
+    } });
+    t.after(() => { Reflect.deleteProperty(globalThis, 'sessionStorage'); });
+    const fetch = t.mock.method(globalThis, 'fetch', explorerFetch({
+        getTransaction: () => rpcBundle(fixture.walletBundle),
+    }));
+
+    // A verified relayer receipt can be checked again without a network request.
+    const receipt = await verifyTransactionEvidence(opts, rpcBundle(fixture.submissionEvidence));
+    assert.deepEqual(await loadTransactionBundle(opts), receipt);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(readReceipt('other-wallet', opts.digest), undefined);
+
+    // Correctly encoded evidence for a different digest must fail verification.
+    saveReceipt(opts.historyKey, opts.digest, rpcBundle(fixture.transactionBundle));
+    const fetched = await loadTransactionBundle(opts);
+    assert.equal(fetched.transaction.digest, opts.digest);
+    assert.deepEqual(await loadTransactionBundle(opts), fetched);
+    assert.equal(fetch.mock.callCount(), 1);
+
+    // Missing bytes require a fetch. Storage failure cannot suppress a valid result.
+    forgetReceipt(opts.historyKey, opts.digest);
+    assert.equal(cache.size, 0);
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('denied'); } });
+    assert.deepEqual(await loadTransactionBundle(opts), fetched);
+    assert.equal(fetch.mock.callCount(), 2);
 });
 
 nativeTest('a self-transfer appears once and untrusted display hints cannot change authenticated fields', async () => {

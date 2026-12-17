@@ -562,6 +562,9 @@ pub(crate) struct ExplorerIndexerConfig {
     pub port: u16,
     /// URL of the Store to read from.
     pub store_url: String,
+    /// Use one multiproof and one body lookup per page on the bundled Store.
+    #[serde(default)]
+    pub batch_page_reads: bool,
     /// Store read credential used by the explorer API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,

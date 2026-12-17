@@ -10,10 +10,12 @@ use axum::{
     middleware::{self, Next},
     response::Response,
     routing::get,
+    serve::ListenerExt,
 };
 use clap::{ArgGroup, Parser};
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_utils::{NZU32, NZUsize};
+use exoware_sdk::transport::set_tcp_nodelay;
 use exoware_simulator::{
     AppState, RocksConfig, RocksEngineConfig, RocksStore, RocksWritePipelineConfig, connect_stack,
 };
@@ -270,7 +272,10 @@ async fn run(
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
     info!(%addr, directory = %data_dir.display(), "chain indexer listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Small proof frames must leave before the peer acknowledges the preceding frame.
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await?
+        .tap_io(set_tcp_nodelay);
     axum::serve(listener, app).await?;
     Ok(())
 }

@@ -147,11 +147,25 @@ struct Explorer {
     state: StateLog,
     /// Transaction-hash QMDB operation log.
     transactions: TransactionLog,
+    /// The bundled Store can read the whole page in one batch. Stores that
+    /// serialize keys within a request benefit from concurrent smaller reads.
+    batch_page_reads: bool,
 }
 
 /// Builds the generated explorer application service.
 pub fn router(client: &StoreClient, relayer_url: Option<&str>) -> Result<Router, BoxError> {
-    rpc::router(Arc::new(Explorer::new(client)?), relayer_url)
+    router_with_page_reads(client, relayer_url, false)
+}
+
+/// Chooses how to fetch the same certified page from the backing Store.
+pub fn router_with_page_reads(
+    client: &StoreClient,
+    relayer_url: Option<&str>,
+    batch_page_reads: bool,
+) -> Result<Router, BoxError> {
+    let mut explorer = Explorer::new(client)?;
+    explorer.batch_page_reads = batch_page_reads;
+    rpc::router(Arc::new(explorer), relayer_url)
 }
 
 impl Explorer {
@@ -168,6 +182,7 @@ impl Explorer {
             sql,
             state: StateLog::new(state_qmdb_client(client)?, ()),
             transactions: TransactionLog::new(transactions_qmdb_client(client)?, ()),
+            batch_page_reads: false,
         })
     }
 }
@@ -1025,6 +1040,14 @@ impl Explorer {
         Ok((encoded, digests, bodies?))
     }
 
+    fn chunk_size(&self, count: usize, concurrency: usize) -> usize {
+        if self.batch_page_reads {
+            count.max(1)
+        } else {
+            count.div_ceil(concurrency).max(1)
+        }
+    }
+
     /// Proves ascending `locations` against the certified transactions root and
     /// returns the encoded proof with each complete history entry.
     async fn transaction_proof(
@@ -1044,8 +1067,7 @@ impl Explorer {
             ));
         }
 
-        // Prove the locations at the certified tip in concurrent parts. The
-        // request floor bounds the publication lookup they share.
+        // Every proof uses the certified tip and the same publication floor.
         let requested = locations
             .iter()
             .copied()
@@ -1053,7 +1075,7 @@ impl Explorer {
             .collect::<Vec<_>>();
         let tip = Location::new(range.end() - 1);
         let floor = Some(anchor.floor()?);
-        let size = requested.len().div_ceil(PROOF_LOOKUPS).max(1);
+        let size = self.chunk_size(requested.len(), PROOF_LOOKUPS);
         let parts = join_all(
             requested
                 .chunks(size)
@@ -1108,7 +1130,7 @@ impl Explorer {
         // Look up bodies by the digest primary key, at most one row per digest.
         let expected = digests.collect::<BTreeSet<_>>();
         let ordered = expected.iter().collect::<Vec<_>>();
-        let size = ordered.len().div_ceil(lookups).max(1);
+        let size = self.chunk_size(ordered.len(), lookups);
         let lookups = ordered.chunks(size).map(|chunk| {
             let literals = chunk
                 .iter()
@@ -1436,7 +1458,7 @@ async fn transaction(
         .sql
         .with_read_session(published.session.with_store(explorer.sql_store.clone()));
     let query = format!(
-        "SELECT height, qmdb_location FROM tx_meta WHERE tx_digest = X'{}' LIMIT 1",
+        "SELECT height, qmdb_location, body FROM tx_meta WHERE tx_digest = X'{}' LIMIT 1",
         hex(digest.as_ref())
     );
     let batches = query_rows(&sql, &query, 1).await?;
@@ -1452,13 +1474,12 @@ async fn transaction(
     // The SQL height and location are hints. The certificate, ancestry, and
     // proof must confirm that the location lies in that block's interval.
     let anchor = explorer.anchor_at(&published, height, None, false).await?;
-    let expected = [(location, digest)];
     let reads = Box::pin(async {
-        // The ancestry and the evidence both follow from the hints, so they
-        // are read together.
+        // The metadata row already contains the body. Only the ancestry and
+        // the history proof still need Store reads.
         let (ancestry, evidence) = Box::pin(join(
             explorer.ancestry(&anchor, height),
-            explorer.transaction_evidence(&anchor, &expected),
+            explorer.transaction_proof(&anchor, &[location]),
         ))
         .await;
         let (headers, _, start, end) = ancestry?;
@@ -1470,29 +1491,35 @@ async fn transaction(
         let index = u32::try_from(location - start)
             .map_err(|_| Failure::limit("transaction index exceeds supported range"))?;
 
-        // The proof must authenticate exactly this digest at the hinted location.
-        let (proof, entries, bodies) = evidence?;
-        Ok((headers, index, proof, entries, bodies))
+        // Bind the requested digest to both the proven location and the body.
+        let (proof, entries) = evidence?;
+        let entry = entries[&location];
+        if entry.digest != digest {
+            return Err(Failure::invalid(
+                "transaction proof disagrees with metadata",
+            ));
+        }
+        let body = transaction_body(array::<BinaryArray>(batch, 2, 0)?.value(0), &digest)?;
+        Ok((headers, index, proof, entry, body))
     });
-    let (headers, index, proof, entries, bodies) = explorer.confirmed(&anchor, reads).await?;
+    let (headers, index, proof, entry, body) = explorer.confirmed(&anchor, reads).await?;
 
     let mut bundle = anchor.bundle()?;
     bundle.headers = headers;
     bundle.transactions = vec![TransactionRow {
         location,
-        body: bodies[&digest].to_vec(),
+        body: body.to_vec(),
         height,
         index,
         role: None,
-        sender_index: entries[&location].sender_index,
-        recipient_index: entries[&location].recipient_index,
+        sender_index: entry.sender_index,
+        recipient_index: entry.recipient_index,
         ..Default::default()
     }];
     bundle.transactions_proof = Some(proof);
     response(bundle)
 }
 
-/// Rejects an encoded proof larger than [`MAX_PROOF_BYTES`].
 /// The server checks index bindings. The browser verifies each quorum.
 fn checked_header(raw: Bytes, height: u64) -> Result<Header, Failure> {
     if raw.len() > MAX_CERTIFICATE_BYTES {
@@ -1516,6 +1543,7 @@ fn checked_header(raw: Bytes, height: u64) -> Result<Header, Failure> {
     Ok(header)
 }
 
+/// Rejects an encoded proof larger than [`MAX_PROOF_BYTES`].
 fn bounded_proof(bytes: &[u8]) -> Result<(), Failure> {
     if bytes.len() > MAX_PROOF_BYTES {
         return Err(Failure::limit("proof exceeds 1 MiB"));
@@ -1532,9 +1560,13 @@ fn bounded_proof(bytes: &[u8]) -> Result<(), Failure> {
 fn merge_proofs(
     locations: &[Location<mmr::Family>],
     size: usize,
-    parts: Vec<TransactionProof>,
+    mut parts: Vec<TransactionProof>,
 ) -> Result<TransactionProof, Failure> {
     let mismatch = || Failure::invalid("transaction proof parts do not combine");
+    if parts.len() == 1 {
+        return parts.pop().ok_or_else(mismatch);
+    }
+
     let first = parts.first().ok_or_else(mismatch)?;
     let tip = first.tip;
     let ops_root = first.ops_root;

@@ -99,3 +99,40 @@ test('a canceled catch-up leaves both caches empty', async (t) => {
     assert.equal(entry(), '');
     await assert.rejects(verifier.verify(first1, async () => []), /incomplete/);
 });
+
+test('a feed and historical page share the same pending prefix in either order', async (t) => {
+    cookies(t);
+    for (const feedFirst of [true, false]) {
+        // Each reader must still verify its own certificate under the correct root.
+        const verifier = new EpochVerifier(genesis);
+        const requests: bigint[] = [];
+        const load = async (start: bigint, count: number) => {
+            requests.push(start);
+            return [last0, last1].slice(Number(start), Number(start) + count);
+        };
+        const targets = feedFirst ? [first2, first1] : [first1, first2];
+        const results = await Promise.all(targets.map((bytes) => verifier.verify(bytes, load)));
+        assert.deepEqual(results.map((target) => target.epoch), feedFirst ? [2n, 1n] : [1n, 2n]);
+        assert.deepEqual(requests, feedFirst ? [0n] : [0n, 1n]);
+        document.cookie = '';
+    }
+});
+
+test('canceling the first reader leaves a shared handoff live for the second', async (t) => {
+    cookies(t);
+    const verifier = new EpochVerifier(genesis);
+    const first = new AbortController();
+    let finish!: () => void;
+    const pending = verifier.verify(first2, (_start, _count, signal) => new Promise((resolve) => {
+        finish = () => {
+            assert.equal(signal.aborted, false);
+            resolve([last0, last1]);
+        };
+    }), first.signal);
+    const other = verifier.verify(first1, noFetch);
+    first.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    finish();
+    assert.equal((await other).epoch, 1n);
+    await assert.rejects(verifier.verify(first2, async () => []), /incomplete/);
+});

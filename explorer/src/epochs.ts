@@ -4,7 +4,13 @@ import { MAX_FINALIZATION_CERTIFICATE_BYTES, type LatestProofTarget } from './qm
 
 type Target = Omit<LatestProofTarget, 'sequenceNumber'> & { readonly parentDigest: Uint8Array };
 type Header = Omit<Target, 'superRoot'> & { readonly nextEpoch?: Uint8Array };
-type Load = (firstEpoch: bigint, count: number) => Promise<readonly Uint8Array[]>;
+type Load = (firstEpoch: bigint, count: number, signal: AbortSignal) => Promise<readonly Uint8Array[]>;
+
+interface HandoffPage {
+    readonly controller: AbortController;
+    readonly proofs: Promise<readonly Uint8Array[]>;
+    readers: number;
+}
 
 const PAGE = 7n;
 const MAX_EPOCH = 65534n;
@@ -37,6 +43,7 @@ function storedCheckpoint(name: string): Uint8Array | undefined {
  */
 export class EpochVerifier {
     private readonly checkpoints = new Map<bigint, Uint8Array>();
+    private readonly pending = new Map<bigint, HandoffPage>();
     private readonly cookie: string;
 
     constructor(genesis: Uint8Array) {
@@ -64,9 +71,8 @@ export class EpochVerifier {
         const learned: Uint8Array[] = [];
         while (start < epoch) {
             const count = Number(epoch - start > PAGE ? PAGE : epoch - start);
-            const proofs = await load(start, count);
+            const proofs = await this.page(start, count, load, signal);
             signal?.throwIfAborted();
-            if (proofs.length !== count) throw new Error('incomplete epoch handoff chain');
             for (const proof of proofs) {
                 if (!proof.length || proof.length > MAX_FINALIZATION_CERTIFICATE_BYTES) throw new Error('invalid boundary proof size');
                 const boundary = verify_finalization(trust, proof) as Header;
@@ -90,6 +96,40 @@ export class EpochVerifier {
         const latest = learned.at(-1);
         if (latest) this.persist(latest);
         return { ...target, superRoot: toHex(trust.slice(8, 40)) };
+    }
+
+    // The feed and a deep link can start at the same checkpoint but end at
+    // different epochs. Each verifies its own prefix before trusting the target.
+    private async page(first: bigint, count: number, load: Load, signal?: AbortSignal) {
+        let page = this.pending.get(first);
+        if (!page) {
+            const controller = new AbortController();
+            const proofs = load(first, count, controller.signal).then((proofs) => {
+                if (proofs.length !== count) throw new Error('incomplete epoch handoff chain');
+                return proofs;
+            });
+            page = { controller, proofs, readers: 0 };
+            this.pending.set(first, page);
+        }
+
+        // Cancel the transport only when its last reader leaves.
+        page.readers++;
+        let abort: (() => void) | undefined;
+        try {
+            const proofs = await new Promise<readonly Uint8Array[]>((resolve, reject) => {
+                page.proofs.then(resolve, reject);
+                abort = () => reject(signal?.reason);
+                if (signal?.aborted) abort();
+                else signal?.addEventListener('abort', abort, { once: true });
+            });
+            return proofs.slice(0, count);
+        } finally {
+            if (abort) signal?.removeEventListener('abort', abort);
+            if (--page.readers === 0) {
+                this.pending.delete(first);
+                if (signal?.aborted) page.controller.abort();
+            }
+        }
     }
 
     private persist(checkpoint: Uint8Array) {

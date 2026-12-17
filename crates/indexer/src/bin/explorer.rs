@@ -1,12 +1,10 @@
 //! Store-backed explorer queries and fixed-relayer transaction submission.
 
-use axum::Router;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use constantinople_indexer::{
-    adapter::{self, BoxError, Profile},
+    adapter::{self, Profile},
     explorer,
 };
-use exoware_sdk::StoreClient;
 use std::time::Duration;
 
 #[global_allocator]
@@ -22,11 +20,7 @@ const PROFILE: Profile = Profile {
     default_port: 8092,
 };
 
-fn build_routes(client: &StoreClient, relayer_url: Option<&str>) -> Result<Router, BoxError> {
-    explorer::router(client, relayer_url)
-}
-
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    adapter::main(PROFILE, build_routes).await
+    adapter::main(PROFILE, explorer::router_with_page_reads).await
 }

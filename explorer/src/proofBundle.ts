@@ -1,9 +1,10 @@
 import { accountHistoryPage } from './accountPage.ts';
-import { initQmdbWasm, QmdbProofVerifier } from '@exowarexyz/qmdb';
+import type { QmdbProofVerifier } from '@exowarexyz/qmdb';
 import { initAccountProofWasm, verifyCurrentAccount } from './accountProof.ts';
 import { verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
 import { EpochVerifier } from './epochs.ts';
 import { createExplorerClient } from './rpc.ts';
+import { forgetReceipt, readReceipt, saveReceipt } from './receipts.ts';
 import { type ProofBundle, type WatchBlocksResponse } from './gen/constantinople/explorer/v1/explorer_pb.ts';
 import { bytesEqual, fromHex, parseAccountKeyHex, toHex } from './codec.ts';
 import {
@@ -32,8 +33,23 @@ const ACCOUNT_OPERATION_BYTES = 65;
  */
 const MAX_TRANSACTION_BYTES = 81 + 4 + 16 + 528 + 1 + 24 * 32;
 
-/** Verifies the BLAKE3 MMR transaction log proofs. */
-const verifier = new QmdbProofVerifier({ merkleFamily: 'mmr', hashFamily: 'blake3' });
+// The block stream and balance reads need only the account and certificate verifier.
+let historyVerifier: Promise<QmdbProofVerifier> | undefined;
+
+/** Start fetching the proof verifier while the relayer or indexer prepares a response. */
+export function prewarmTransactionProof() {
+    void transactionVerifier().catch(() => {});
+}
+
+function transactionVerifier(): Promise<QmdbProofVerifier> {
+    return historyVerifier ??= loadTransactionVerifier();
+}
+
+async function loadTransactionVerifier() {
+    const { initQmdbWasm, QmdbProofVerifier } = await import('@exowarexyz/qmdb');
+    await initQmdbWasm();
+    return new QmdbProofVerifier({ merkleFamily: 'mmr', hashFamily: 'blake3' });
+}
 
 interface CertificateContext {
     readonly verifier: EpochVerifier;
@@ -42,7 +58,7 @@ interface CertificateContext {
     lastVerified?: { readonly certificate: Uint8Array; readonly target: Omit<CertifiedTarget, 'sequenceNumber'> };
 }
 
-/** Verifier initializations keyed by normalized verification material, at most four. */
+/** Each network and indexer pair shares pending reads and verified checkpoints. */
 const certificateInitializations = new Map<string, Promise<CertificateContext>>();
 
 interface CommonOptions {
@@ -68,6 +84,8 @@ export interface BlockBundleOptions extends CommonOptions {
 
 export interface TransactionBundleOptions extends CommonOptions {
     readonly digest: string;
+    /** Only wallet history retains receipts across reloads of the current tab. */
+    readonly historyKey?: string;
 }
 
 interface TransactionRow {
@@ -208,45 +226,72 @@ export interface VerifiedTransactionBundle extends VerifiedTransactionProof {
     readonly blockDigest: Uint8Array;
 }
 
-/** Starts verifier and QMDB WebAssembly initialization before the first proof arrives. */
-export async function prewarmProofVerification(material: string): Promise<void> {
-    await Promise.all([certificateContext(material), initQmdbWasm()]);
-}
-
 /** Fetches and verifies one page of account state and activity. */
 export async function loadAccountBundle(options: AccountBundleOptions): Promise<VerifiedAccountBundle> {
     const request = accountRequest(options);
-    return verifyAccountBundle(request, await loadEnvelope(request, () => createExplorerClient(request.indexerUrl).getAccount({
+    startVerification(request, request.includeTransactions);
+    const bundle = await createExplorerClient(request.indexerUrl).getAccount({
         account: fromHex(request.account),
         cursor: request.cursor ?? undefined, at: request.at?.height, digest: request.at?.blockDigest,
         activity: request.includeTransactions, accountLocation: request.accountLocation,
-    }, { signal: request.signal }), 'account'));
+    }, { signal: request.signal });
+    request.signal?.throwIfAborted();
+    return verifyAccountEnvelope(request, proofBundleInput(bundle, 'account'));
 }
 
 /** Fetches and verifies one page of a block's transactions. */
 export async function loadBlockBundle(options: BlockBundleOptions): Promise<VerifiedBlockBundle> {
     const request = blockRequest(options);
-    return verifyBlockBundle(request, await loadEnvelope(request, () => createExplorerClient(request.indexerUrl).getBlock({ height: request.height, offset: request.offset }, { signal: request.signal }), 'block'));
+    startVerification(request, true);
+    const bundle = await createExplorerClient(request.indexerUrl).getBlock({
+        height: request.height, offset: request.offset,
+    }, { signal: request.signal });
+    request.signal?.throwIfAborted();
+    return verifyBlockEnvelope(request, proofBundleInput(bundle, 'block'));
 }
 
-/** Fetches and verifies one transaction at its exact inclusion height and block index. */
+/** Verifies one transaction at its exact inclusion height and block index. */
 export async function loadTransactionBundle(options: TransactionBundleOptions): Promise<VerifiedTransactionBundle> {
     const request = transactionRequest(options);
-    return verifyTransactionBundle(request, await loadEnvelope(request, () => createExplorerClient(request.indexerUrl).getTransaction({ digest: fromHex(request.digest) }, { signal: request.signal }), 'transaction'));
+    startVerification(request, true);
+
+    // Each receipt must prove the requested digest again under this network’s checkpoint.
+    if (request.historyKey) {
+        const cached = readReceipt(request.historyKey, request.digest);
+        if (cached) {
+            try {
+                return await verifyTransactionEnvelope(request, proofBundleInput(cached, 'transaction'));
+            } catch {
+                request.signal?.throwIfAborted();
+                forgetReceipt(request.historyKey, request.digest);
+            }
+        }
+    }
+
+    // Fetch only when this tab lacks a valid receipt.
+    const bundle = await createExplorerClient(request.indexerUrl).getTransaction({
+        digest: fromHex(request.digest),
+    }, { signal: request.signal });
+    return verifyTransactionEvidence(request, bundle);
 }
 
-/**
- * Verifies a transaction bundle that arrived with a submission report. It passes the same bounds
- * and checks as a fetched bundle, so where the bytes came from does not matter.
- */
+/** The relayer and indexer must prove the same transaction facts. */
 export async function verifyTransactionEvidence(options: TransactionBundleOptions, evidence: ProofBundle): Promise<VerifiedTransactionBundle> {
     const request = transactionRequest(options);
-    return verifyTransactionBundle(request, await loadEnvelope(request, async () => evidence, 'transaction'));
+    request.signal?.throwIfAborted();
+    const proof = await verifyTransactionEnvelope(request, proofBundleInput(evidence, 'transaction'));
+    if (request.historyKey) saveReceipt(request.historyKey, request.digest, evidence);
+    return proof;
 }
 
 export async function verifyAccountBundle(options: AccountBundleOptions, raw: unknown): Promise<VerifiedAccountBundle> {
-    const request = accountRequest(options);
-    const envelope = parseEnvelope(raw, Number(TRANSACTION_PAGE));
+    return verifyAccountEnvelope(accountRequest(options), parseEnvelope(raw, Number(TRANSACTION_PAGE)));
+}
+
+async function verifyAccountEnvelope(
+    request: ReturnType<typeof accountRequest>,
+    envelope: Envelope,
+): Promise<VerifiedAccountBundle> {
     const target = await certifiedTarget(request, envelope);
     if (request.at && (target.height !== request.at.height || !bytesEqual(target.blockDigest, request.at.blockDigest))) {
         throw new Error('account bundle does not match requested snapshot');
@@ -279,10 +324,15 @@ export async function verifyAccountBundle(options: AccountBundleOptions, raw: un
 }
 
 export async function verifyBlockBundle(options: BlockBundleOptions, raw: unknown): Promise<VerifiedBlockBundle> {
+    return verifyBlockEnvelope(blockRequest(options), parseEnvelope(raw, Number(TRANSACTION_PAGE)));
+}
+
+async function verifyBlockEnvelope(
+    request: ReturnType<typeof blockRequest>,
+    envelope: Envelope,
+): Promise<VerifiedBlockBundle> {
     // Authenticate the ancestry from the covering certificate to the block's parent. Those headers
     // fix the block's own append interval.
-    const request = blockRequest(options);
-    const envelope = parseEnvelope(raw, Number(TRANSACTION_PAGE));
     if (envelope.account !== null) throw new Error('block bundle contains account proof');
     const target = await certifiedTarget(request, envelope);
     const { block, blockDigest, start, end } = await owningBlock(target, envelope, request.height, request.signal);
@@ -317,9 +367,14 @@ export async function verifyBlockBundle(options: BlockBundleOptions, raw: unknow
 }
 
 export async function verifyTransactionBundle(options: TransactionBundleOptions, raw: unknown): Promise<VerifiedTransactionBundle> {
+    return verifyTransactionEnvelope(transactionRequest(options), parseEnvelope(raw, 1));
+}
+
+async function verifyTransactionEnvelope(
+    request: ReturnType<typeof transactionRequest>,
+    envelope: Envelope,
+): Promise<VerifiedTransactionBundle> {
     // Bind the row to its owning block's append interval to authenticate its height and index.
-    const request = transactionRequest(options);
-    const envelope = parseEnvelope(raw, 1);
     if (envelope.account !== null || envelope.transactions.length !== 1 || envelope.nextCursor !== null) {
         throw new Error('single transaction bundle has invalid cardinality');
     }
@@ -341,52 +396,55 @@ export async function verifyTransactionBundle(options: TransactionBundleOptions,
 
 type BundleKind = 'account' | 'block' | 'transaction';
 
-async function loadEnvelope(options: CommonOptions, load: () => Promise<ProofBundle>, kind: BundleKind): Promise<unknown> {
+// Overlap compilation with the RPC. Balance-only reads never need the history verifier.
+function startVerification(options: CommonOptions, activity: boolean) {
     options.signal?.throwIfAborted();
-    const initialization = Promise.all([
-        prewarmProofVerification(options.simplexVerificationMaterial),
-        ...(kind === 'account' ? [initAccountProofWasm()] : []),
-    ]).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
-    const bundle = await load();
-    options.signal?.throwIfAborted();
-    const raw = proofBundleInput(bundle, kind);
-    const initialized = await initialization;
-    if (!initialized.ok) throw initialized.error;
-    options.signal?.throwIfAborted();
-    return raw;
+    void initAccountProofWasm().catch(() => {});
+    if (activity) prewarmTransactionProof();
 }
 
-/** Converts bounded protobuf fields to the verifier's canonical inputs without trusting metadata. */
-export function proofBundleInput(bundle: ProofBundle, kind: BundleKind): unknown {
-    const bytes = (value: Uint8Array, label: string, maximum: number) => {
-        if (!(value instanceof Uint8Array) || value.length > maximum) throw new Error(`invalid or oversized ${label}`);
-        return toHex(value);
+/** Own the bounded protobuf bytes across asynchronous verification. */
+export function proofBundleInput(bundle: ProofBundle, kind: BundleKind): Envelope {
+    const bytes = (value: Uint8Array, label: string, maximum: number, minimum = 1) => {
+        if (!(value instanceof Uint8Array) || value.length < minimum || value.length > maximum) {
+            throw new Error(`invalid or oversized ${label}`);
+        }
+        return new Uint8Array(value);
     };
-    if (bundle.headers.length > MAX_HEADERS || bundle.transactions.length > Number(TRANSACTION_PAGE)) throw new Error('oversized proof bundle');
+    const limit = kind === 'transaction' ? 1 : Number(TRANSACTION_PAGE);
+    if (bundle.headers.length > MAX_HEADERS || bundle.transactions.length > limit) throw new Error('oversized proof bundle');
     const next = bundle.nextCursor;
     if (next.case !== undefined && next.case !== (kind === 'account' ? 'activityCursor' : kind === 'block' ? 'blockOffset' : undefined)) {
         throw new Error('proof bundle cursor does not match requested view');
     }
+
+    // Keep the certificate, headers, bodies and proofs binary all the way to WebAssembly.
     return {
         certificate: bytes(bundle.certificate, 'certificate', MAX_FINALIZATION_CERTIFICATE_BYTES),
         headers: bundle.headers.map((header) => bytes(header, 'execution header', MAX_EXECUTION_HEADER_BYTES)),
-        sequenceNumber: u64(bundle.sequenceNumber, 'Store sequence').toString(),
+        sequenceNumber: u64(bundle.sequenceNumber, 'Store sequence'),
         account: bundle.account ? {
-            location: u64(bundle.account.location, 'account location').toString(),
+            location: u64(bundle.account.location, 'account location'),
             proof: bytes(bundle.account.proof, 'account proof', MAX_PROOF_BYTES),
-            writeHeight: u64(bundle.account.writeHeight, 'account write height').toString(),
-            encodedOperation: bytes(bundle.account.encodedOperation, 'account operation', ACCOUNT_OPERATION_BYTES),
+            writeHeight: u64(bundle.account.writeHeight, 'account write height'),
+            encodedOperation: bytes(bundle.account.encodedOperation, 'account operation', ACCOUNT_OPERATION_BYTES, ACCOUNT_OPERATION_BYTES),
         } : null,
         transactions: bundle.transactions.map((row) => ({
-            location: u64(row.location, 'transaction location').toString(),
+            location: u64(row.location, 'transaction location'),
             body: bytes(row.body, 'signed transaction', MAX_TRANSACTION_BYTES),
-            height: u64(row.height, 'transaction height').toString(), index: row.index, role: row.role,
-            senderIndex: u64(row.senderIndex, 'sender index').toString(), recipientIndex: u64(row.recipientIndex, 'recipient index').toString(),
+            height: u64(row.height, 'transaction height'), ...transactionPosition(row.index, row.role),
+            senderIndex: u64(row.senderIndex, 'sender index'), recipientIndex: u64(row.recipientIndex, 'recipient index'),
         })),
         transactionsProof: bundle.transactionsProof === undefined ? null : bytes(bundle.transactionsProof, 'transaction multiproof', MAX_PROOF_BYTES),
-        nextCursor: next.case === 'activityCursor' ? bytes(next.value, 'account cursor', 8)
+        nextCursor: next.case === 'activityCursor' ? toHex(bytes(next.value, 'account cursor', 8, 8))
             : next.case === 'blockOffset' ? u64(next.value, 'block offset').toString() : null,
     };
+}
+
+function transactionPosition(index: unknown, role: unknown) {
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > 0xffffffff) throw new Error('invalid transaction index');
+    if (role !== undefined && role !== 0 && role !== 1) throw new Error('invalid transaction role');
+    return { index, role };
 }
 
 async function certifiedTarget(
@@ -394,16 +452,16 @@ async function certifiedTarget(
     envelope: Pick<Envelope, 'certificate' | 'sequenceNumber'>,
 ): Promise<CertifiedTarget> {
     options.signal?.throwIfAborted();
-    const context = await certificateContext(options.simplexVerificationMaterial);
+    const context = await certificateContext(options.simplexVerificationMaterial, options.indexerUrl);
     options.signal?.throwIfAborted();
     let verified = context.lastVerified;
 
     // Reuse the cached target only for byte-identical certificates, since the certificate bytes
     // include the execution header bound to the signed commitment.
     if (!verified || !bytesEqual(verified.certificate, envelope.certificate)) {
-        const target = await context.verifier.verify(envelope.certificate, async (firstEpoch, count) => {
+        const target = await context.verifier.verify(envelope.certificate, async (firstEpoch, count, signal) => {
             const client = createExplorerClient(options.indexerUrl);
-            const response = await client.getEpochHandoffs({ firstEpoch, count }, { signal: options.signal });
+            const response = await client.getEpochHandoffs({ firstEpoch, count }, { signal });
             return response.certificates;
         }, options.signal);
         verified = { certificate: envelope.certificate.slice(), target };
@@ -502,7 +560,7 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
     if (envelope.transactionsProof === null) throw new Error('transaction page is missing its multiproof');
 
     // The history commitment binds the body digest and both participant indices.
-    const transactions = await Promise.all(envelope.transactions.map(decodeTransaction));
+    const transactions = envelope.transactions.map(decodeTransaction);
     const expectations = new Map<bigint, Uint8Array>();
     for (let index = 0; index < transactions.length; index++) {
         const transaction = transactions[index]!;
@@ -520,6 +578,7 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
         expectations.set(row.location, value);
     }
     const expected = [...expectations].sort(([left], [right]) => left < right ? -1 : 1).map(([location, value]) => ({ location, value }));
+    const verifier = await transactionVerifier();
     const proof = await verifier.verifyFixedKeylessAppends(envelope.transactionsProof, { tip: target.transactionsTip - 1n }, target.transactionsRoot, expected);
     return transactions.map((transaction) => ({ ...transaction, proof: {
         location: transaction.location, tip: target.transactionsTip - 1n,
@@ -527,7 +586,7 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
     } }));
 }
 
-async function decodeTransaction(row: TransactionRow): Promise<CanonicalTransaction> {
+function decodeTransaction(row: TransactionRow): CanonicalTransaction {
     // The native decoder verifies the complete signature and wallet path
     // before any field contributes to the page or its inclusion proof.
     const body = row.body;
@@ -544,9 +603,7 @@ function parseEnvelope(raw: unknown, pageSize: number): Envelope {
     const headers = array(value.headers, 'headers', MAX_HEADERS).map((entry) => hex(entry, 'execution header', 1, MAX_EXECUTION_HEADER_BYTES));
     const transactions = array(value.transactions, 'transactions', pageSize).map((entry) => {
         const row = record(entry, 'transaction row');
-        if (!Number.isInteger(row.index) || (row.index as number) < 0 || (row.index as number) > 0xffffffff) throw new Error('invalid transaction index');
-        if (row.role !== undefined && row.role !== 0 && row.role !== 1) throw new Error('invalid transaction role');
-        return { location: decimal(row.location, 'transaction location'), body: hex(row.body, 'signed transaction', 1, MAX_TRANSACTION_BYTES), height: decimal(row.height, 'transaction height'), index: row.index as number, role: row.role as number | undefined, senderIndex: decimal(row.senderIndex, 'sender index'), recipientIndex: decimal(row.recipientIndex, 'recipient index') };
+        return { location: decimal(row.location, 'transaction location'), body: hex(row.body, 'signed transaction', 1, MAX_TRANSACTION_BYTES), height: decimal(row.height, 'transaction height'), ...transactionPosition(row.index, row.role), senderIndex: decimal(row.senderIndex, 'sender index'), recipientIndex: decimal(row.recipientIndex, 'recipient index') };
     });
     const account = value.account === null ? null : record(value.account, 'account proof');
     if (value.nextCursor !== null && (typeof value.nextCursor !== 'string' || value.nextCursor.length > 48)) throw new Error('invalid next cursor');
@@ -560,15 +617,15 @@ function parseEnvelope(raw: unknown, pageSize: number): Envelope {
     };
 }
 
-function certificateContext(material: string): Promise<CertificateContext> {
-    const key = material.trim().toLowerCase();
-    if (!/^[0-9a-f]{88}$/.test(key)) throw new Error('invalid Simplex verification material');
+function certificateContext(material: string, indexerUrl: string): Promise<CertificateContext> {
+    const genesis = material.trim().toLowerCase();
+    if (!/^[0-9a-f]{88}$/.test(genesis)) throw new Error('invalid Simplex verification material');
+    const key = JSON.stringify([genesis, indexerUrl.replace(/\/+$/, '')]);
     let pending = certificateInitializations.get(key);
 
-    // Share one initialization per material. A failure is evicted so the next request retries, and
-    // the oldest entry is evicted beyond four.
+    // Retry failed initialization and bound the number of retained contexts.
     if (!pending) {
-        pending = initAccountProofWasm().then(() => ({ verifier: new EpochVerifier(fromHex(key)) }));
+        pending = initAccountProofWasm().then(() => ({ verifier: new EpochVerifier(fromHex(genesis)) }));
         certificateInitializations.set(key, pending);
         pending.catch(() => { if (certificateInitializations.get(key) === pending) certificateInitializations.delete(key); });
         if (certificateInitializations.size > 4) certificateInitializations.delete(certificateInitializations.keys().next().value!);

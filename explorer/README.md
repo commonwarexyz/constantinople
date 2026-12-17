@@ -22,8 +22,10 @@ is kept for 30 days in a cookie scoped to this genesis. A reload in the
 same epoch needs no committee request. A resumed block stream stops at
 each signed boundary before sending blocks from the next epoch. A browser
 that opens at the chain tip fetches any missing boundaries from
-`GetEpochHandoffs` in pages of up to seven. Clearing cookies starts verification
-from genesis. Treat the application origin and its storage as trusted.
+`GetEpochHandoffs` in pages of up to seven. The feed and a page share
+overlapping requests from the same checkpoint. Each verifies its own target.
+A historical receipt may need handoffs from genesis when the cookie covers
+a newer epoch. Treat the application origin and checkpoint cookie as trusted.
 
 The demo wallet stores an unencrypted seed in IndexedDB. It reserves a
 one-time slot in a strict read-write transaction before signing, so another
@@ -72,11 +74,17 @@ Account nonce advancement and missing indexed metadata do not prove rejection, s
 unresolved submissions keep their reservations. Reload retries proof errors after
 backend or verifier repairs.
 
-Wallet state, account pages, and transaction reconciliation each use one
-combined response from `explorer-indexer`. It contains the certificate, account
-inclusion proof, signed transaction bodies, and one transaction multi-proof
-for the page. WebAssembly initialization overlaps the request. The browser
-verifies the certificate and proofs locally, recomputes transaction digests,
+The wallet keeps verified receipt bytes up to 64 KiB each in tab storage,
+separate from signing keys and nonce reservations. On reload it verifies
+each receipt again, fetching missing or invalid proofs by digest. Settled
+transactions covered by the current balance need no extra balance request.
+Clearing settled rows removes their cached receipts.
+
+Each account or block page gets one proof bundle from `explorer-indexer`.
+A page with activity includes signed transaction bodies and one multiproof.
+The browser starts the transaction verifier while loading a page or submitting
+a transfer. The block feed and balance-only reads skip that download.
+The browser verifies the certificate and proofs locally, recomputes transaction digests,
 and derives sender, recipient, value, and nonce from their authenticated bodies.
 Each transaction proof authenticates its body digest and both participants'
 history indices. Account rows show the requested account's authenticated index;
@@ -107,9 +115,10 @@ Each proof binds the requested key and the exact state root and operation tip
 from the certificate. The state database has no absence proofs. The indexer
 reports an account without an update as not found, which is not authenticated.
 The account page then shows the address and a plain `account not found` line.
-The wallet shows the chain's default balance marked `new account`, since such an
-account can spend it at once, and shows no certificate or proof cells until the
-account has an update. The certificate cell's age counts up from the certified
+On first lookup the wallet labels the default 100 demo units as a new account
+and shows no certificate or proof. A later miss cannot replace a verified
+balance. At zero, copy the address to receive funds, then refresh to see the
+new proof and send again. The certificate cell's age counts up from the certified
 timestamp: red after 60 seconds, amber for a browser clock mismatch. A recent timestamp
 provides an as-of observation, not a guarantee of the globally newest head.
 The transaction nonce remains a local draft. Persisted proof status is reverified

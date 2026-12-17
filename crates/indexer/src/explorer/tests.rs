@@ -2127,29 +2127,30 @@ fn transaction_reads_share_one_round_and_the_sequence_covers_each() {
         let gate = &environment.store.gate;
 
         // Block 2 has its own certificate below the newest target, so its
-        // transaction needs five reads once that certificate is known.
+        // transaction needs four reads once that certificate is known.
         let digest = *fixture.blocks[1].transactions[0].message_digest();
         let request = proto::GetTransactionRequest {
             digest: digest.as_ref().to_vec(),
             ..Default::default()
         };
+        gate.take_log();
         let expected = Box::pin(transaction(
             &Explorer::new(&client).unwrap(),
             request.clone(),
         ))
         .await
         .unwrap();
+        let lookups = gate
+            .take_log()
+            .into_iter()
+            .filter(|query| query.is_body_lookup() && query.key.ends_with(digest.as_ref()))
+            .count();
+        assert_eq!(lookups, 1, "one row supplies the location and signed body");
         let certificate = physical(
             SIMPLEX_PREFIX_VALUE,
             &keys::finalization_by_height(Height::new(2)),
         );
-        let body = move |query: &StoreQuery| {
-            query
-                .key
-                .windows(32)
-                .any(|window| window == digest.as_ref())
-        };
-        let session_reads: [(&str, Matcher); 4] = [
+        let session_reads: [(&str, Matcher); 3] = [
             (
                 "publication target",
                 Box::new(|query| query.is("Get", PUBLICATION_TARGET_PREFIX_VALUE)),
@@ -2160,15 +2161,7 @@ fn transaction_reads_share_one_round_and_the_sequence_covers_each() {
             ),
             (
                 "ancestor hint",
-                Box::new(move |query| {
-                    query.namespace() == Some(SQL_META_PREFIX_VALUE) && !body(query)
-                }),
-            ),
-            (
-                "body",
-                Box::new(move |query| {
-                    query.namespace() == Some(SQL_META_PREFIX_VALUE) && body(query)
-                }),
+                Box::new(|query| query.namespace() == Some(SQL_META_PREFIX_VALUE)),
             ),
         ];
 
@@ -2181,10 +2174,10 @@ fn transaction_reads_share_one_round_and_the_sequence_covers_each() {
             let hold = gate.hold(
                 move |query| query.method == "Get" && query.key == probe,
                 |_| true,
-                5,
+                4,
             );
             let (bundle, top) = join(Box::pin(transaction(&explorer, request.clone())), async {
-                // All five reads wait together, each requiring the sequence the
+                // All four reads wait together, each requiring the sequence the
                 // certificate was read at.
                 let held = gate.gathered(hold).await;
                 assert!(
@@ -2207,6 +2200,55 @@ fn transaction_reads_share_one_round_and_the_sequence_covers_each() {
             assert!(top > floor);
             assert_eq!(bundle.sequence_number, top, "{name}");
             assert_same_evidence(&bundle, &expected);
+        }
+        environment.close().await;
+    });
+}
+
+#[test]
+fn batched_pages_read_one_multiproof_and_one_body_batch() {
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        // Serve both read plans from the same publication.
+        let fixture = fixture(context.child("state_fixture")).await;
+        let (environment, client) = Box::pin(gated(context, &fixture)).await;
+        let gate = &environment.store.gate;
+        let parallel = router(&client, None).unwrap();
+        let batched = router_with_page_reads(&client, None, true).unwrap();
+        let block = proto::GetBlockRequest {
+            height: 2,
+            ..Default::default()
+        };
+        let account = proto::GetAccountRequest {
+            account: fixture.account.as_ref().to_vec(),
+            ..Default::default()
+        };
+
+        // The proof and bodies must cover the full page in both plans.
+        for (method, request) in [
+            (proto::GetBlockRequest::METHOD, block.encode_to_vec()),
+            (proto::GetAccountRequest::METHOD, account.encode_to_vec()),
+        ] {
+            let (status, expected) = post(&parallel, method, request.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            let bundle = proto::ProofBundle::decode_from_slice(&expected).unwrap();
+            assert_eq!(bundle.transactions.len(), TRANSACTION_PAGE as usize);
+
+            // Count the physical Store requests behind the browser response.
+            gate.take_log();
+            let (status, actual) = post(&batched, method, request).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(actual, expected);
+            let reads = gate.take_log();
+            let proofs = reads
+                .iter()
+                .filter(|query| query.is("GetMany", TRANSACTIONS_QMDB_PREFIX_VALUE))
+                .count();
+            assert_eq!(proofs, 1, "{method}");
+            assert_eq!(
+                reads.iter().filter(|q| q.is_body_lookup()).count(),
+                1,
+                "{method}"
+            );
         }
         environment.close().await;
     });

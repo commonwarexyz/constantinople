@@ -13,13 +13,14 @@ import {
     accountKeyFromPublicKey,
     encodeSignedTransaction,
     encodeTransactionBatch,
-    parseAccountKeyHex,
+    fromHex,
     parseU64,
     toHex,
 } from './codec';
 import { submittedTransactionHistoryKey } from './historyKey';
 import { AccountHistorySession, accountHistoryContextKey } from './accountHistory';
 import { readStoredHistory } from './historyStorage';
+import { forgetReceipt } from './receipts';
 import { buildHistogram, formatAverageTxPerBlock } from './histogram';
 import { type VerifiedBlock, subscribeBlocks } from './indexer';
 import { appendVerifiedBatch, EMPTY_FEED, shownCount, shownFeed, type FeedState } from './feedState';
@@ -28,7 +29,7 @@ import {
     loadAccountBundle,
     loadBlockBundle,
     loadTransactionBundle,
-    prewarmProofVerification,
+    prewarmTransactionProof,
     verifyTransactionEvidence,
 } from './proofBundle';
 import {
@@ -163,9 +164,6 @@ interface WalletRefresh {
     readonly accountKey: string;
     readonly controller: AbortController;
     promise: Promise<void>;
-
-    /** Set when a finalization arrives mid-read, so one more read follows the current one. */
-    again: boolean;
 }
 
 interface AccountPageData {
@@ -216,7 +214,7 @@ export default function App() {
     const [walletAddress, setWalletAddress] = useState<{ wallet: ActiveWallet; key: string } | null>(null);
     const walletAccountKey = walletAddress && walletAddress.wallet === wallet ? walletAddress.key : null;
 
-    const [walletMessage, setWalletMessage] = useState('demo keys stay in this browser');
+    const [walletMessage, setWalletMessage] = useState('');
     const [account, setAccount] = useState<WalletAccountState | null>(null);
     const [accountMessage, setAccountMessage] = useState('account metadata unavailable');
 
@@ -224,6 +222,8 @@ export default function App() {
     // account state may predate, or zero. It stands until account state certified at or above it
     // is shown, and `isAccountBehind` mirrors it for rendering.
     const accountFloorRef = useRef(0n);
+    // Reconciliations can finish after the render that launched them.
+    const accountHeightRef = useRef(0n);
     const [isAccountBehind, setIsAccountBehind] = useState(false);
     const [toKey, setToKey] = useState('');
     const [value, setValue] = useState('1');
@@ -340,7 +340,7 @@ export default function App() {
         void restoreWalletSession().then((restored) => {
             if (!cancelled && restored) {
                 setWallet((current) => current ?? restored);
-                setWalletMessage('wallet open');
+                setWalletMessage('');
             }
         }).catch((error) => {
             if (!cancelled) {
@@ -446,12 +446,6 @@ export default function App() {
         };
         window.addEventListener('popstate', onPopState);
         return () => window.removeEventListener('popstate', onPopState);
-    }, []);
-
-    // Start verifier initialization at load so the first proof does not wait for WebAssembly. A
-    // failure surfaces again when a proof load initializes the verifier.
-    useEffect(() => {
-        void prewarmProofVerification(simplexVerificationMaterial).catch(() => {});
     }, []);
 
     // Publish each verified page atomically. Pagination retains the preceding page until then.
@@ -644,6 +638,7 @@ export default function App() {
                 indexerUrl,
                 simplexVerificationMaterial,
                 digest: tx.digest,
+                historyKey,
                 signal: reconciliation.controller.signal,
             })
                 .then((proof) => {
@@ -661,7 +656,7 @@ export default function App() {
                         markTransactionFinalized(proof, proofObservedAt, current),
                     );
                     if (wallet !== null && activeHistoryKeyRef.current === historyKey) {
-                        void refreshAccount(true);
+                        void refreshAccount(proof.height);
                     }
                 })
                 .catch((error) => {
@@ -720,14 +715,15 @@ export default function App() {
     // Reads current account state without activity. Requests for the same wallet share one
     // read, and a read for a replaced wallet is aborted. `floor` raises the account floor, and
     // the reads repeat until one is certified at or above it.
-    const refreshAccount = (afterFinalization = false, floor = 0n): Promise<void> => {
+    const refreshAccount = (floor = 0n): Promise<void> => {
         if (!wallet || !walletAccountKey) return Promise.resolve();
+
+        // Rechecking a saved receipt cannot make an already newer balance stale.
+        if (floor > 0n && floor <= accountHeightRef.current) return Promise.resolve();
         if (floor > accountFloorRef.current) accountFloorRef.current = floor;
         if (accountFloorRef.current > 0n) setIsAccountBehind(true);
         const existing = walletRefreshRef.current;
         if (existing?.wallet === wallet && existing.accountKey === walletAccountKey) {
-            // A finalization during the read needs one later read to include it.
-            existing.again ||= afterFinalization;
             return existing.promise;
         }
         existing?.controller.abort();
@@ -741,16 +737,15 @@ export default function App() {
             walletHistorySession.isCurrent(request) && activeWalletRef.current === wallet &&
             activeWalletKeyRef.current === walletAccountKey;
         const refresh: WalletRefresh = {
-            wallet, accountKey: walletAccountKey, controller, again: false,
+            wallet, accountKey: walletAccountKey, controller,
             promise: Promise.resolve(),
         };
         const promise = (async () => {
             const started = Date.now();
             let behind = 0;
 
-            // Read again when a finalization arrived during the previous read.
-            do {
-                refresh.again = false;
+            // Concurrent receipts raise the same floor while a read is in flight.
+            while (current()) {
                 // A wallet that is behind already reads `updating` under its balance.
                 if (accountFloorRef.current === 0n) setAccountMessage('loading account proof');
 
@@ -774,10 +769,16 @@ export default function App() {
                         txCount: bundle.account.txCount, writeHeight: bundle.account.writeHeight,
                         timestampMs: bundle.account.timestampMs,
                     };
-                    setAccount(nextAccount);
-                    setCommittedNonceState(accountNonceState(nextAccount));
-                    setAccountMessage('');
-                    stale = bundle.target.height < accountFloorRef.current;
+                    // Keep the latest verified balance while the indexer catches up.
+                    stale = snapshot.height < accountFloorRef.current;
+                    if (snapshot.height >= accountHeightRef.current) {
+                        accountHeightRef.current = snapshot.height;
+                        setAccount(nextAccount);
+                        setCommittedNonceState(accountNonceState(nextAccount));
+                        setAccountMessage('');
+                    } else {
+                        setAccountMessage(stale ? '' : 'received an older account proof');
+                    }
                     if (!stale) {
                         accountFloorRef.current = 0n;
                         setIsAccountBehind(false);
@@ -785,17 +786,17 @@ export default function App() {
                 } catch (error) {
                     if (!current()) return;
                     const failure = accountLookupFailure(error);
-                    if (failure.notFound) setAccount({ status: 'not-found', wallet, accountKey: walletAccountKey });
-                    setAccountMessage(failure.notFound ? '' : failure.message);
+
+                    // A missing update cannot replace a balance the browser has proved.
                     stale = failure.notFound && accountFloorRef.current > 0n;
+                    const isNew = failure.notFound && !stale && accountHeightRef.current === 0n;
+                    if (isNew) setAccount({ status: 'not-found', wallet, accountKey: walletAccountKey });
+                    setAccountMessage(isNew || stale ? '' : failure.notFound ? 'no newer account proof available' : failure.message);
                 }
-                if (stale) {
-                    behind += 1;
-                    refresh.again = await waitForRetry(
-                        reconciliationRetryDelay(behind, Date.now() - started), controller.signal,
-                    );
-                }
-            } while (refresh.again && current());
+                if (!stale) return;
+                behind += 1;
+                await waitForRetry(reconciliationRetryDelay(behind, Date.now() - started), controller.signal);
+            }
         })().finally(() => {
             if (walletRefreshRef.current === refresh) walletRefreshRef.current = null;
         });
@@ -808,6 +809,7 @@ export default function App() {
     useEffect(() => {
         setAccount(null);
         accountFloorRef.current = 0n;
+        accountHeightRef.current = 0n;
         setIsAccountBehind(false);
         committedNonceRef.current = emptyNonceState();
         applyLocalNonceReservations();
@@ -824,27 +826,15 @@ export default function App() {
         };
     }, [wallet, walletAccountKey]);
 
-    const handleCreateWallet = async () => {
+    const handleOpenWallet = async (key?: string) => {
         setWalletMessage('opening WOTS+C wallet');
         try {
-            const nextWallet = await createWallet();
+            const nextWallet = key ? await openWallet(key) : await createWallet();
             walletHistorySession.invalidate();
             setWallet(nextWallet);
-            setWalletMessage('wallet open');
+            setWalletMessage('');
         } catch (error) {
-            setWalletMessage(error instanceof Error ? error.message : String(error));
-        }
-    };
-
-    const handleSignIn = async (key: string) => {
-        setWalletMessage('opening WOTS+C wallet');
-        try {
-            const nextWallet = await openWallet(key);
-            walletHistorySession.invalidate();
-            setWallet(nextWallet);
-            setWalletMessage('wallet open');
-        } catch (error) {
-            setWalletMessage(error instanceof Error ? error.message : String(error));
+            setWalletMessage(errorMessage(error));
         }
     };
 
@@ -856,7 +846,10 @@ export default function App() {
             setStorageError(storageErrorMessage(error));
         }
         setWallet(null);
-        setWalletMessage('demo keys stay in this browser');
+        setWalletMessage('');
+        setSubmitMessage('');
+        setToKey('');
+        setValue('1');
     };
 
     const copyValue = async (value: string) => {
@@ -992,7 +985,11 @@ export default function App() {
             consumeNonce(committedNonceRef.current, BigInt(transaction.nonce)) === null);
 
     const clearSubmittedTransactionHistory = () => {
-        const retained = history.filter((transaction) => !canClearSubmittedTransaction(transaction));
+        const retained = history.filter((transaction) => {
+            if (!canClearSubmittedTransaction(transaction)) return true;
+            if (historyKey) forgetReceipt(historyKey, transaction.digest);
+            return false;
+        });
         setHistory(retained);
         if (historyKey !== null) {
             const error = writeHistory(historyKey, retained);
@@ -1041,8 +1038,14 @@ export default function App() {
         let reservedNonce: bigint | null = null;
         let submitted: { digest: string; historyKey: string } | null = null;
         try {
-            const parsedToKey = parseAccountKeyHex(toKey);
-            const parsedValue = parseU64(value, 'value');
+            // Invalid drafts must not spend a one-time signing key.
+            const recipient = normalizeAccountInput(toKey);
+            if (!recipient) throw new Error('Enter a 64-digit hexadecimal recipient address.');
+            const parsedToKey = fromHex(recipient);
+            const parsedValue = parseU64(value, 'Amount');
+            if (parsedValue === 0n) throw new Error('Enter an amount greater than zero.');
+            const balance = walletAccount?.status === 'verified' ? walletAccount.balance : DEFAULT_ACCOUNT_BALANCE;
+            if (parsedValue > balance) throw new Error('Amount exceeds the displayed balance.');
             const previousNonce = nextNonceRef.current;
             const parsedNonce = nextAvailableNonce(previousNonce);
             const nextNonce = consumeNonce(previousNonce, parsedNonce);
@@ -1089,6 +1092,8 @@ export default function App() {
             submitted = { digest: encoded.digestHex, historyKey: originHistoryKey };
             setSubmitMessage('submitting');
 
+            // Compile the history verifier while waiting for the signed receipt.
+            prewarmTransactionProof();
             const status = await submitTransactions(
                 indexerUrl,
                 encodeTransactionBatch([encoded.bytes]),
@@ -1128,7 +1133,7 @@ export default function App() {
             // bundle. A row without verified evidence waits for the indexer's bundle.
             if (outcome.evidence !== undefined) {
                 const verified = await verifyTransactionEvidence({
-                    indexerUrl, simplexVerificationMaterial, digest: encoded.digestHex,
+                    indexerUrl, simplexVerificationMaterial, digest: encoded.digestHex, historyKey: originHistoryKey,
                 }, outcome.evidence).catch(() => null);
                 const verifiedAt = Date.now();
                 updateSubmittedHistory(
@@ -1138,7 +1143,7 @@ export default function App() {
                         : markTransactionFinalized(verified, verifiedAt, current),
                 );
                 if (verified !== null && activeHistoryKeyRef.current === originHistoryKey) {
-                    void refreshAccount(true, verified.height);
+                    void refreshAccount(verified.height);
                 }
             }
         } catch (error) {
@@ -1175,13 +1180,8 @@ export default function App() {
                 reservedNoncesRef.current.delete(reservedNonce);
                 applyLocalNonceReservations();
             }
-            setSubmitMessage(
-                currentSubmission !== null && !rejected
-                    ? 'delivery uncertain. reconciling by transaction digest'
-                    : error instanceof Error
-                        ? error.message
-                        : String(error),
-            );
+            // Once submitted, the transaction row owns the delivery and verification status.
+            setSubmitMessage(currentSubmission ? '' : errorMessage(error));
         } finally {
             submissionInProgressRef.current = false;
             if (submitted !== null) {
@@ -1194,7 +1194,7 @@ export default function App() {
     return (
         <div className="app">
             <div className="app__container">
-                <header className={isMenuOpen ? 'app__header app__header--menu-open' : 'app__header'}>
+                <header inert={isWalletOpen} className={isMenuOpen ? 'app__header app__header--menu-open' : 'app__header'}>
                     <h1 className="app__title">
                         <span className="accent">constantinople</span> /{' '}
                         <button
@@ -1233,7 +1233,7 @@ export default function App() {
                         {storageError}
                     </div>
                 )}
-                <main className="app__main app__main--minimal">
+                <main inert={isWalletOpen} className="app__main app__main--minimal">
                     <section className="explorer-stage" aria-label="block explorer">
                         {lookupAccount ? (
                             <AccountPage
@@ -1288,38 +1288,45 @@ export default function App() {
                     </section>
                 </main>
                 {isWalletOpen && (
-                    <WalletModal onClose={() => setIsWalletOpen(false)}>
-                        <WalletPanel
-                            wallet={wallet}
-                            walletAccountKey={walletAccountKey}
-                            walletMessage={walletMessage}
-                            account={walletAccount}
-                            accountMessage={accountMessage}
-                            isAccountBehind={isAccountBehind}
-                            toKey={toKey}
-                            value={value}
-                            nonce={nonce}
-                            submitMessage={submitMessage}
-                            isSubmitting={isSubmitting}
-                            canClearSubmittedTransactions={history.some(canClearSubmittedTransaction)}
-                            spinner={spinner}
-                            onCreateWallet={handleCreateWallet}
-                            onSignIn={handleSignIn}
-                            onSignOut={handleSignOut}
-                            onRefreshAccount={() => { void refreshAccount(); }}
-                            onClearSubmittedTransactions={clearSubmittedTransactionHistory}
-                            onCopy={copyValue}
-                            onToKeyChange={setToKey}
-                            onValueChange={setValue}
-                            onSubmit={submitTransfer}
-                        />
-                        <TransactionHistory
-                            transactions={history}
-                            signedInAccountKey={signedInAccountKey}
-                            onCopy={copyValue}
-                            onOpenAddress={openAccountPage}
-                            onOpenTransaction={openTransactionPage}
-                        />
+                    <WalletModal
+                        onClose={() => setIsWalletOpen(false)}
+                        actions={wallet && <>
+                            <button type="button" onClick={handleSignOut} disabled={isSubmitting}>switch</button>
+                            <button type="button" onClick={() => { void refreshAccount(); }}
+                                disabled={!walletAccountKey || accountMessage === 'loading account proof'}>
+                                refresh
+                            </button>
+                        </>}
+                    >
+                        {!wallet ? (
+                            <WalletChooser message={walletMessage} spinner={spinner} onOpen={handleOpenWallet} />
+                        ) : <>
+                            <WalletPanel
+                                wallet={wallet}
+                                walletAccountKey={walletAccountKey}
+                                account={walletAccount}
+                                accountMessage={accountMessage}
+                                isAccountBehind={isAccountBehind}
+                                toKey={toKey}
+                                value={value}
+                                nonce={nonce}
+                                submitMessage={submitMessage}
+                                isSubmitting={isSubmitting}
+                                spinner={spinner}
+                                onCopy={copyValue}
+                                onToKeyChange={(next) => { setToKey(next); setSubmitMessage(''); }}
+                                onValueChange={(next) => { setValue(next); setSubmitMessage(''); }}
+                                onSubmit={submitTransfer}
+                            />
+                            <TransactionHistory
+                                transactions={history}
+                                signedInAccountKey={signedInAccountKey}
+                                onClear={history.some(canClearSubmittedTransaction) ? clearSubmittedTransactionHistory : undefined}
+                                onCopy={copyValue}
+                                onOpenAddress={openAccountPage}
+                                onOpenTransaction={openTransactionPage}
+                            />
+                        </>}
                     </WalletModal>
                 )}
                 {copyToast && <TerminalToast message={copyToast} />}
@@ -1426,7 +1433,8 @@ function AccountPage({
                     <button disabled={!hasNext} onClick={onNext}>next</button>
                 </div>
             </div>
-            <PageStatus message={activityError || (loading && !retainingPage ? target ? 'refreshing verified selection' : 'verifying account evidence' : '')} />
+            <PageStatus message={activityError} pending={loading && !retainingPage
+                ? target ? 'refreshing account' : 'verifying account evidence' : ''} />
             <div className="account-tx-list">
                 {!target && <PendingTransactionRow includeDigest />}
                 {target && transactions.length === 0 && (
@@ -1518,8 +1526,8 @@ function BlockPage({
                     <button disabled={loading || !pageIsCurrent || bundle?.nextOffset == null} onClick={onNext}>next</button>
                 </div>
             </div>
-            <PageStatus message={message || (loading && !bundle ? 'verifying block evidence' : '')} />
-            {bundle && bundle.transactions.length === 0 && <div className="account-tx-row">no transactions in this block</div>}
+            <PageStatus message={message} pending={loading && !bundle ? 'verifying block evidence' : ''} />
+            {bundle && bundle.transactions.length === 0 && <div className="account-tx-row account-tx-row--empty">no transactions in this block</div>}
             <div className="account-tx-list">
                 {!bundle && <PendingTransactionRow includeDigest />}
                 {bundle?.transactions.map((transaction) => (
@@ -1574,7 +1582,7 @@ function TransactionPage({ digest, bundle, message, loading, onCopy, onOpenAddre
                     <ProofDatum verified={!!bundle} pending={!bundle} label="transaction proof" value={bundle ? <span className="proof-badge">op{bundle.tip} / 1L</span> : '—'} />
                 </div>
             </div>
-            <PageStatus message={message || (loading ? 'verifying transaction evidence' : '')} />
+            <PageStatus message={message} pending={loading ? 'verifying transaction evidence' : ''} />
             {!transaction && <PendingTransactionRow />}
             {transaction && <div className="account-tx-row">
                 <div className="account-tx-row__main">
@@ -1634,8 +1642,13 @@ function CertificateDatum({ target, latest = false }: {
     );
 }
 
-function PageStatus({ message }: { message: string }) {
-    return <div className="page-status" role="status">{message || '\u00a0'}</div>;
+function PageStatus({ message, pending }: { message: string; pending?: string }) {
+    return (
+        <div className="page-status" role="status">
+            {!message && pending && <><span className="tx-proof-spinner" aria-hidden="true" />{' '}</>}
+            {message || pending || '\u00a0'}
+        </div>
+    );
 }
 
 function PendingTransactionRow({ includeDigest = false }: { includeDigest?: boolean }) {
@@ -1653,9 +1666,11 @@ function PendingTransactionRow({ includeDigest = false }: { includeDigest?: bool
 
 function WalletModal({
     children,
+    actions,
     onClose,
 }: {
     children: React.ReactNode;
+    actions: React.ReactNode;
     onClose: () => void;
 }) {
     useEffect(() => {
@@ -1675,12 +1690,14 @@ function WalletModal({
                 if (event.target === event.currentTarget) onClose();
             }}
         >
-            <section className="modal__panel" role="dialog" aria-modal="true" aria-label="wallet">
+            <section className={actions ? 'modal__panel' : 'modal__panel modal__panel--chooser'}
+                role="dialog" aria-modal="true" aria-label="wallet">
                 <header className="modal__header">
                     <h2>wallet</h2>
-                    <button className="modal__close" onClick={onClose}>
-                        close
-                    </button>
+                    <div className="wallet__actions">
+                        {actions}
+                        <button className="modal__close" type="button" onClick={onClose}>close</button>
+                    </div>
                 </header>
                 {children}
             </section>
@@ -1688,33 +1705,61 @@ function WalletModal({
     );
 }
 
+function WalletChooser({ message, spinner, onOpen }: {
+    message: string;
+    spinner: string;
+    onOpen: (key?: string) => void;
+}) {
+    const [wallets, setWallets] = useState<string[] | null>(null);
+    const [error, setError] = useState('');
+    const opening = message === 'opening WOTS+C wallet';
+
+    useEffect(() => {
+        let cancelled = false;
+        void listWallets().then((keys) => {
+            if (!cancelled) setWallets(keys);
+        }).catch((error) => {
+            if (!cancelled) setError(errorMessage(error));
+        });
+        return () => { cancelled = true; };
+    }, []);
+
+    return (
+        <section className="wallet wallet-chooser">
+            {wallets && wallets.length > 0 && (
+                <div>
+                    <div className="account-page__subhead"><h3>saved in this browser</h3></div>
+                    {wallets.map((key) => (
+                        <button key={key} type="button" className="wallet-chooser__row"
+                            aria-label={`open ${key.slice(2)}`} disabled={opening} onClick={() => onOpen(key)}>
+                            <span>{shortHex(key.slice(2))}</span>
+                            <span className="wallet-chooser__open">open</span>
+                        </button>
+                    ))}
+                </div>
+            )}
+            <div className="wallet-chooser__intro">
+                <p>New wallets start with {DEFAULT_ACCOUNT_BALANCE.toString()} demo units.</p>
+                <p className="wallet__hint">This browser stores your WOTS+C keys unencrypted. Clearing site data deletes them.</p>
+            </div>
+            <button className="wallet-chooser__create" type="button" disabled={opening || !wallets}
+                onClick={() => onOpen()}>create wallet</button>
+            {(message || error) && (
+                <div className="wallet__status" role="status">
+                    <SpinnerText active={opening} spinner={spinner}>{message || error}</SpinnerText>
+                </div>
+            )}
+        </section>
+    );
+}
+
 function WalletPanel({
-    wallet,
-    walletAccountKey,
-    walletMessage,
-    account,
-    accountMessage,
-    isAccountBehind,
-    toKey,
-    value,
-    nonce,
-    submitMessage,
-    isSubmitting,
-    canClearSubmittedTransactions,
-    spinner,
-    onCreateWallet,
-    onSignIn,
-    onSignOut,
-    onRefreshAccount,
-    onClearSubmittedTransactions,
-    onCopy,
-    onToKeyChange,
-    onValueChange,
-    onSubmit,
+    wallet, walletAccountKey, account, accountMessage, isAccountBehind,
+    toKey, value, nonce, submitMessage, isSubmitting, spinner,
+    onCopy, onToKeyChange, onValueChange, onSubmit,
 }: {
-    wallet: ActiveWallet | null;
+    wallet: ActiveWallet;
     walletAccountKey: string | null;
-    walletMessage: string;
     account: WalletAccountState | null;
     accountMessage: string;
     isAccountBehind: boolean;
@@ -1723,87 +1768,39 @@ function WalletPanel({
     nonce: string;
     submitMessage: string;
     isSubmitting: boolean;
-    canClearSubmittedTransactions: boolean;
     spinner: string;
-    onCreateWallet: () => void;
-    onSignIn: (key: string) => void;
-    onSignOut: () => void;
-    onRefreshAccount: () => void;
-    onClearSubmittedTransactions: () => void;
     onCopy: (value: string) => void;
     onToKeyChange: (value: string) => void;
     onValueChange: (value: string) => void;
     onSubmit: () => void;
 }) {
-    const [wallets, setWallets] = useState<string[]>([]);
-    useEffect(() => {
-        if (wallet) return;
-        let cancelled = false;
-        void listWallets().then((keys) => {
-            if (!cancelled) setWallets(keys);
-        }).catch(() => {});
-        return () => { cancelled = true; };
-    }, [wallet]);
-    const isWalletLoading = walletMessage === 'opening WOTS+C wallet';
-    const showWalletMessage = walletMessage !== '' && walletMessage !== 'wallet open';
-    const isAccountLoading = accountMessage === 'loading account proof';
-    const walletAccountDisplay = walletAccountKey?.toLowerCase() ?? 'no wallet open';
     const verified = account?.status === 'verified' ? account : null;
     const isNew = account?.status === 'not-found';
+    const loading = accountMessage === 'loading account proof';
 
     return (
         <section className="wallet">
-            <div className="wallet__header">
-                {showWalletMessage && (
-                    <div className="wallet__status" role="status">
-                        <SpinnerText active={isWalletLoading} spinner={spinner}>
-                            {walletMessage}
-                        </SpinnerText>
-                    </div>
-                )}
-                <div className="wallet__actions">
-                    {!wallet && wallets.map((key) => (
-                        <button key={key} disabled={isWalletLoading} onClick={() => onSignIn(key)}>
-                            open {shortHex(key.slice(2))}
-                        </button>
-                    ))}
-                    {!wallet && <button disabled={isWalletLoading} onClick={onCreateWallet}>new wallet</button>}
-                    {wallet && (
-                        <button onClick={onRefreshAccount}>
-                            <SpinnerText active={isAccountLoading} spinner={spinner}>
-                                refresh
-                            </SpinnerText>
-                        </button>
-                    )}
-                    {wallet && canClearSubmittedTransactions && (
-                        <button onClick={onClearSubmittedTransactions}>reset</button>
-                    )}
-                    {wallet && <button onClick={onSignOut}>close wallet</button>}
-                </div>
-            </div>
-            <div className="account-page__line">
-                <span className="account-page__prompt">address</span>
-                <CopyableValue
-                    disabled={!walletAccountKey}
-                    plain
-                    value={walletAccountDisplay}
-                    onCopy={onCopy}
-                />
-            </div>
+            <button className="wallet__address" type="button" disabled={!walletAccountKey}
+                onClick={() => walletAccountKey && onCopy(walletAccountKey)}>
+                <span className="account-page__prompt">copy address</span>
+                <span>{walletAccountKey ?? '—'}</span>
+            </button>
             <div className="wallet__grid">
                 <div className="wallet__cell">
                     <span>balance</span>
-                    <strong>{verified ? verified.balance.toString() : isNew ? DEFAULT_ACCOUNT_BALANCE.toString() : 'unknown'}</strong>
+                    <strong className={!account ? 'page-pending' : undefined}>
+                        {verified ? verified.balance.toString() : isNew ? DEFAULT_ACCOUNT_BALANCE.toString() : '—'}
+                    </strong>
                     <small>
                         {isAccountBehind
                             ? <SpinnerText active spinner={spinner}>updating</SpinnerText>
-                            : verified ? `nonce ${verified.nonce.base.toString()} / ${verified.txCount.toString()} txs` : isNew ? 'new account' : '\u00a0'}
+                            : verified ? `nonce ${verified.nonce.base.toString()} / ${verified.txCount.toString()} txs` : isNew ? 'new account · demo balance' : '\u00a0'}
                     </small>
                 </div>
                 <div className="wallet__cell">
                     <span>local nonce</span>
                     <strong>{nonce}</strong>
-                    {wallet && <small>WOTS+C · {wallet.remaining} keys left</small>}
+                    <small>WOTS+C · {wallet.remaining} keys left</small>
                 </div>
                 {verified && (
                     <div className="wallet__evidence account-proof-grid__evidence">
@@ -1816,46 +1813,34 @@ function WalletPanel({
                     </div>
                 )}
             </div>
-            {wallet && <PageStatus message={accountMessage} />}
-            <form
-                className="transfer"
-                onSubmit={(event) => {
-                    event.preventDefault();
-                    onSubmit();
-                }}
-            >
-                <label>
-                    <span>to</span>
-                    <input
-                        value={toKey}
-                        onChange={(event) => onToKeyChange(event.target.value)}
-                        placeholder="recipient address"
-                        spellCheck={false}
-                        disabled={!wallet}
-                    />
-                </label>
-                <label>
-                    <span>amount</span>
-                    <input
-                        value={value}
-                        onChange={(event) => onValueChange(event.target.value)}
-                        inputMode="numeric"
-                        disabled={!wallet}
-                    />
-                </label>
-                <button
-                    className="transfer__submit"
-                    disabled={!wallet || !wallet.remaining || isSubmitting}
-                    type="submit"
-                >
-                    submit
-                </button>
-            </form>
-            {isSubmitting && submitMessage && (
-                <div className="wallet__status">
-                    <SpinnerText active spinner={spinner}>
-                        {submitMessage}
-                    </SpinnerText>
+            {accountMessage && (
+                <div className="wallet__status" role="status">
+                    <SpinnerText active={loading} spinner={spinner}>{accountMessage}</SpinnerText>
+                </div>
+            )}
+            {!wallet.remaining ? (
+                <div className="wallet__status">All signing keys are spent. Switch to another wallet to send funds.</div>
+            ) : verified?.balance === 0n ? (
+                <div className="wallet__status">Share your address to receive demo units, then refresh your balance.</div>
+            ) : (
+                <form className="transfer" onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
+                    <label>
+                        <span>to</span>
+                        <input value={toKey} onChange={(event) => onToKeyChange(event.target.value)}
+                            placeholder="recipient address" spellCheck={false} autoComplete="off" disabled={isSubmitting} />
+                    </label>
+                    <label>
+                        <span>amount</span>
+                        <input value={value} onChange={(event) => onValueChange(event.target.value)}
+                            inputMode="numeric" disabled={isSubmitting} />
+                    </label>
+                    <button className="transfer__submit" type="submit"
+                        disabled={!account || !toKey.trim() || !value.trim() || isSubmitting}>send</button>
+                </form>
+            )}
+            {submitMessage && (
+                <div className={isSubmitting ? 'wallet__status' : 'verification-error'} role="status">
+                    <SpinnerText active={isSubmitting} spinner={spinner}>{submitMessage}</SpinnerText>
                 </div>
             )}
         </section>
@@ -1992,12 +1977,14 @@ function SpinnerText({
 function TransactionHistory({
     transactions,
     signedInAccountKey,
+    onClear,
     onCopy,
     onOpenAddress,
     onOpenTransaction,
 }: {
     transactions: SubmittedTransaction[];
     signedInAccountKey: string | null;
+    onClear?: () => void;
     onCopy: (value: string) => void;
     onOpenAddress: (value: string) => void;
     onOpenTransaction: (digest: string) => void;
@@ -2012,6 +1999,7 @@ function TransactionHistory({
                 <h3>submitted transactions</h3>
                 {signedInAccountKey && (
                     <div className="account-page__pager">
+                        {onClear && <button type="button" onClick={onClear}>clear settled</button>}
                         <button type="button" onClick={() => onOpenAddress(signedInAccountKey)}>view account</button>
                     </div>
                 )}
@@ -2200,9 +2188,9 @@ function StatusBadge({ status, spinner, height }: { status: Status; spinner: str
     }
     if (status.kind === 'error') {
         return (
-            <span className="app__status error">
-                <span className="dot" />
-                {status.message}
+            <span className="app__status error" role="status">
+                <span className="dot" aria-hidden="true" />
+                <span>{status.message}</span>
             </span>
         );
     }
@@ -2344,8 +2332,8 @@ function HomeFeed({ feed, onOpenBlock, onCopy }: { feed: FeedState; onCopy: (val
             />
             {feed.publishedProofTarget && (
                 <div className="epoch-proof">
-                    <VerifiedEvidence>WOTS+C · epoch {feed.publishedProofTarget.epoch.toString()}</VerifiedEvidence>
-                    <span>super root</span>
+                    <VerifiedEvidence>epoch {feed.publishedProofTarget.epoch.toString()}</VerifiedEvidence>
+                    <span>committee root</span>
                     <CopyableValue plain value={feed.publishedProofTarget.superRoot} onCopy={onCopy} />
                 </div>
             )}
