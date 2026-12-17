@@ -19,7 +19,9 @@ The browser checks each signer path and WOTS+C vote, the signed coding
 commitment and the BLAKE3 digest of the complete header. Only a signed
 boundary can introduce a successor root. The latest authenticated checkpoint
 is kept for 30 days in a cookie scoped to this genesis. A reload in the
-same epoch needs no committee request. Missing epochs come from
+same epoch needs no committee request. A resumed block stream stops at
+each signed boundary before sending blocks from the next epoch. A browser
+that opens at the chain tip fetches any missing boundaries from
 `GetEpochHandoffs` in pages of up to seven. Clearing cookies starts verification
 from genesis. Treat the application origin and its storage as trusted.
 

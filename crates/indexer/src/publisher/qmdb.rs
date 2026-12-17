@@ -1618,7 +1618,7 @@ mod tests {
         let transactions = queued_range(&encode_operations(&transaction_operations), 1, 2);
         let upload = queued_upload(1, state, transactions);
         let encoded = upload.encode();
-        assert_eq!(&encoded[..6], &[0x43, 0x51, 0x55, 0x45, 0, 2]);
+        assert_eq!(&encoded[..6], b"CQUE\0\x04");
         let decoded = QueuedFinalizedUpload::<Blake3, Identity, VoteTree>::decode_cfg(
             encoded.clone(),
             &QueuedFinalizedUploadCfg::default(),

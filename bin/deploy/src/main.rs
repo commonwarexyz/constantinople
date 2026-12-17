@@ -1756,7 +1756,7 @@ mod tests {
             &config_path,
             format!(
                 "vote_schedule: {}\nnum_validators: 4\n",
-                material.vote_schedule.clone()
+                material.vote_schedule
             ),
         )
         .expect("failed to write config");

@@ -2,7 +2,7 @@ use super::{
     Application, Databases, StateSyncTarget, TransactionHistoryTarget, genesis_block,
     history::parent_transactions_inactivity_floor,
 };
-use commonware_codec::{DecodeExt as _, Encode, EncodeSize as _, Write as _};
+use commonware_codec::{DecodeExt as _, Encode, EncodeSize as _, FixedSize as _, Write as _};
 use commonware_consensus::{
     Handoff,
     simplex::{marshal::ancestry, types::Context as SimplexContext},
@@ -34,7 +34,8 @@ use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
     Account, AccountKey, Block, Header, LazySignedTransaction, Nonce, Sealable, SealedBlock,
-    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
+    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, TransactionSignature,
+    Wallet,
     epoch::{Identity, PrivateKey},
     fixtures::wallet,
     proposal::MAXIMUM_BLOCK_SIZE,
@@ -255,14 +256,13 @@ fn sized_unverified_block(
         LazySignedTransaction::<blake3::Blake3>::decode(encoded)
             .expect("lazy framing should decode without materializing the invalid payload")
     };
-    let transaction = lazy(256);
-    let prefix_size = header.encode_size() + state_sync.encode_size();
-    let count = (encoded_size - prefix_size) / transaction.encode_size();
+    // Reserve the count prefix before filling the last frame with the remainder.
+    let transaction = lazy(Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE);
+    let body_bytes = encoded_size - header.encode_size() - state_sync.encode_size();
+    let frame = transaction.encode_size();
+    let count = (body_bytes - (body_bytes / frame).encode_size()) / frame;
     let mut body = vec![transaction; count - 1];
-    let remaining = encoded_size
-        - prefix_size
-        - count.encode_size()
-        - body.iter().map(|tx| tx.encode_size()).sum::<usize>();
+    let remaining = body_bytes - count.encode_size() - body.len() * frame;
     let payload_size = remaining - remaining.encode_size();
     body.push(lazy(payload_size));
     let block = Block {

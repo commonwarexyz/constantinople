@@ -505,11 +505,14 @@ async fn shared_publication_batch_catches_up_by_certified_height_without_losing_
     let fixture = Fixture::open().await;
     let chain = Chain::new(std::iter::repeat_n(0, 4163)).await;
     fixture.rows(&chain, 1..=4163).await;
-    let certificates = (64..=4096)
+    let certificates = (64..EPOCH_LENGTH)
         .step_by(64)
-        .chain([4160, 4163])
+        .chain((EPOCH_LENGTH - 1..4163).step_by(64))
+        .chain([4163])
         .collect::<Vec<_>>();
-    fixture.evidence(&chain, 1..=4163, certificates).await;
+    fixture
+        .evidence(&chain, 1..=4163, certificates.iter().copied())
+        .await;
     assert!(
         fixture
             .explorer
@@ -525,14 +528,14 @@ async fn shared_publication_batch_catches_up_by_certified_height_without_losing_
 
     let mut after = 0;
     let mut delivered = Vec::new();
-    while after < 4163 {
+    for expected in certificates {
         let (head, event) = fixture
             .explorer
             .block_event(Some(after))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(head, (after + 64).min(4163));
+        assert_eq!(head, expected);
         chain.assert_batch(&event, head, after.max(1));
         assert_eq!(event.sequence_number, sequence);
         if after > 0 {
@@ -712,6 +715,51 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
 }
 
 #[tokio::test]
+async fn resumed_feed_delivers_the_signed_boundary_before_the_next_epoch() {
+    let fixture = Fixture::open().await;
+    let chain = Chain::new(std::iter::repeat_n(0, EPOCH_LENGTH as usize)).await;
+    let last = EPOCH_LENGTH - 1;
+    let after = last - 1;
+
+    // The later certificate already exists when the client reconnects.
+    // Its ancestry contains the boundary, but cannot authenticate a new key.
+    fixture.rows(&chain, after..=EPOCH_LENGTH).await;
+    fixture.evidence(&chain, after..=last, [EPOCH_LENGTH]).await;
+    fixture.publish(&chain, after..=EPOCH_LENGTH).await;
+    assert!(
+        fixture
+            .explorer
+            .block_event(Some(after))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Only the signed boundary supplies the next verifier to the stream.
+    fixture.evidence(&chain, [], [last]).await;
+    let mut checkpoint = chain.committees[0].checkpoint;
+    for expected in [last, EPOCH_LENGTH] {
+        let (head, event) = fixture
+            .explorer
+            .block_event(Some(expected - 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, expected);
+        chain.assert_batch(&event, head, head - 1);
+        let verified = constantinople_account_proof::finality::verify_finalization(
+            checkpoint,
+            &event.certificate,
+        )
+        .unwrap();
+        if head == last {
+            checkpoint = verified.header.next_epoch.unwrap();
+        }
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn handoffs_require_the_published_boundary_at_every_epoch() {
     let fixture = Fixture::open().await;
     let chain = Chain::new(std::iter::repeat_n(0, 2 * EPOCH_LENGTH as usize)).await;
@@ -742,19 +790,30 @@ async fn handoffs_require_the_published_boundary_at_every_epoch() {
 }
 
 #[tokio::test]
-async fn sparse_certificates_enforce_the_4096_height_gap() {
+async fn sparse_block_proofs_enforce_the_4096_header_limit() {
     let chain = Chain::new(std::iter::repeat_n(0, 4098)).await;
     for (head, allowed) in [(4097, true), (4098, false)] {
         let fixture = Fixture::open().await;
         fixture.rows(&chain, 1..=4098).await;
         fixture.evidence(&chain, 1..=4098, head..=4098).await;
         fixture.publish(&chain, 1..=4098).await;
-        let result = fixture.explorer.block_event(Some(1)).await;
+        // A historical lookup can use a remote descendant. A resumed stream
+        // always stops at the next signed boundary.
+        let result = block(
+            &fixture.explorer,
+            proto::GetBlockRequest {
+                height: 2,
+                ..Default::default()
+            },
+        )
+        .await;
         if allowed {
-            let (height, event) = result.unwrap().unwrap();
-            assert_eq!(height, head);
-            chain.assert_batch(&event, head, 1);
-            assert_eq!(event.headers.len(), 4096);
+            let bundle = result.unwrap();
+            assert_eq!(bundle.headers.len(), 4096);
+            assert_eq!(
+                bundle.headers.last().unwrap(),
+                &chain.header(1).encode().to_vec()
+            );
         } else {
             assert_eq!(result.unwrap_err().0, ErrorCode::ResourceExhausted);
         }
