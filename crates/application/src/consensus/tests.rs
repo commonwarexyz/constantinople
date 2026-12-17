@@ -2,7 +2,7 @@ use super::{
     Application, Databases, StateSyncTarget, TransactionHistoryTarget, genesis_block,
     history::parent_transactions_inactivity_floor,
 };
-use commonware_codec::{DecodeExt as _, Encode, EncodeSize as _, FixedSize as _, Write as _};
+use commonware_codec::{Encode, EncodeSize as _};
 use commonware_consensus::{
     Handoff,
     simplex::{marshal::ancestry, types::Context as SimplexContext},
@@ -34,10 +34,9 @@ use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
     Account, AccountKey, Block, Header, LazySignedTransaction, Nonce, Sealable, SealedBlock,
-    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, TransactionSignature,
-    Wallet,
+    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
     epoch::{Identity, PrivateKey},
-    fixtures::wallet,
+    fixtures::{key_use, sized_block_body, wallet},
     proposal::MAXIMUM_BLOCK_SIZE,
 };
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
@@ -250,22 +249,7 @@ fn sized_unverified_block(
     state_sync: StateSyncProof<blake3::Digest>,
     encoded_size: usize,
 ) -> TestBlock {
-    let lazy = |payload_size: usize| {
-        let mut encoded = Vec::new();
-        payload_size.write(&mut encoded);
-        encoded.resize(encoded.len() + payload_size, 0xff);
-        LazySignedTransaction::<blake3::Blake3>::decode(encoded)
-            .expect("lazy framing should decode without materializing the invalid payload")
-    };
-    // Reserve the count prefix before filling the last frame with the remainder.
-    let transaction = lazy(Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE);
-    let body_bytes = encoded_size - header.encode_size() - state_sync.encode_size();
-    let frame = transaction.encode_size();
-    let count = (body_bytes - (body_bytes / frame).encode_size()) / frame;
-    let mut body = vec![transaction; count - 1];
-    let remaining = body_bytes - count.encode_size() - body.len() * frame;
-    let payload_size = remaining - remaining.encode_size();
-    body.push(lazy(payload_size));
+    let body = sized_block_body(encoded_size - header.encode_size() - state_sync.encode_size());
     let block = Block {
         header,
         state_sync,
@@ -348,13 +332,14 @@ fn propose_rejects_oversized_transaction_source_output() {
         let count = MAXIMUM_BLOCK_SIZE / sample.encode_size() + 1;
         let transactions = (0..count)
             .map(|nonce| {
-                let unsigned = Transaction::new(
+                let mut payment = Transaction::new(
                     sender.public_key(),
                     recipient.public_key(),
                     NonZeroU64::MIN,
                     nonce as u64,
-                )
-                .seal(&mut blake3::Blake3::default());
+                );
+                payment.key = key_use(payment.nonce);
+                let unsigned = payment.seal(&mut blake3::Blake3::default());
                 SignedTransaction::new_unchecked(unsigned, sample.signature().clone())
             })
             .collect();

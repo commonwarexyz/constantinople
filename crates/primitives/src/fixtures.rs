@@ -1,4 +1,4 @@
-//! Deterministic keys for isolated tests.
+//! Deterministic keys and block bodies for isolated tests.
 
 use crate::{
     Wallet,
@@ -6,6 +6,39 @@ use crate::{
 };
 use commonware_cryptography::{Blake3, Hasher};
 use commonware_utils::TryCollect;
+
+/// A body of exactly `size` encoded bytes near the block limit. Only the framing is valid.
+pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>> {
+    use crate::{LazySignedTransaction, Transaction, TransactionSignature};
+    use commonware_codec::{DecodeExt as _, EncodeSize as _, FixedSize as _, Write as _};
+    use commonware_cryptography::blake3;
+
+    // Clone a minimum frame to share its deferred payload across most of the body.
+    let filler = |len: usize| {
+        let mut encoded = Vec::new();
+        len.write(&mut encoded);
+        encoded.resize(encoded.len() + len, 0xff);
+        LazySignedTransaction::decode(encoded).expect("valid lazy transaction frame")
+    };
+    let minimum = Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE;
+    let transaction = filler(minimum);
+    let frame = transaction.encode_size();
+    let count = (size - (size / frame).encode_size()) / frame;
+    let mut body = vec![transaction; count];
+
+    // Distribute the remainder without exceeding any one signature's path bound.
+    let mut tail = size - count.encode_size() - count * frame;
+    for item in &mut body {
+        if tail == 0 {
+            break;
+        }
+        let extra = tail.min(TransactionSignature::MAX_SIZE - TransactionSignature::MIN_SIZE);
+        *item = filler(minimum + extra);
+        tail -= extra;
+    }
+    assert_eq!(body.encode_size(), size);
+    body
+}
 
 /// Synthetic consecutive slot commitments for settlement without a signature check.
 pub const fn key_use(position: u64) -> crate::KeyUse {

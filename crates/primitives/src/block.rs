@@ -763,26 +763,7 @@ mod tests {
     fn encoded_block_with_size(size: usize) -> Vec<u8> {
         let mut encoded = test_header().encode().to_vec();
         StateSyncProof::initial::<blake3::Blake3>().write(&mut encoded);
-        let minimum_transaction =
-            crate::Transaction::<blake3::Digest>::SIZE + crate::TransactionSignature::MIN_SIZE;
-        let framed_transaction = minimum_transaction + minimum_transaction.encode_size();
-        let body_bytes = size - encoded.len();
-        let count = body_bytes / framed_transaction;
-        let count = (body_bytes - count.encode_size()) / framed_transaction;
-        count.write(&mut encoded);
-
-        // Spread the tail over several deferred bodies without exceeding the path bound.
-        let slack = crate::TransactionSignature::MAX_SIZE - crate::TransactionSignature::MIN_SIZE;
-        let mut tail = size - encoded.len() - count * framed_transaction;
-        for _ in 0..count {
-            let extra = tail.min(slack);
-            tail -= extra;
-            let len = minimum_transaction + extra;
-            assert_eq!(len.encode_size(), minimum_transaction.encode_size());
-            len.write(&mut encoded);
-            encoded.resize(encoded.len() + len, 0);
-        }
-        assert_eq!(tail, 0);
+        crate::fixtures::sized_block_body(size - encoded.len()).write(&mut encoded);
         encoded
     }
 
