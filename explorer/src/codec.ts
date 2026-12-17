@@ -93,7 +93,7 @@ export function fromHex(value: string): Uint8Array {
 
 export async function accountKeyFromPublicKey(publicKey: Uint8Array): Promise<Uint8Array> {
     assertByteLength(publicKey, PUBLIC_KEY_BYTES, 'public key');
-    if (publicKey[0] !== WOTS_C_SCHEME) throw new Error('expected a WOTS+C wallet root');
+    if (publicKey[0] !== WOTS_C_SCHEME) throw new Error('unsupported wallet address format');
     return publicKey.slice(1);
 }
 

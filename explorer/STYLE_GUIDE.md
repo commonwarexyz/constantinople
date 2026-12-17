@@ -127,7 +127,7 @@ A cell may carry one secondary line: a label-sized dim line that never wraps, su
 wallet balance's `nonce <n> / <n> txs`. The line keeps its height while empty, so the grid does
 not move when the value it describes arrives.
 
-**Certified age.** Every WOTS+C CERT cell shows height, epoch, view and age together,
+**Certified age.** Every CERTIFICATE cell shows height, epoch, view and age together,
 as in `h512 / e2 v1 (14s ago)`. On narrow panels the age can move to the next line.
 Account pages and the wallet compare the certified timestamp with the browser clock.
 The age is green while recent, red after a minute and amber when the clock is behind
@@ -141,10 +141,10 @@ verified evidence keeps its styling during refresh; request errors remain separa
 describe the specific evidence, not the authenticity of the site or the freshness of account state.
 
 **Shared proof.** Account, block, and transaction pages show their shared TRANSACTION PROOF once
-beside WOTS+C CERT. Show the authenticated root operation and covered-leaf count together
+beside CERTIFICATE. Show the authenticated root operation and covered-leaf count together
 (`op<index> / <n>L`). There are no byte sizes, averages, per-row proof badges, or tooltips. The
 ACCOUNT PROOF cell shows the account update's proven location and writing height
-(`loc <n> / h<height>`). The adjacent WOTS+C CERT identifies the covering snapshot.
+(`loc <n> / h<height>`). The adjacent CERTIFICATE identifies the covering snapshot.
 Empty pages have no multiproof to mark as verified. Keep each proof number intact. Whole fields and ages can wrap.
 Below 24ch, summary values use `--text-sm` to keep shortened hashes on one line.
 
@@ -173,12 +173,12 @@ wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
   List saved addresses with `sign in with passkey` above the introduction. Show the recovery
   code only during creation. Keep it selectable and wrap the entire code on narrow screens.
 - **Open wallet.** Put `lock` and `refresh` in accent text beside the filled `close` button.
-  The `copy address` prompt and full address form one target. Wrap the address on phones.
+  The `address` label and full address form one copy target. Wrap the address on phones.
   Label LOCAL NONCE as the next payment. Keep signing mechanics out of the balance grid.
 - **Balance.** Use a dim dash while loading. A missing update on first lookup shows the
   demo default with `new account · demo balance` and no proof styling. Keep any verified
   balance during refresh. Show the proven nonce and transaction count below it, or a spinner
-  and `updating` while a verified transfer is newer. Use the account page’s WOTS+C CERT and
+  and `updating` while a verified transfer is newer. Use the account page’s CERTIFICATE and
   ACCOUNT PROOF cells, including certified age, only after verifying the update.
 - **Signing slots.** Keep slots 0 through 7 in a single row between the balance and transfer form.
   Below 66ch, move the row under the label and ready count. Mark signing and pending slots in

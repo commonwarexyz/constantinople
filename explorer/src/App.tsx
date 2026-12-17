@@ -1648,7 +1648,7 @@ function CertificateDatum({ target, latest = false }: {
 }) {
     return (
         <ProofDatum
-            label="WOTS+C cert"
+            label="certificate"
             verified={!!target}
             pending={!target}
             value={target
@@ -1879,8 +1879,9 @@ function WalletPanel({
     return (
         <section className="wallet">
             <button className="wallet__address" type="button" disabled={!walletAccountKey}
+                aria-label={walletAccountKey ? `copy address ${walletAccountKey}` : undefined}
                 onClick={() => walletAccountKey && onCopy(walletAccountKey)}>
-                <span className="account-page__prompt">copy address</span>
+                <span className="account-page__prompt">address</span>
                 <span>{walletAccountKey ?? '—'}</span>
             </button>
             <div className="wallet__grid">

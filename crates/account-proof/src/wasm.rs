@@ -65,7 +65,7 @@ pub fn verify_finalization(checkpoint: &[u8], bytes: &[u8]) -> Result<JsValue, J
     let trust =
         Checkpoint::decode(Copying(checkpoint)).map_err(|_| invalid("invalid epoch checkpoint"))?;
     let verified = finality::verify_finalization(trust, bytes)
-        .ok_or_else(|| invalid("invalid WOTS+C finalization or certified header"))?;
+        .ok_or_else(|| invalid("invalid finalization or certified header"))?;
     let result = header_object(&verified.header)?;
     Reflect::set(
         &result,
@@ -128,7 +128,7 @@ fn header_object(header: &finality::ExecutionHeader) -> Result<Object, JsValue> 
 pub fn verify_transaction(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     finality::verify_transaction(bytes)
         .map(|digest| digest.0.to_vec())
-        .ok_or_else(|| invalid("invalid WOTS+C transaction signature or wallet proof"))
+        .ok_or_else(|| invalid("invalid transaction signature or wallet proof"))
 }
 
 /// The database commits each slot reservation before calling `sign`.

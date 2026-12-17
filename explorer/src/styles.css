@@ -883,7 +883,7 @@ button:disabled {
 
 .wallet__address {
     display: grid;
-    grid-template-columns: 12ch minmax(0, 1fr);
+    grid-template-columns: max-content minmax(0, 1fr);
     align-items: baseline;
     gap: var(--space-md);
     text-align: left;
