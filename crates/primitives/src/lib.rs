@@ -12,13 +12,16 @@ pub use signed::{
 };
 
 mod account;
-pub use account::{Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce};
+pub use account::{
+    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce, SigningState,
+    SlotHead,
+};
 
 mod history;
 pub use history::TransactionHistoryEntry;
 
 mod auth;
-pub use auth::{TransactionPublicKey, TransactionSignature, Wallet};
+pub use auth::{KeyUse, SLOT_COUNT, TransactionPublicKey, TransactionSignature, Wallet};
 
 pub mod epoch;
 

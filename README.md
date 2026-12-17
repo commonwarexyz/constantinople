@@ -39,7 +39,10 @@ Every protocol digest uses BLAKE3, including the hash of the encoded block
 header, erasure-coding commitments, QMDB roots and transfer digests. The
 [explorer](./explorer/README.md) checks a quorum of WOTS+C signatures against
 one trusted super root. Each epoch ends with a signed commitment to the next
-root. Wallets sign transfers with one-time keys under a separate account root.
+root. Each wallet has eight independent payment slots. A payment replaces
+one slot's WOTS+C key. The maintenance key can reset all eight slots without
+moving funds. The [wallet guide](explorer/README.md#wallet-access-and-recovery)
+covers passkey sign-in and offline recovery.
 
 ## Packages
 

@@ -189,6 +189,7 @@ mod tests {
 
     fn account(balance: u64) -> Account {
         Account {
+            signing: Default::default(),
             balance,
             nonce: Nonce::default(),
             tx_count: 0,
@@ -281,6 +282,7 @@ mod tests {
             let mut body = Vec::new();
             for nonce in 0..3 {
                 body.extend((0..keys.len()).map(|index| PreparedTransfer {
+                    key: constantinople_primitives::fixtures::key_use(nonce),
                     sender: keys[index],
                     recipient: keys[(index + 1) % keys.len()],
                     value: 1 + index as u64 % 7,
@@ -288,6 +290,7 @@ mod tests {
                 }));
             }
             body.extend((0..keys.len()).step_by(3).map(|index| PreparedTransfer {
+                key: constantinople_primitives::fixtures::key_use(3),
                 sender: keys[index],
                 recipient: keys[index],
                 value: 50,

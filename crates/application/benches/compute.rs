@@ -124,6 +124,7 @@ fn key(index: u64) -> AccountKey {
 
 const fn transfer(sender: AccountKey, recipient: AccountKey, nonce: u64) -> PreparedTransfer {
     PreparedTransfer {
+        key: constantinople_primitives::fixtures::key_use(nonce),
         sender,
         recipient,
         value: 1,
@@ -474,6 +475,7 @@ fn main() {
                 batch = batch.write(
                     key(index),
                     Some(Account {
+                        signing: Default::default(),
                         balance: 1_000_000,
                         nonce: Nonce::default(),
                         tx_count: 0,

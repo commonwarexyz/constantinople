@@ -15,13 +15,26 @@ export class SigningWallet {
         wasm.__wbg_signingwallet_free(ptr, 0);
     }
     /**
-     * @param {Uint8Array} seed
-     * @param {number} next
+     * @param {bigint} position
+     * @returns {Uint8Array}
      */
-    constructor(seed, next) {
+    commitment(position) {
+        const ret = wasm.signingwallet_commitment(this.__wbg_ptr, position);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @param {Uint8Array} seed
+     * @param {bigint} generation
+     */
+    constructor(seed, generation) {
         const ptr0 = passArray8ToWasm0(seed, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.signingwallet_new(ptr0, len0, next);
+        const ret = wasm.signingwallet_new(ptr0, len0, generation);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -39,21 +52,37 @@ export class SigningWallet {
         return v1;
     }
     /**
-     * @returns {number}
-     */
-    remaining() {
-        const ret = wasm.signingwallet_remaining(this.__wbg_ptr);
-        return ret >>> 0;
-    }
-    /**
-     * @param {number} slot
-     * @param {Uint8Array} digest
      * @returns {Uint8Array}
      */
-    sign(slot, digest) {
-        const ptr0 = passArray8ToWasm0(digest, wasm.__wbindgen_malloc);
+    reset() {
+        const ret = wasm.signingwallet_reset(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    root() {
+        const ret = wasm.signingwallet_root(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @param {bigint} position
+     * @param {Uint8Array} recipient
+     * @param {bigint} amount
+     * @param {bigint} nonce
+     * @returns {Uint8Array}
+     */
+    sign(position, recipient, amount, nonce) {
+        const ptr0 = passArray8ToWasm0(recipient, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.signingwallet_sign(this.__wbg_ptr, slot, ptr0, len0);
+        const ret = wasm.signingwallet_sign(this.__wbg_ptr, position, ptr0, len0, amount, nonce);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }

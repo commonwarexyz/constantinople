@@ -135,6 +135,7 @@ mod tests {
 
     fn transfer(sender: u8, recipient: u8, nonce: u64) -> PreparedTransfer {
         PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(nonce),
             sender: key(sender),
             recipient: key(recipient),
             value: 1,

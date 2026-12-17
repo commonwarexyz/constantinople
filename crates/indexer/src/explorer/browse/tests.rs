@@ -232,6 +232,7 @@ fn state_boundaries(
                 batch = batch.write(
                     account,
                     Some(Account {
+                        signing: Default::default(),
                         balance: 100,
                         nonce: Nonce::new(nonce, 0),
                         tx_count: nonce,
@@ -263,7 +264,7 @@ impl Chain {
         let last_epoch = (counts.len() as u64 + 1) / EPOCH_LENGTH;
         let committees = (0..=last_epoch).map(Committee::new).collect::<Vec<_>>();
         let coding = coding_config_for_participants(committees[0].signers.len() as u16);
-        let signer = constantinople_primitives::Wallet::restore([7; 32], 8, 0).unwrap();
+        let signer = constantinople_primitives::Wallet::new([7; 32], 3).unwrap();
         let sender = signer.public_key();
         let account = AccountKey::from_public_key(&sender);
         let leader = PrivateKey::from_seed(9).public_key();

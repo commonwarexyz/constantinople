@@ -15,7 +15,7 @@ use std::num::NonZeroU64;
 const NAMESPACE: &[u8] = b"verify-bench";
 
 fn encoded_body(count: usize, senders: usize) -> Bytes {
-    // Allocate enough leaves for each sender's share of the transfers.
+    // Each sender advances its slots in round-robin order.
     let height = count.div_ceil(senders).next_power_of_two().ilog2() as u8;
     let wallets: Vec<_> = (0..senders)
         .map(|i| {
@@ -24,7 +24,7 @@ fn encoded_body(count: usize, senders: usize) -> Bytes {
                 &senders.to_be_bytes(),
                 &i.to_be_bytes(),
             ]);
-            Wallet::restore(seed.0, height, 0).unwrap()
+            Wallet::new(seed.0, height.min(3)).unwrap()
         })
         .collect();
 

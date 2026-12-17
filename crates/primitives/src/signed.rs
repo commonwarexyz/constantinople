@@ -578,7 +578,7 @@ mod test {
     #[test]
     fn preload_transaction_chunks_forces_nested_signature_inputs() {
         let hasher = &mut blake3::Blake3::default();
-        let private_key = Wallet::restore([42; 32], 0, 0).unwrap();
+        let private_key = Wallet::new([42; 32], 0).unwrap();
         let public_key = private_key.public_key();
         let signed = Transaction::new(
             public_key.clone(),
@@ -613,7 +613,7 @@ mod test {
     #[test]
     fn lazy_signed_transaction_exposes_pending_bytes_without_materializing() {
         let hasher = &mut blake3::Blake3::default();
-        let private_key = Wallet::restore([42; 32], 0, 0).unwrap();
+        let private_key = Wallet::new([42; 32], 0).unwrap();
         let public_key = private_key.public_key();
         let signed = Transaction::new(
             public_key.clone(),
@@ -648,7 +648,7 @@ mod test {
 
     fn lazy_signed_view_fixtures() -> [SignedTransaction<blake3::Blake3>; 2] {
         [0, 2].map(|height| {
-            let wallet = Wallet::restore([height; 32], height, 0).unwrap();
+            let wallet = Wallet::new([height; 32], height).unwrap();
             Transaction::new(wallet.public_key(), wallet.public_key(), NonZeroU64::MIN, 0)
                 .seal_and_sign(&wallet, NAMESPACE, &mut blake3::Blake3::default())
                 .unwrap()

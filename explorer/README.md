@@ -27,11 +27,43 @@ overlapping requests from the same checkpoint. Each verifies its own target.
 A historical receipt may need handoffs from genesis when the cookie covers
 a newer epoch. Treat the application origin and checkpoint cookie as trusted.
 
-The demo wallet stores an unencrypted seed in IndexedDB. It reserves a
-one-time slot in a strict read-write transaction before signing, so another
-tab cannot reuse it. A canceled submission can spend a slot. Each wallet
-has 256 slots. Never restore an older copy of wallet storage. Closing a
-wallet keeps it in this browser.
+## Wallet access and recovery
+
+The wallet requires a secure origin (HTTPS or localhost), strict IndexedDB
+writes, and a passkey that supports user verification and the PRF extension.
+The browser requests EdDSA or RSA credentials for local unlocking. The
+authenticator's PRF supplies an AES-256-GCM key. Only WOTS+C signs transactions.
+The account address is scoped to the network's genesis checkpoint.
+
+Save the recovery code offline. It grants full control of the wallet. Never
+use two independent browser profiles for the same code or roll back browser
+storage. Strict durability cannot prevent deletion or profile restoration.
+Multiple tabs sharing the same origin and storage can sign concurrently.
+
+```text
+verified slot 3 at step 0
+   -> commit encrypted reservation for step 1
+   -> sign payment with key 3
+   -> commit exact signed payment
+   -> submit
+   -> verify step 1 before signing with key 11
+```
+
+The wallet maintains eight independent slots. A dropped payment can be
+resent byte for byte. Losing a reservation before its signed bytes are
+saved leaves that slot unavailable until recovery. Locking or reloading
+requires a fresh passkey assertion.
+
+To recover, retire the old profile, enter the offline code and create a
+new passkey. The maintenance key signs one deterministic reset per generation.
+The reset invalidates every outstanding payment from the old generation.
+Already settled transfers remain in the account history.
+
+The recovery batch includes a one-unit self-transfer from a fresh disposable
+wallet. The browser verifies that the reset landed no earlier than this marker,
+then checks the new account root and all eight unused positions. An old proof
+of a previously used generation cannot authorize signing. Interrupted recovery
+resumes with the saved batch on the next sign-in.
 
 ## What it does
 
@@ -66,9 +98,7 @@ the row can show finality before the indexer has published the block. Evidence
 that is absent or fails verification leaves the row waiting for the indexer.
 An unresolved reply or an ambiguous delivery failure keeps the nonce
 reserved while the explorer reconciles the transaction by digest. Submission history survives reloads so
-those reservations and proof retries can continue. Histories from the earlier
-service configuration migrate by committee and wallet identity before submission
-is enabled.
+those reservations and proof retries can continue. Submission records are scoped to the network, wallet and signing generation.
 The explorer does not yet identify transactions replaced by another digest.
 Account nonce advancement and missing indexed metadata do not prove rejection, so
 unresolved submissions keep their reservations. Reload retries proof errors after
@@ -213,8 +243,7 @@ EXPLORER_FIXTURE_DIR=/tmp/explorer-fixtures just explorer-test
 
 `just explorer-fixtures` exports `proofBundle.json`, `blockFeed.json`, and
 `transactionActivityProof.json` from the indexer tests of this checkout. CI runs
-the same commands on every pull request and push to `main`. The count
-variant uses 32-byte account values and 48-byte transaction-history values.
+the same commands on every pull request and push to `main`. The fixtures use 392-byte account values and 48-byte transaction-history values.
 The tests identify incompatible older fixtures and report the affected crypto
 checks as skipped; an explicitly supplied directory must use the matching format.
 

@@ -37,7 +37,7 @@ pub fn verify_current_account_lookup(
 use super::finality;
 use commonware_codec::{Copying, DecodeExt};
 use commonware_cryptography::{Blake3, Hasher, blake3::Digest};
-use constantinople_primitives::{TRANSACTION_NAMESPACE, Wallet, epoch::Checkpoint};
+use constantinople_primitives::{AccountKey, Wallet, epoch::Checkpoint};
 
 fn invalid(message: &str) -> JsValue {
     js_sys::Error::new(message).into()
@@ -138,29 +138,50 @@ pub struct SigningWallet(Wallet);
 #[wasm_bindgen]
 impl SigningWallet {
     #[wasm_bindgen(constructor)]
-    pub fn new(seed: &[u8], next: u32) -> Result<Self, JsValue> {
+    pub fn new(seed: &[u8], generation: u64) -> Result<Self, JsValue> {
         let seed = seed
             .try_into()
             .map_err(|_| invalid("invalid wallet seed"))?;
-        Wallet::restore(seed, 8, next)
+        Wallet::restore(seed, generation)
             .map(Self)
-            .ok_or_else(|| invalid("invalid wallet position"))
+            .ok_or_else(|| invalid("invalid wallet"))
     }
 
     pub fn public_key(&self) -> Vec<u8> {
         self.0.public_key().as_ref().to_vec()
     }
 
-    pub fn remaining(&self) -> u32 {
-        self.0.remaining()
+    pub fn root(&self) -> Vec<u8> {
+        self.0.root().0.to_vec()
     }
 
-    pub fn sign(&self, slot: u32, digest: &[u8]) -> Result<Vec<u8>, JsValue> {
-        let digest =
-            Digest::decode(Copying(digest)).map_err(|_| invalid("invalid transfer digest"))?;
+    pub fn commitment(&self, position: u64) -> Result<Vec<u8>, JsValue> {
         self.0
-            .sign_reserved(slot, TRANSACTION_NAMESPACE, digest.as_ref())
-            .map(|signature| signature.encode().to_vec())
-            .ok_or_else(|| invalid("wallet signing slot is spent or unavailable"))
+            .commitment(position)
+            .map(|root| root.to_vec())
+            .ok_or_else(|| invalid("invalid slot position"))
+    }
+
+    pub fn sign(
+        &self,
+        position: u64,
+        recipient: &[u8],
+        amount: u64,
+        nonce: u64,
+    ) -> Result<Vec<u8>, JsValue> {
+        let recipient =
+            AccountKey::decode(Copying(recipient)).map_err(|_| invalid("invalid recipient"))?;
+        let amount = core::num::NonZeroU64::new(amount).ok_or_else(|| invalid("empty payment"))?;
+        self.0
+            .sign_reserved(position, recipient, amount, nonce)
+            .map(|tx| tx.encode().to_vec())
+            .ok_or_else(|| invalid("wallet signing position is spent or unavailable"))
+    }
+
+    pub fn reset(&self) -> Result<Vec<u8>, JsValue> {
+        self.0
+            .reset()
+            .map(|tx| tx.encode().to_vec())
+            .ok_or_else(|| invalid("invalid wallet reset"))
     }
 }

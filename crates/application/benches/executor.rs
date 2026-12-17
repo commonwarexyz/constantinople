@@ -100,6 +100,7 @@ fn unique_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
             state.insert(
                 sender,
                 Account {
+                    signing: Default::default(),
                     balance: 1,
                     nonce: Nonce::default(),
                     tx_count: 0,
@@ -107,6 +108,7 @@ fn unique_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
             );
             state.insert(recipient, Account::default());
             PreparedTransfer {
+                key: constantinople_primitives::fixtures::key_use(0),
                 sender,
                 recipient,
                 value: 1,
@@ -124,6 +126,7 @@ fn shared_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
     let state = (0..account_count as u64)
         .map(|index| {
             let account = Account {
+                signing: Default::default(),
                 balance: transaction_count as u64,
                 nonce: Nonce::default(),
                 tx_count: 0,
@@ -139,6 +142,7 @@ fn shared_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
             let nonce = nonces[sender];
             nonces[sender] += 1;
             PreparedTransfer {
+                key: constantinople_primitives::fixtures::key_use(nonce),
                 sender: key(sender as u64),
                 recipient: key(recipient as u64),
                 value: 1,

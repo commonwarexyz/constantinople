@@ -922,7 +922,7 @@ impl Explorer {
                     .sender()
                     .ok_or_else(|| Failure::invalid("invalid transaction sender"))?,
             );
-            let recipient = value.to;
+            let recipient = value.recipient();
             if (sender == recipient && entry.sender_index != entry.recipient_index)
                 || (role == 0 && (sender != request.key || entry.sender_index != index))
                 || (role == 1

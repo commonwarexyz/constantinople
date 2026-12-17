@@ -56,12 +56,14 @@ fn fixture(n: usize, shared: bool, stale_every: usize) -> (State, Vec<PreparedTr
         state.insert(
             sender,
             Account {
+                signing: Default::default(),
                 balance: 1_000_000,
                 nonce,
                 tx_count: 0,
             },
         );
         transfers.push(PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(0),
             sender,
             recipient,
             value: 1 + i % 97,

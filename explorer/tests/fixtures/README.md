@@ -15,7 +15,7 @@ oldest/exhausted account bundles, the default account balance, or the complete 4
 values. The override never falls back to
 the checked-in files.
 
-The checked-in fixtures carry WOTS+C certificates, 32-byte accounts and
+The checked-in fixtures carry WOTS+C certificates, 392-byte accounts and
 48-byte transaction-history values. `blockFeed.json` also includes
 finalizations at heights 255, 256, 511 and 512 for browser catch-up tests.
 
@@ -40,7 +40,7 @@ constant against it. Each account update has `location`, `proof`, and
 active fixed unordered update at the certified root. Transaction rows carry decimal-string `senderIndex` and
 `recipientIndex` values; the proof commits to the transaction digest followed by
 those two big-endian u64 indices. Account values encode balance, nonce, nonce
-bitmap and transaction count as four big-endian u64 values.
+bitmap and transaction count as four big-endian u64 values, followed by the generation, root and eight slot heads.
 
 The native account fixture has count 58. Its first page contains the self-transfer
 once, with equal participant indices and the sent role. Participant-based filters

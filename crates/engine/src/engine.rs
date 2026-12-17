@@ -891,7 +891,7 @@ mod unit_tests {
     use commonware_parallel::Sequential;
     use commonware_utils::{NZU16, non_empty_range};
     use constantinople_primitives::{
-        Block, Header, Sealable, Transaction,
+        Block, Header, Sealable,
         epoch::{Identity, PrivateKey},
         proposal::{MAXIMUM_BLOCK_SIZE, MAXIMUM_MESSAGE_SIZE, max_transaction_bytes},
     };
@@ -952,22 +952,16 @@ mod unit_tests {
 
     #[test]
     fn shard_limit_accepts_maximum_proposals() {
-        // A single-leaf wallet fills the budget with the shortest admissible
-        // signatures, using the maximum number of transaction length prefixes.
-        let signer = constantinople_primitives::Wallet::restore([13; 32], 0, 0).unwrap();
-        let public_key = signer.public_key();
-        let transaction = Transaction::<blake3::Digest>::new(
-            public_key.clone(),
-            public_key,
-            NonZeroU64::new(1).unwrap(),
-            0,
-        )
-        .seal_and_sign(
-            &signer,
-            constantinople_primitives::TRANSACTION_NAMESPACE,
-            &mut blake3::Blake3::default(),
-        )
-        .unwrap();
+        // A slot's second payment carries no Merkle path. It maximizes the prefix count.
+        let signer = constantinople_primitives::Wallet::new([13; 32], 0).unwrap();
+        let transaction = signer
+            .sign_reserved(
+                constantinople_primitives::SLOT_COUNT as u64,
+                constantinople_primitives::AccountKey::from_public_key(&signer.public_key()),
+                NonZeroU64::MIN,
+                1,
+            )
+            .unwrap();
         let proposal_bytes = max_transaction_bytes(MAXIMUM_BLOCK_SIZE).unwrap();
         let transaction_count = proposal_bytes / transaction.encode_size();
         let header = Header {

@@ -96,6 +96,7 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
         .write(
             AccountKey::from([1; 32]),
             Some(Account {
+                signing: Default::default(),
                 balance: 1,
                 nonce: Nonce::default(),
                 tx_count: 0,

@@ -270,7 +270,7 @@ where
             let required = batch_size.div_ceil(accounts.len()) as u32;
             if accounts
                 .iter()
-                .any(|account| account.remaining() < required)
+                .any(|account| account.fresh_slots() < required)
             {
                 accounts = generate_accounts(accounts.len(), &strategy);
                 nonces.fill(0);

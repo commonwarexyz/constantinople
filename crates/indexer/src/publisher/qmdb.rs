@@ -2897,6 +2897,7 @@ mod tests {
 
         let key = AccountKey::from_public_key(&wallet(7).public_key());
         let account = Account {
+            signing: Default::default(),
             balance: 91,
             nonce: Nonce {
                 base: 13,
@@ -3111,6 +3112,7 @@ mod tests {
                 body_bytes += transaction.encode_size();
                 for (key, balance, nonce) in [(&sender_key, 99, 1), (&receiver_key, 101, 0)] {
                     let account = Account {
+                        signing: Default::default(),
                         balance,
                         tx_count: 1,
                         nonce: Nonce {
@@ -3226,6 +3228,7 @@ mod tests {
             let first_transaction = transaction(0);
             let second_transaction = transaction(1);
             let account = |balance, tx_count| Account {
+                signing: Default::default(),
                 balance,
                 tx_count,
                 nonce: Nonce::default(),

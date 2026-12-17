@@ -115,7 +115,6 @@ pub fn verify_finalization(checkpoint: Checkpoint, bytes: &[u8]) -> Option<Verif
 pub fn verify_transaction(bytes: &[u8]) -> Option<Digest> {
     let tx = SignedTransaction::<Blake3>::decode(Copying(bytes)).ok()?;
     let digest = tx.message_digest();
-    tx.signature()
-        .verify(tx.value().sender()?, TRANSACTION_NAMESPACE, digest.as_ref())
+    tx.verify_signature(TRANSACTION_NAMESPACE)
         .then_some(*digest)
 }

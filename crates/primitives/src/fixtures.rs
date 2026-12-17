@@ -7,10 +7,21 @@ use crate::{
 use commonware_cryptography::{Blake3, Hasher};
 use commonware_utils::TryCollect;
 
+/// Synthetic consecutive slot commitments for settlement without a signature check.
+pub const fn key_use(position: u64) -> crate::KeyUse {
+    let step = position / crate::SLOT_COUNT as u64;
+    crate::KeyUse {
+        generation: 0,
+        position,
+        current: [(step % 255 + 1) as u8; 32],
+        next: [((step + 1) % 255 + 1) as u8; 32],
+    }
+}
+
 /// A small test tree with eight signing slots.
 pub fn wallet(seed: u64) -> Wallet {
     let secret = Blake3::hash(&[b"constantinople/test/wallet", &seed.to_be_bytes()]);
-    Wallet::restore(secret.0, 3, 0).unwrap()
+    Wallet::new(secret.0, 3).unwrap()
 }
 
 pub fn vote_seed(name: &Identity) -> VoteSeed {

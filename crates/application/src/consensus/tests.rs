@@ -140,6 +140,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
         state_batch = state_batch.write(
             AccountKey::from_public_key(&funded.public_key()),
             Some(Account {
+                signing: Default::default(),
                 balance: 1_000_000,
                 nonce: Nonce::default(),
                 tx_count: 0,

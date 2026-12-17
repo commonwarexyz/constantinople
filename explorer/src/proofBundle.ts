@@ -8,7 +8,7 @@ import { forgetReceipt, readReceipt, saveReceipt } from './receipts.ts';
 import { type ProofBundle, type WatchBlocksResponse } from './gen/constantinople/explorer/v1/explorer_pb.ts';
 import { bytesEqual, fromHex, parseAccountKeyHex, toHex } from './codec.ts';
 import {
-    authenticatedHeader, decodeAccountValue,
+    ACCOUNT_VALUE_BYTES, authenticatedHeader, decodeAccountValue, type SigningState,
     readU64Be,
     MAX_ANCESTRY_HEADERS, MAX_EXECUTION_HEADER_BYTES, MAX_FINALIZATION_CERTIFICATE_BYTES, TRANSACTION_PAGE,
     type AccountTransactionPage, type DecodedBlockHeader,
@@ -24,14 +24,14 @@ const MAX_PROOF_BYTES = 1024 * 1024;
 /** Maximum number of ancestry headers between a covering certificate and the requested block. */
 const MAX_HEADERS = MAX_ANCESTRY_HEADERS;
 
-/** Size of an encoded fixed account update: tag, 32-byte key and 32-byte account value. */
-const ACCOUNT_OPERATION_BYTES = 65;
+/** A fixed update encodes a tag, the account key and its authenticated value. */
+const ACCOUNT_OPERATION_BYTES = 1 + 32 + ACCOUNT_VALUE_BYTES;
 
 /**
  * Maximum signed transaction size. Mirrors `Transaction::SIZE + TransactionSignature::MAX_SIZE` in
  * the Rust primitives crate.
  */
-const MAX_TRANSACTION_BYTES = 81 + 4 + 16 + 528 + 1 + 24 * 32;
+const MAX_TRANSACTION_BYTES = 161 + 16 + 528 + 1 + 4 * 32;
 
 // The block stream and balance reads need only the account and certificate verifier.
 let historyVerifier: Promise<QmdbProofVerifier> | undefined;
@@ -207,7 +207,7 @@ interface CanonicalTransaction {
 /** Account state and a complete history interval at one certified root. */
 export interface VerifiedAccountBundle {
     readonly target: LatestProofTarget;
-    readonly account: VerifiedAccountProof;
+    readonly account: VerifiedAccountProof & SigningState;
     readonly page: AccountTransactionPage;
     readonly transactionProofs: VerifiedTransactionProof[];
 }
@@ -533,7 +533,7 @@ function stateAppendInterval(block: DecodedBlockHeader, parent?: DecodedBlockHea
 }
 
 /** Verifies the account's active update and the history end of the block that wrote it. */
-async function verifyAccount(envelope: Envelope, target: CertifiedTarget, account: Uint8Array, signal?: AbortSignal): Promise<VerifiedAccountProof & { transactionEnd: bigint }> {
+async function verifyAccount(envelope: Envelope, target: CertifiedTarget, account: Uint8Array, signal?: AbortSignal): Promise<VerifiedAccountBundle['account'] & { transactionEnd: bigint }> {
     if (envelope.account === null) throw new Error('missing account proof');
     const { location, proof, writeHeight, encodedOperation } = envelope.account;
     const verified = await verifyCurrentAccount(proof, target.stateRoot, account, target.stateTip - 1n, encodedOperation);
@@ -593,7 +593,8 @@ function decodeTransaction(row: TransactionRow): CanonicalTransaction {
     const digest = verify_transaction(body);
     return {
         digest: toHex(digest), sender: toHex(body.slice(1, 33)), recipient: toHex(body.slice(33, 65)),
-        value: readU64Be(body, 65), nonce: readU64Be(body, 73), location: row.location,
+        value: readU64Be(body, 65), nonce: readU64Be(body, 73),
+        location: row.location,
     };
 }
 

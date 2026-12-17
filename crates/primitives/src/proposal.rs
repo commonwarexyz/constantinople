@@ -45,9 +45,7 @@ fn maximum_header_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Block, Header, SealedBlock, SignedTransaction, StateSyncProof, TRANSACTION_NAMESPACE,
-    };
+    use crate::{Block, Header, SealedBlock, SignedTransaction, StateSyncProof};
     use commonware_codec::Encode;
     use commonware_coding::ReedSolomon;
     use commonware_consensus::{
@@ -87,25 +85,28 @@ mod tests {
     }
 
     fn signature_size_extremes() -> [SignedTransaction<blake3::Blake3>; 2] {
-        use commonware_codec::DecodeExt as _;
-
-        let wallet = crate::Wallet::restore([1; 32], 0, 0).unwrap();
-        let minimum =
-            Transaction::new(wallet.public_key(), wallet.public_key(), NonZeroU64::MIN, 0)
-                .seal_and_sign(
-                    &wallet,
-                    TRANSACTION_NAMESPACE,
-                    &mut blake3::Blake3::default(),
-                )
-                .unwrap();
-
-        // Only the encoding matters for the budget. Extend the path without
-        // generating a tree with millions of one-time signing keys.
-        let mut bytes = minimum.encode().to_vec();
-        let extra = TransactionSignature::MAX_SIZE - TransactionSignature::MIN_SIZE;
-        *bytes.last_mut().unwrap() = u8::try_from(extra / blake3::Digest::SIZE).unwrap();
-        bytes.resize(bytes.len() + extra, 0);
-        [minimum, SignedTransaction::decode(bytes).unwrap()]
+        let wallet = crate::Wallet::new([1; 32], 0).unwrap();
+        let minimum = wallet
+            .sign_reserved(
+                crate::SLOT_COUNT as u64,
+                crate::AccountKey::from([1; 32]),
+                NonZeroU64::MIN,
+                1,
+            )
+            .unwrap();
+        let maximum = crate::Wallet::new([7; 32], 3)
+            .unwrap()
+            .sign_reserved(0, crate::AccountKey::from([1; 32]), NonZeroU64::MIN, 0)
+            .unwrap();
+        assert_eq!(
+            minimum.encode_size(),
+            Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE
+        );
+        assert_eq!(
+            maximum.encode_size(),
+            Transaction::<blake3::Digest>::SIZE + TransactionSignature::MAX_SIZE
+        );
+        [minimum, maximum]
     }
 
     fn maximum_state_sync() -> StateSyncProof<blake3::Digest> {

@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn constructed_block_clones_share_materialized_transactions() {
         // Build a block from one signed transaction.
-        let signer = crate::Wallet::restore([31; 32], 0, 0).unwrap();
+        let signer = crate::Wallet::new([31; 32], 0).unwrap();
         let key = signer.public_key();
         let transaction = crate::Transaction::<blake3::Digest>::new(
             key.clone(),
@@ -712,7 +712,7 @@ mod tests {
         // Sign transfers with different authentication path lengths.
         let transactions = [0, 1, 3]
             .map(|height| {
-                let signer = crate::Wallet::restore([height; 32], height, 0).unwrap();
+                let signer = crate::Wallet::new([height; 32], height).unwrap();
                 crate::Transaction::new(
                     signer.public_key(),
                     signer.public_key(),
@@ -771,19 +771,18 @@ mod tests {
         let count = (body_bytes - count.encode_size()) / framed_transaction;
         count.write(&mut encoded);
 
-        // Deferred transaction bodies isolate the block framing check from signature validation.
-        for _ in 1..count {
-            minimum_transaction.write(&mut encoded);
-            encoded.resize(encoded.len() + minimum_transaction, 0);
+        // Spread the tail over several deferred bodies without exceeding the path bound.
+        let slack = crate::TransactionSignature::MAX_SIZE - crate::TransactionSignature::MIN_SIZE;
+        let mut tail = size - encoded.len() - count * framed_transaction;
+        for _ in 0..count {
+            let extra = tail.min(slack);
+            tail -= extra;
+            let len = minimum_transaction + extra;
+            assert_eq!(len.encode_size(), minimum_transaction.encode_size());
+            len.write(&mut encoded);
+            encoded.resize(encoded.len() + len, 0);
         }
-        let last_size = size - encoded.len() - minimum_transaction.encode_size();
-        assert!(
-            last_size
-                <= crate::Transaction::<blake3::Digest>::SIZE
-                    + crate::TransactionSignature::MAX_SIZE
-        );
-        last_size.write(&mut encoded);
-        encoded.resize(size, 0);
+        assert_eq!(tail, 0);
         encoded
     }
 
@@ -821,7 +820,7 @@ mod tests {
 
     #[test]
     fn block_decode_consumes_wallet_proof_bytes() {
-        let signer = crate::Wallet::restore([9; 32], 2, 0).unwrap();
+        let signer = crate::Wallet::new([9; 32], 2).unwrap();
         let signed = crate::Transaction::new(
             signer.public_key(),
             signer.public_key(),

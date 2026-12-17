@@ -8,7 +8,8 @@ use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder}
 use commonware_storage::qmdb::any::batch::Slot;
 use commonware_utils::TestRng;
 use constantinople_primitives::{
-    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce,
+    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce, SLOT_COUNT,
+    SigningState, SlotHead, fixtures::key_use,
 };
 use rand::RngExt as _;
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -24,7 +25,18 @@ fn key(index: u8) -> AccountKey {
 }
 
 const fn account(balance: u64, base: u64, tx_count: u64) -> Account {
+    let mut signing = SigningState::INITIAL;
+    let mut position = 0;
+    while position < base {
+        let key = key_use(position);
+        signing.slots[key.slot()] = SlotHead {
+            step: key.step() + 1,
+            commitment: key.next,
+        };
+        position += 1;
+    }
     Account {
+        signing,
         balance,
         nonce: Nonce::new(base, 0),
         tx_count,
@@ -38,6 +50,7 @@ const fn transfer(
     nonce: u64,
 ) -> PreparedTransfer {
     PreparedTransfer {
+        key: key_use(nonce),
         sender,
         recipient,
         value,
@@ -125,6 +138,7 @@ fn expected_slot(read: Option<Account>, settled: Account) -> Slot<Account> {
 #[derive(Clone, Copy)]
 struct Entry {
     start: Account,
+    signing: SigningState,
     nonce: Nonce,
     tx_count: u64,
     debits: u64,
@@ -134,6 +148,7 @@ struct Entry {
 impl Entry {
     fn settled(&self) -> Option<Account> {
         Some(Account {
+            signing: self.signing,
             balance: self
                 .start
                 .balance
@@ -164,6 +179,7 @@ impl<'a> Model<'a> {
             let start = self.state.get(key).copied().unwrap_or_default();
             Entry {
                 start,
+                signing: start.signing,
                 nonce: start.nonce,
                 tx_count: start.tx_count,
                 debits: 0,
@@ -177,9 +193,17 @@ impl<'a> Model<'a> {
     fn step(&self, transfer: &PreparedTransfer) -> Option<Vec<(AccountKey, Entry)>> {
         // The sender consumes the nonce and takes the debit.
         let mut sender = self.entry(&transfer.sender);
-        if !sender.nonce.consume(transfer.nonce) {
+        let key = transfer.key;
+        let head = &mut sender.signing.slots[key.position as usize % SLOT_COUNT];
+        if key.position >= u64::MAX - SLOT_COUNT as u64
+            || key.position / SLOT_COUNT as u64 != head.step
+            || (head.step != 0 && head.commitment != key.current)
+            || !sender.nonce.consume(transfer.nonce)
+        {
             return None;
         }
+        head.step += 1;
+        head.commitment = key.next;
         sender.tx_count = sender.tx_count.checked_add(1)?;
         sender.debits = sender.debits.checked_add(transfer.value)?;
 
@@ -251,6 +275,80 @@ impl<'a> Model<'a> {
         settled.dedup_by_key(|(key, _)| *key);
         (accepted, settled)
     }
+}
+
+#[test]
+fn slots_advance_independently_and_reset_retires_pending_payments() {
+    use constantinople_primitives::{TRANSACTION_NAMESPACE, Wallet};
+    use std::num::NonZeroU64;
+
+    // Two valid signatures at the same position model a restored browser snapshot.
+    let wallet = Wallet::new([3; 32], 3).unwrap();
+    let snapshot = Wallet::new([3; 32], 3).unwrap();
+    let sender = AccountKey::from_public_key(&wallet.public_key());
+    let payment = |wallet: &Wallet, position, nonce| {
+        let tx = wallet
+            .sign_reserved(position, key(2), NonZeroU64::MIN, nonce)
+            .unwrap();
+        assert!(tx.verify_signature(TRANSACTION_NAMESPACE));
+        super::prepare_transfer(&tx).unwrap()
+    };
+    let first = payment(&wallet, 0, 0);
+    let replay = payment(&snapshot, 0, 1);
+    let independent = payment(&wallet, 1, 1);
+    let next = payment(&wallet, 8, 2);
+    let reset = super::prepare_transfer(&wallet.reset().unwrap()).unwrap();
+    assert_eq!(reset.sender, reset.recipient);
+
+    // Proposers refuse an early child and a spent key, even across refills.
+    let empty = State::new();
+    let rounds = [vec![next, independent, first], vec![replay, next]];
+    let (accepted, settled) = select(&empty, &rounds, 42);
+    assert_eq!(accepted, [vec![false, true, true], vec![false, true]]);
+    assert_eq!(
+        Some(settled),
+        verify(&empty, &survivors(&rounds, &accepted), 42, &Sequential)
+    );
+    assert!(verify(&empty, &[first, replay], 42, &Sequential).is_none());
+    let mut wrong = next;
+    wrong.key.current[0] ^= 1;
+    assert!(verify(&empty, &[first, wrong], 42, &Sequential).is_none());
+
+    // A payment that lands before reset still counts. Neither slot survives it.
+    let settled = verify(&empty, &[first, reset], 42, &Sequential).unwrap();
+    let state = settled
+        .into_iter()
+        .filter_map(|(key, slot)| match slot {
+            Slot::Put(account) => Some((key, account)),
+            _ => None,
+        })
+        .collect::<State>();
+    let account = state[&sender];
+    assert_eq!(
+        (account.balance, account.nonce, account.tx_count),
+        (99, Nonce::new(1, 0), 2)
+    );
+    assert_eq!(
+        account.signing,
+        SigningState {
+            generation: 1,
+            root: reset.key.next,
+            ..SigningState::INITIAL
+        }
+    );
+    for rejected in [independent, replay, next, reset] {
+        assert!(verify(&state, &[rejected], 42, &Sequential).is_none());
+    }
+
+    // The same address and next nonce work under the new root alone.
+    let restored = Wallet::restore([3; 32], 1).unwrap();
+    let after = payment(&restored, 0, 1);
+    let mut wrong = after;
+    wrong.key.current[0] ^= 1;
+    assert!(verify(&state, &[wrong], 42, &Sequential).is_none());
+    assert!(verify(&state, &[after], 42, &Sequential).is_some());
+    assert!(verify(&empty, &[after], 42, &Sequential).is_none());
+    assert!(verify(&empty, &[first, reset, after], 42, &Sequential).is_some());
 }
 
 #[test]
@@ -585,6 +683,7 @@ fn random_state(rng: &mut TestRng, keys: &[AccountKey], reachable: bool) -> Stat
             rng.random::<u64>() & rng.random::<u64>()
         };
         let mut account = Account {
+            signing: Default::default(),
             balance: BALANCES[rng.random_range(0..BALANCES.len())],
             nonce: Nonce::new(BASES[rng.random_range(0..BASES.len())], bitmap),
             tx_count: if reachable {
@@ -630,6 +729,7 @@ fn random_body(
 
     // Track each sender's next sequential nonce and every nonce drawn, for repeats.
     let mut next: BTreeMap<AccountKey, u64> = BTreeMap::new();
+    let mut positions = BTreeMap::new();
     let mut used: Vec<(AccountKey, u64)> = Vec::new();
     (0..len)
         .map(|_| {
@@ -665,7 +765,24 @@ fn random_body(
                 (rng.random_range(1..=10), nonce)
             };
             used.push((sender, nonce));
-            transfer(sender, recipient, value, nonce)
+
+            // A large or repeated nonce still has an independent signing position.
+            let position = positions.entry(sender).or_insert_with(|| {
+                state.get(&sender).map_or(0, |account| {
+                    account
+                        .signing
+                        .slots
+                        .iter()
+                        .map(|slot| slot.step)
+                        .sum::<u64>()
+                })
+            });
+            let key = key_use(*position);
+            *position += 1;
+            PreparedTransfer {
+                key,
+                ..transfer(sender, recipient, value, nonce)
+            }
         })
         .collect()
 }

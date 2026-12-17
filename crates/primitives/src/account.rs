@@ -1,6 +1,6 @@
 //! Account model for the Constantinople chain.
 
-use crate::TransactionPublicKey;
+use crate::{KeyUse, SLOT_COUNT, TransactionPublicKey};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::hex;
@@ -16,7 +16,7 @@ pub const NONCE_BITMAP_CAPACITY: u64 = u64::BITS as u64;
 
 const ACCOUNT_KEY_SIZE: usize = 32;
 
-/// A wallet's BLAKE3 Merkle root, also used as its payment address.
+/// The initial BLAKE3 tree root stays the payment address across rotations.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, FixedArray)]
 #[fixed_array(infallible)]
 pub struct AccountKey {
@@ -145,6 +145,108 @@ impl Read for Nonce {
     }
 }
 
+/// A zero step takes its commitment from the address via the first transaction's opening.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
+pub struct SlotHead {
+    pub step: u64,
+    pub commitment: [u8; 32],
+}
+
+/// Independent slots allow transfers to land out of order.
+///
+/// ```text
+/// slot 0    A0 --pay--> A1 --pay--> A2
+/// slot 1    B0 ----pay----> B1
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
+pub struct SigningState {
+    pub generation: u64,
+    /// In generation zero the address itself authenticates the root.
+    pub root: [u8; 32],
+    pub slots: [SlotHead; SLOT_COUNT],
+}
+
+impl SigningState {
+    pub const INITIAL: Self = Self {
+        generation: 0,
+        root: [0; 32],
+        slots: [SlotHead {
+            step: 0,
+            commitment: [0; 32],
+        }; SLOT_COUNT],
+    };
+
+    /// A maintenance signature retires all outstanding keys without consuming a payment nonce.
+    pub fn apply(&mut self, key: KeyUse, nonce: &mut Nonce, payment_nonce: Option<u64>) -> bool {
+        if !key.valid() || key.generation != self.generation {
+            return false;
+        }
+
+        // The signature verifier checks the initial root against the address.
+        let authorized = self.generation == 0 || self.root == key.current;
+        if key.is_reset() {
+            if !authorized || payment_nonce.is_some() {
+                return false;
+            }
+            *self = Self {
+                generation: key.generation + 1,
+                root: key.next,
+                ..Self::INITIAL
+            };
+            return true;
+        }
+
+        // Only the first opening in a slot uses the generation root.
+        let head = &mut self.slots[key.slot()];
+        let valid = if head.step == 0 {
+            authorized
+        } else {
+            head.commitment == key.current
+        };
+        if !valid || key.step() != head.step || !payment_nonce.is_some_and(|n| nonce.consume(n)) {
+            return false;
+        }
+        *head = SlotHead {
+            step: key.step() + 1,
+            commitment: key.next,
+        };
+        true
+    }
+}
+
+impl FixedSize for SigningState {
+    const SIZE: usize = (1 + SLOT_COUNT) * (u64::SIZE + 32);
+}
+
+impl Write for SigningState {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.generation.write(buf);
+        self.root.write(buf);
+        for head in &self.slots {
+            head.step.write(buf);
+            head.commitment.write(buf);
+        }
+    }
+}
+
+impl Read for SigningState {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let mut state = Self {
+            generation: u64::read(buf)?,
+            root: <[u8; 32]>::read(buf)?,
+            ..Self::INITIAL
+        };
+        for head in &mut state.slots {
+            head.step = u64::read(buf)?;
+            head.commitment = <[u8; 32]>::read(buf)?;
+        }
+        Ok(state)
+    }
+}
+
 /// An account, as represented in the state of the chain.
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
@@ -163,6 +265,8 @@ pub struct Account {
     /// Number of accepted transactions involving this account in either role.
     /// A transaction sent to the same account counts once.
     pub tx_count: u64,
+    /// Next WOTS+C commitment for each independent slot.
+    pub signing: SigningState,
 }
 
 impl Default for Account {
@@ -171,12 +275,13 @@ impl Default for Account {
             balance: DEFAULT_ACCOUNT_BALANCE,
             nonce: Nonce::default(),
             tx_count: 0,
+            signing: SigningState::INITIAL,
         }
     }
 }
 
 impl FixedSize for Account {
-    const SIZE: usize = u64::SIZE + Nonce::SIZE + u64::SIZE;
+    const SIZE: usize = u64::SIZE + Nonce::SIZE + u64::SIZE + SigningState::SIZE;
 }
 
 impl Write for Account {
@@ -184,6 +289,7 @@ impl Write for Account {
         self.balance.write(buf);
         self.nonce.write(buf);
         self.tx_count.write(buf);
+        self.signing.write(buf);
     }
 }
 
@@ -195,6 +301,7 @@ impl Read for Account {
             balance: u64::read(buf)?,
             nonce: Nonce::read(buf)?,
             tx_count: u64::read(buf)?,
+            signing: SigningState::read(buf)?,
         })
     }
 }
@@ -258,7 +365,7 @@ mod tests {
 
     #[test]
     fn account_key_uses_the_wallet_root() {
-        let wallet = crate::Wallet::restore([6; 32], 1, 0).unwrap();
+        let wallet = crate::Wallet::new([6; 32], 1).unwrap();
         let public_key = wallet.public_key();
         let key = AccountKey::from_public_key(&public_key);
         assert_eq!(key.as_ref(), public_key.root().as_ref());
@@ -272,13 +379,14 @@ mod tests {
             balance: 42,
             nonce: Nonce::new(7, 3),
             tx_count: 11,
+            signing: SigningState::INITIAL,
         };
 
         let mut buf = Vec::with_capacity(Account::SIZE);
         account.write(&mut buf);
         assert_eq!(buf.len(), Account::SIZE);
-        assert_eq!(Account::SIZE, 32);
-        assert_eq!(&buf[24..], &11u64.to_be_bytes());
+        assert_eq!(Account::SIZE, 392);
+        assert_eq!(&buf[24..32], &11u64.to_be_bytes());
 
         let decoded = Account::decode(buf).expect("decoding should succeed");
         assert_eq!(decoded, account);
@@ -292,6 +400,7 @@ mod tests {
                 balance: DEFAULT_ACCOUNT_BALANCE,
                 nonce: Nonce::default(),
                 tx_count: 0,
+                signing: SigningState::INITIAL,
             }
         );
     }

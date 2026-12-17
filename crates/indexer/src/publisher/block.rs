@@ -9,13 +9,13 @@ use crate::publisher::{
     },
 };
 use bytes::Bytes;
-use commonware_codec::FixedSize;
+use commonware_codec::{Copying, DecodeExt, FixedSize};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use constantinople_engine::types::EngineBlock;
 use constantinople_primitives::{
-    AccountKey, LazySignedTransaction, Transaction, TransactionHistoryEntry, TransactionPublicKey,
+    AccountKey, LazySignedTransaction, Transaction, TransactionHistoryEntry,
 };
-use std::{array::TryFromSliceError, collections::BTreeMap};
+use std::collections::BTreeMap;
 use tracing::info_span;
 
 struct IndexedTransaction<D: Digest> {
@@ -201,46 +201,34 @@ where
     }
 
     let transaction_bytes = &signed_bytes[..transaction_size];
-    let sender =
-        AccountKey::from_public_key_bytes(&transaction_bytes[..TransactionPublicKey::SIZE])
-            .ok_or_else(|| invalid("sender public key bytes cannot derive an account key"))?;
-
-    let to_start = TransactionPublicKey::SIZE;
-    let to_end = to_start + AccountKey::SIZE;
-    let value_start = to_end;
-    let value_end = value_start + u64::SIZE;
-    let nonce_start = value_end;
-    let nonce_end = nonce_start + u64::SIZE;
-    let value = read_u64(&transaction_bytes[value_start..value_end])
-        .expect("transaction value slice has fixed width");
-    if value == 0 {
-        return Err(invalid("value is zero"));
-    }
-
-    let nonce = read_u64(&transaction_bytes[nonce_start..nonce_end])
-        .expect("transaction nonce slice has fixed width");
-    let mut to = [0u8; AccountKey::SIZE];
-    to.copy_from_slice(&transaction_bytes[to_start..to_end]);
+    // Decode only the signed message. A wallet reset belongs to the sender alone.
+    let tx = Transaction::<H::Digest>::decode(Copying(transaction_bytes))
+        .map_err(|_| invalid("invalid payment or wallet reset"))?;
+    let sender = AccountKey::from_public_key(
+        tx.sender()
+            .ok_or_else(|| invalid("sender public key bytes cannot derive an account key"))?,
+    );
+    let to = tx
+        .recipient()
+        .as_ref()
+        .try_into()
+        .expect("account key has fixed width");
 
     Ok(IndexedTransaction {
         digest: H::hash(&[transaction_bytes]),
         bytes: signed_bytes,
         sender,
         to,
-        value,
-        nonce,
+        value: tx.value,
+        nonce: tx.nonce,
     })
-}
-
-fn read_u64(bytes: &[u8]) -> Result<u64, TryFromSliceError> {
-    Ok(u64::from_be_bytes(bytes.try_into()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sql_schema::{BLOCK_META_TABLE, TX_ACTIVITY_TABLE, TX_META_TABLE};
-    use commonware_codec::{DecodeExt as _, EncodeSize as _, FixedSize, Write as _};
+    use commonware_codec::{EncodeSize as _, FixedSize, Write as _};
     use commonware_consensus::{
         simplex::types::Context,
         types::{Epoch, Round, View},
@@ -550,7 +538,7 @@ mod tests {
         unknown_scheme[0] = u8::MAX;
 
         for (malformed, reason) in [
-            (zero_value, "value is zero"),
+            (zero_value, "invalid payment or wallet reset"),
             (
                 unknown_scheme,
                 "sender public key bytes cannot derive an account key",

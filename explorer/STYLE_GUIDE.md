@@ -169,11 +169,12 @@ characters visible.
 wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
 
 - **First visit.** Explain the starting demo balance and how this browser stores keys.
-  Show one `create wallet` action. When wallets exist, list each shortened address and its
-  `open` action above the introduction. Keep account details and transfer fields out of the chooser.
-- **Open wallet.** Put `switch` and `refresh` in accent text beside the filled `close` button.
+  Use `create wallet` as the primary action and `recover wallet` as the secondary link.
+  List saved addresses with `sign in with passkey` above the introduction. Show the recovery
+  code only during creation. Keep it selectable and wrap the entire code on narrow screens.
+- **Open wallet.** Put `lock` and `refresh` in accent text beside the filled `close` button.
   The `copy address` prompt and full address form one target. Wrap the address on phones.
-  Show remaining WOTS+C keys under LOCAL NONCE, the next draft nonce.
+  Label LOCAL NONCE as the next payment. Keep signing mechanics out of the balance grid.
 - **Balance.** Use a dim dash while loading. A missing update on first lookup shows the
   demo default with `new account · demo balance` and no proof styling. Keep any verified
   balance during refresh. Show the proven nonce and transaction count below it, or a spinner
@@ -182,7 +183,8 @@ wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
 - **Transfers.** Keep recipient, amount and `send` on one line, stacked at ≤760px.
   Show input errors beneath the form until the user edits it. At a verified zero balance,
   replace the form with instructions for receiving funds and refreshing the balance.
-  Exhausted wallets explain that the user needs another signing key.
+  Offer to resend saved pending payments without signing again. Label maintenance transactions
+  as wallet key resets wherever a payment would show its amount and nonce.
 
 **Header search.** A single field and accent search button sit between the title and wallet
 actions. The field has an accessible address-or-transaction-hash label. Progress or an error

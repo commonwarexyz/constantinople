@@ -135,7 +135,7 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
         { ...empty(), headers: Array(4097).fill('00') },
         { ...empty(), headers: ['00'.repeat(513)] },
         { ...empty(), transactions: Array(51).fill(rows[0]) },
-        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(1399) }] },
+        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(835) }] },
         { ...empty(), transactions: [{ ...rows[0], location: 1 }] },
         ...['-1', '01', '18446744073709551616'].flatMap((value) => [
             { ...empty(), transactions: [{ ...rows[0], senderIndex: value }] },
@@ -155,7 +155,7 @@ test('typed proof inputs enforce bounds before certificate verification', () => 
         (bundle) => { bundle.headers = [new Uint8Array(513)]; },
         (bundle) => { bundle.sequenceNumber = 1n << 64n; },
         (bundle) => { bundle.transactions = Array(51).fill(bundle.transactions[0]); },
-        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(1399); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(835); },
         (bundle) => { bundle.transactions[0]!.body = new Uint8Array(); },
         (bundle) => { bundle.transactions[0]!.index = 0x100000000; },
         (bundle) => { bundle.transactions[0]!.location = -1n; },
@@ -170,7 +170,7 @@ test('typed proof inputs enforce bounds before certificate verification', () => 
     ];
     for (const mutate of mutations) {
         const bundle = rpcBundle({
-            ...empty(), account: { location: '1', proof: '00', writeHeight: '1', encodedOperation: '00'.repeat(65) },
+            ...empty(), account: { location: '1', proof: '00', writeHeight: '1', encodedOperation: '00'.repeat(425) },
             transactions: [{ location: '1', body: '00', height: '1', index: 0, senderIndex: '0', recipientIndex: '0' }],
         });
         mutate(bundle);
@@ -656,11 +656,11 @@ nativeTest('native account proofs require the requested account update', async (
     }), /account operation/);
 });
 
-nativeTest('a nine-level wallet opening verifies alone and in its block', async () => {
+nativeTest('a first-use slot opening verifies alone and in its block', async () => {
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     const wire = fixture.walletBundle;
-    assert.equal(wire.transactions[0]!.body.length / 2, 918);
+    assert.equal(wire.transactions[0]!.body.length / 2, 802);
     const proof = await verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, wire);
     assert.equal(proof.height, 4n);
     const block = await verifyBlockBundle({ ...opts, height: 4n }, fixture.walletBlock);
@@ -669,9 +669,9 @@ nativeTest('a nine-level wallet opening verifies alone and in its block', async 
     assert.equal(transaction.sender, transaction.recipient);
     assert.equal(transaction.location, proof.location);
 
-    // The wire limit allows up to 24 levels.
+    // The largest initial opening has three payment siblings and the maintenance commitment.
     const malformed = structuredClone(wire);
-    malformed.transactions[0]!.body = '00'.repeat(1399);
+    malformed.transactions[0]!.body = '00'.repeat(835);
     await assert.rejects(verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, malformed), /oversized signed transaction/);
 });
 

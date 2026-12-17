@@ -101,6 +101,7 @@ fn transaction_config(strategy: Rayon, cache: &CacheRef) -> keyless_fixed::Compa
 fn transfers() -> Vec<PreparedTransfer> {
     (0..TXS)
         .map(|i| PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(0),
             sender: key(i as u64),
             recipient: key(TXS as u64 + i as u64),
             value: 1,
@@ -136,6 +137,7 @@ fn main() {
                 state_batch = state_batch.write(
                     key(index),
                     Some(Account {
+                        signing: Default::default(),
                         balance: 1_000_000,
                         nonce: Nonce::default(),
                         tx_count: 0,

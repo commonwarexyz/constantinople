@@ -1,6 +1,6 @@
 //! Constantinople transaction type and transaction wrappers.
 
-use crate::{AccountKey, Sealable, Sealed, TransactionPublicKey, TransactionSignature};
+use crate::{AccountKey, KeyUse, Sealable, Sealed, TransactionPublicKey, TransactionSignature};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy,
@@ -127,6 +127,12 @@ where
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
         let inner = Sealed::<Transaction<H::Digest>, H>::read(buf)?;
         let signature = TransactionSignature::read(buf)?;
+        if !signature.matches(&inner) {
+            return Err(Error::Invalid(
+                "SignedTransaction",
+                "signature does not match operation",
+            ));
+        }
         Ok(Self { inner, signature })
     }
 }
@@ -136,12 +142,14 @@ where
 pub struct Transaction<D: Digest> {
     /// The sender public key, decoded lazily on demand.
     pub sender: Lazy<TransactionPublicKey>,
-    /// The recipient account key.
-    pub to: AccountKey,
-    /// The value to send with the transaction.
-    pub value: NonZeroU64,
+    /// A reset is addressed to the sender.
+    destination: AccountKey,
+    /// A positive payment or zero for a wallet reset.
+    pub value: u64,
     /// The sender nonce.
     pub nonce: u64,
+    /// The signing slot, current commitment and its replacement.
+    pub key: KeyUse,
     /// The digest type.
     pub _digest: core::marker::PhantomData<D>,
 }
@@ -154,13 +162,49 @@ impl<D: Digest> Transaction<D> {
         value: NonZeroU64,
         nonce: u64,
     ) -> Self {
+        Self::payment(sender, AccountKey::from_public_key(&to), value, nonce)
+    }
+
+    pub(crate) fn payment(
+        sender: TransactionPublicKey,
+        destination: AccountKey,
+        value: NonZeroU64,
+        nonce: u64,
+    ) -> Self {
         Self {
             sender: Lazy::new(sender),
-            to: AccountKey::from_public_key(&to),
-            value,
+            destination,
+            value: value.get(),
             nonce,
+            key: KeyUse::default(),
             _digest: core::marker::PhantomData,
         }
+    }
+
+    pub(crate) fn reset(sender: TransactionPublicKey) -> Self {
+        Self {
+            destination: AccountKey::from_public_key(&sender),
+            sender: Lazy::new(sender),
+            value: 0,
+            nonce: 0,
+            key: KeyUse::default(),
+            _digest: core::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn valid_action(&self) -> bool {
+        if !self.key.is_reset() {
+            return self.value != 0;
+        }
+        self.value == 0
+            && self.nonce == 0
+            && self
+                .sender()
+                .is_some_and(|s| AccountKey::from_public_key(s) == self.destination)
+    }
+
+    pub const fn recipient(&self) -> AccountKey {
+        self.destination
     }
 
     /// Returns the decoded sender public key.
@@ -190,26 +234,23 @@ impl<D: Digest> Transaction<D> {
         namespace: &[u8],
         hasher: &mut H,
     ) -> Option<SignedTransaction<H>> {
-        if self.sender()? != &signer.public_key() {
-            return None;
-        }
-        let sealed = self.seal(hasher);
-        let signature = signer.sign(namespace, sealed.seal().as_ref())?;
-        Some(SignedTransaction::new_unchecked(sealed, signature))
+        signer.sign(self, namespace, hasher)
     }
 }
 
 impl<D: Digest> Write for Transaction<D> {
     fn write(&self, buf: &mut impl BufMut) {
         self.sender.write(buf);
-        self.to.write(buf);
-        self.value.get().write(buf);
+        self.destination.write(buf);
+        self.value.write(buf);
         self.nonce.write(buf);
+        self.key.write(buf);
     }
 }
 
 impl<D: Digest> FixedSize for Transaction<D> {
-    const SIZE: usize = TransactionPublicKey::SIZE + AccountKey::SIZE + u64::SIZE + u64::SIZE;
+    const SIZE: usize =
+        TransactionPublicKey::SIZE + AccountKey::SIZE + u64::SIZE + u64::SIZE + KeyUse::SIZE;
 }
 
 impl<D: Digest> Read for Transaction<D> {
@@ -217,18 +258,23 @@ impl<D: Digest> Read for Transaction<D> {
 
     fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, Error> {
         let sender = Lazy::<TransactionPublicKey>::read(buf)?;
-        let to = AccountKey::read(buf)?;
+        let destination = AccountKey::read(buf)?;
         let value = u64::read(buf)?;
-        let value = NonZeroU64::new(value)
-            .ok_or(Error::Invalid("Transaction", "value must be non-zero"))?;
-
-        Ok(Self {
+        let tx = Self {
             sender,
-            to,
+            destination,
             value,
             nonce: u64::read(buf)?,
+            key: KeyUse::read(buf)?,
             _digest: core::marker::PhantomData,
-        })
+        };
+        if !tx.valid_action() {
+            return Err(Error::Invalid(
+                "Transaction",
+                "invalid payment or wallet reset",
+            ));
+        }
+        Ok(tx)
     }
 }
 
@@ -246,9 +292,9 @@ impl<D: Digest> arbitrary::Arbitrary<'_> for Transaction<D> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
             sender: Lazy::new(TransactionPublicKey::from_root(u.arbitrary()?)),
-            to: AccountKey::from(<[u8; 32]>::arbitrary(u)?),
-            value: NonZeroU64::new(u.int_in_range(1..=u64::MAX)?)
-                .expect("arbitrary non-zero value should construct"),
+            destination: AccountKey::from(<[u8; 32]>::arbitrary(u)?),
+            value: u.int_in_range(1..=u64::MAX)?,
+            key: KeyUse::default(),
             nonce: u.arbitrary()?,
             _digest: core::marker::PhantomData,
         })
@@ -338,7 +384,7 @@ mod test {
     }
 
     #[test]
-    fn transaction_zero_value_decode_is_rejected() {
+    fn zero_value_payment_is_rejected() {
         let sender = test_sender();
         let tx = Transaction::<blake3::Digest>::new(
             sender.clone(),
@@ -349,12 +395,13 @@ mod test {
 
         let mut buf = Vec::new();
         sender.write(&mut buf);
-        tx.to.write(&mut buf);
+        tx.destination.write(&mut buf);
         0u64.write(&mut buf);
         tx.nonce.write(&mut buf);
+        tx.key.write(&mut buf);
 
         let result = Transaction::<blake3::Digest>::decode(buf);
-        assert!(result.is_err(), "zero-value transactions must be rejected");
+        assert!(result.is_err(), "a payment must not be empty");
     }
 
     #[test]
@@ -378,6 +425,7 @@ mod test {
         AccountKey::from_public_key(&test_sender()).write(&mut buf);
         1u64.write(&mut buf);
         9u64.write(&mut buf);
+        KeyUse::default().write(&mut buf);
 
         let decoded = Transaction::<blake3::Digest>::decode(buf)
             .expect("decoding should defer sender validation");

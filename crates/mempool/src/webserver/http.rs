@@ -41,9 +41,6 @@ const MAX_BATCH_LENGTH_PREFIX_BYTES: usize = 5;
 /// Minimum bytes needed to encode the batch-length prefix.
 const MIN_BATCH_LENGTH_PREFIX_BYTES: usize = 1;
 
-/// Minimum bytes needed to encode a `u64` varint.
-const MIN_U64_VARINT_BYTES: usize = 1;
-
 /// Maximum ingress batches admitted to CPU verification concurrently, shared
 /// across all POST endpoints.
 ///
@@ -126,10 +123,7 @@ const fn max_request_bytes(max_batch_bytes: usize) -> usize {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    TransactionPublicKey::SIZE
-        + TransactionPublicKey::SIZE
-        + MIN_U64_VARINT_BYTES
-        + MIN_U64_VARINT_BYTES
+    constantinople_primitives::Transaction::<commonware_cryptography::blake3::Digest>::SIZE
         + TransactionSignature::MIN_SIZE
 }
 

@@ -1,7 +1,20 @@
 import { authenticated_header } from './gen/account_wasm/constantinople_account_proof.js';
 import { initAccountProofWasm } from './wasm.ts';
 
-const ACCOUNT_VALUE_BYTES = 32;
+export const SLOT_COUNT = 8;
+const SLOT_BYTES = 8 + 32;
+export const ACCOUNT_VALUE_BYTES = 32 + (1 + SLOT_COUNT) * SLOT_BYTES;
+
+export interface SigningState {
+    readonly generation: bigint;
+    readonly root: Uint8Array;
+    readonly slots: SlotHead[];
+}
+
+export interface SlotHead {
+    readonly step: bigint;
+    readonly commitment: Uint8Array;
+}
 export const MAX_ANCESTRY_HEADERS = 4096;
 export const MAX_EXECUTION_HEADER_BYTES = 512;
 
@@ -110,7 +123,7 @@ export const DEFAULT_ACCOUNT_BALANCE = 100n;
 
 export function decodeAccountValue(
     value: Uint8Array,
-): Pick<VerifiedAccountProof, 'balance' | 'nonce' | 'nonceBitmap' | 'txCount'> {
+): Pick<VerifiedAccountProof, 'balance' | 'nonce' | 'nonceBitmap' | 'txCount'> & SigningState {
     if (value.length !== ACCOUNT_VALUE_BYTES) {
         throw new Error('malformed account proof value');
     }
@@ -119,6 +132,12 @@ export function decodeAccountValue(
         nonce: readU64Be(value, 8),
         nonceBitmap: readU64Be(value, 16),
         txCount: readU64Be(value, 24),
+        generation: readU64Be(value, 32),
+        root: value.slice(40, 72),
+        slots: Array.from({ length: SLOT_COUNT }, (_, i) => {
+            const offset = 72 + SLOT_BYTES * i;
+            return { step: readU64Be(value, offset), commitment: value.slice(offset + 8, offset + SLOT_BYTES) };
+        }),
     };
 }
 
