@@ -23,14 +23,14 @@ constantinople-application.workspace = true
 
 # Commonware
 commonware-actor.workspace = true
-commonware-allocator.workspace = true
+commonware-allocator = { workspace = true, features = ["bcmalloc"] }
 commonware-p2p.workspace = true
 commonware-glue.workspace = true
 commonware-codec.workspace = true
 commonware-formatting.workspace = true
 commonware-utils.workspace = true
 commonware-macros.workspace = true
-commonware-runtime = { workspace = true, features = ["mimalloc"] }
+commonware-runtime = { workspace = true, features = ["bcmalloc"] }
 commonware-deployer.workspace = true
 commonware-parallel.workspace = true
 commonware-consensus.workspace = true
@@ -55,6 +55,7 @@ futures.workspace = true
 
 [dev-dependencies]
 constantinople-primitives = { workspace = true, features = ["test-utils"] }
+commonware-runtime = { workspace = true, features = ["test-utils"] }
 
 [[bin]]
 name = "constantinople"

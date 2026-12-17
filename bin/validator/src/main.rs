@@ -9,17 +9,11 @@ mod run;
 mod state_reader;
 
 use clap::Parser;
-use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use std::time::Duration;
+use commonware_allocator::bcmalloc::{Bcmalloc as Mailloc, Config};
 
-/// Reserves an arena for the default page caches and working set, exempt from allocator purging.
-/// Other arenas delay purging to retain memory across recurring work such as metrics scrapes.
+/// Keep pages available across blocks by purging only above 16 GiB.
 #[global_allocator]
-static ALLOC: MiMalloc = MiMalloc::new(Config {
-    purge: Purge::After(Duration::from_secs(60)),
-    reserve: Some(Reserve::pinned(16 << 30)),
-    ..Config::DEFAULT
-});
+static ALLOC: Mailloc = Mailloc::with_config(Config::new().pin(16 << 30));
 
 fn main() {
     let cli = cli::Cli::parse();

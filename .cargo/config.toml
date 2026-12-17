@@ -1,1 +1,4 @@
-rustflags = ['--cfg', 'COMMONWARE_STABILITY_ALPHA']
+# Commonware exposes mailloc and its runtime metrics at the WIP stability level.
+[build]
+rustflags = ["--cfg", "commonware_stability_WIP"]
+rustdocflags = ["--cfg", "commonware_stability_WIP"]

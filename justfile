@@ -25,7 +25,7 @@ fmt-check:
 # Nightly's next trait solver overflows on the recursive application bounds.
 # Keep its use limited to coherence checks while running Clippy.
 lint: fmt-check docs-check
-  RUSTFLAGS="-Znext-solver=coherence" cargo +nightly clippy --workspace --all --all-features --all-targets -- -D warnings
+  RUSTFLAGS="--cfg commonware_stability_WIP -Znext-solver=coherence" cargo +nightly clippy --workspace --all --all-features --all-targets -- -D warnings
 
 # Run all tests
 test *args='': docs-test deploy-script-test
@@ -41,7 +41,7 @@ docs-test *args='--all':
 
 # Lint the Rust documentation
 docs-check *args='':
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items $@
+    RUSTDOCFLAGS="--cfg commonware_stability_WIP -D warnings" cargo doc --no-deps --document-private-items $@
 
 # Check for unused dependencies
 udeps:
