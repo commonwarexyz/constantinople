@@ -31,10 +31,11 @@ a newer epoch. Treat the application origin and checkpoint cookie as trusted.
 
 The wallet requires a secure origin (HTTPS or localhost), strict IndexedDB
 writes, and a passkey that supports user verification and the PRF extension.
-The browser requests EdDSA or RSA credentials for local unlocking. Providers
-that only offer ES256 cannot enroll. The wallet remembers the credential ID,
-so an authenticator can also use a non-discoverable credential. The
-authenticator's PRF supplies an AES-256-GCM key. Only WOTS+C signs transactions.
+Choose Google Password Manager in Chrome or another compatible passkey
+provider. A hardware security key is optional. The browser accepts ES256,
+EdDSA or RSA for local passkeys. The passkey's PRF supplies an AES-256-GCM
+key. The wallet sends no WebAuthn signature to the server. Only WOTS+C
+signs payments and resets.
 The account address is scoped to the network's genesis checkpoint.
 
 Save the recovery code offline. It grants full control of the wallet. Never

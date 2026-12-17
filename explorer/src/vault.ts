@@ -78,15 +78,19 @@ async function enroll(id: string, signal: AbortSignal) {
             rp: { name: 'Constantinople' },
             challenge: random(),
             user: { id: random(), name, displayName: name },
-            // The authenticator supplies local PRF output. No WebAuthn signature goes on chain.
-            pubKeyCredParams: [{ type: 'public-key', alg: -8 }, { type: 'public-key', alg: -257 }],
+            // Offer ES256 for Google Password Manager. Only PRF output unlocks the local vault.
+            pubKeyCredParams: [
+                { type: 'public-key', alg: -8 },
+                { type: 'public-key', alg: -257 },
+                { type: 'public-key', alg: -7 },
+            ],
             // The vault stores the credential ID for the next sign-in.
             authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
             extensions: { prf: { eval: { first: salt } } },
         },
     }).catch((error: unknown) => {
         if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'NotSupportedError')) {
-            throw new Error('Passkey creation was cancelled or unavailable. Try a provider that supports PRF and EdDSA or RSA.');
+            throw new Error('Passkey creation was cancelled or unavailable. Try again with a passkey provider that supports PRF.');
         }
         throw error;
     });
