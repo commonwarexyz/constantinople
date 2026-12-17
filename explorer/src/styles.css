@@ -144,6 +144,7 @@ h3 {
 .observed-stat__label,
 .block-log__header,
 .wallet__cell > span,
+.signing-slots__label,
 .transfer label > span,
 .account-proof-grid__cell > span,
 .account-page__subhead h3,
@@ -210,6 +211,7 @@ button:disabled {
 /* Datum grid: bordered cells, each a label above a value. */
 .observed-stats,
 .wallet__grid,
+.signing-slots__track,
 .account-proof-grid {
     display: grid;
     gap: 1px;
@@ -771,6 +773,7 @@ button:disabled {
 }
 
 .wallet {
+    container: wallet / inline-size;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-lg);
@@ -904,6 +907,63 @@ button:disabled {
 
 .wallet__grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.signing-slots {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) 26ch;
+    align-items: center;
+    gap: var(--space-md);
+    font-size: var(--text-sm);
+}
+
+.signing-slots__track {
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    text-align: center;
+}
+
+.signing-slots__track > span {
+    padding: var(--space-sm) 0;
+    background: var(--theme-background);
+    color: var(--theme-text-dim);
+}
+
+.signing-slots__track [data-status="ready"] {
+    color: var(--theme-text);
+}
+
+.signing-slots__track [data-status="pending"],
+.signing-slots__track [data-status="signing"] {
+    color: var(--theme-background);
+    background: var(--theme-accent);
+}
+
+.signing-slots__track [data-status="reserved"],
+.signing-slots__track [data-status="exhausted"] {
+    color: var(--theme-error);
+}
+
+.signing-slots__track .signing-slots__last {
+    color: var(--theme-success);
+    background: var(--theme-verified-surface);
+}
+
+.signing-slots__summary {
+    text-align: right;
+    color: var(--theme-text-dim);
+}
+
+@container wallet (width < 66ch) {
+    .signing-slots {
+        grid-template-columns: auto minmax(0, 1fr);
+        gap: var(--space-sm);
+    }
+
+    .signing-slots__track {
+        grid-column: 1 / -1;
+        grid-row: 2;
+    }
 }
 
 .transfer {

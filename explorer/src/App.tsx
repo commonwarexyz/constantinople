@@ -5,6 +5,7 @@ import {
     useMemo,
     useRef,
     useState,
+    useSyncExternalStore,
 } from 'react';
 import { Age } from './Age';
 import { formatClock } from './time';
@@ -67,6 +68,7 @@ import {
     listWallets,
     openWallet,
     type ActiveWallet,
+    type SigningSlot,
 } from './wallet';
 import {
     WAITING_FINALIZATION_CERTIFICATE,
@@ -1767,7 +1769,7 @@ function WalletChooser({ message, spinner, onOpen, busy }: {
                     </div>
                 )}
                 <div className="wallet-chooser__intro">
-                    <p>Start with {DEFAULT_ACCOUNT_BALANCE.toString()} demo units.</p>
+                    <p>Create a wallet with {DEFAULT_ACCOUNT_BALANCE.toString()} demo units.</p>
                     <p className="wallet__hint">A passkey unlocks your wallet on this device. Keep the recovery code offline for use on a new device.</p>
                 </div>
                 <div className="wallet-chooser__buttons">
@@ -1811,6 +1813,40 @@ function WalletChooser({ message, spinner, onOpen, busy }: {
     );
 }
 
+function SigningSlots({ slots, ready }: { slots: readonly SigningSlot[]; ready: number }) {
+    const last = slots.findIndex((slot) => slot.last);
+    const active = slots.findIndex((slot) => slot.status === 'signing');
+    const waiting = slots.flatMap(({ status }, i) => status === 'reserved' || status === 'pending' ? [i] : []);
+    let detail = '';
+    if (active >= 0) detail = `slot ${active} signing`;
+    else if (waiting.length === 1) detail = `slot ${waiting[0]} ${slots[waiting[0]].status}`;
+    else if (waiting.length > 1) detail = `${waiting.length} in use`;
+    else if (last >= 0 && slots[last].status === 'ready') detail = `last used ${last}`;
+
+    return (
+        <div className="signing-slots">
+            <span className="signing-slots__label">signing slots</span>
+            <div className="signing-slots__track" role="list" aria-label="signing slots">
+                {slots.map(({ status, confirmed, last }, i) => {
+                    const recent = last && status === 'ready';
+                    const label = `slot ${i}, ${status}${recent ? ', last used' : ''}`
+                        + (status === 'checking' ? '' : `, ${confirmed} confirmed`);
+                    return (
+                        <span key={i} role="listitem" title={label} aria-label={label} data-status={status}
+                            className={recent ? 'signing-slots__last' : undefined}>
+                            {i}{recent ? '✓' : status === 'pending' ? '…' : status === 'signing' ? '*' : status === 'reserved' ? '!' : ''}
+                        </span>
+                    );
+                })}
+            </div>
+            <span className="signing-slots__summary" role="status">
+                {slots[0].status === 'checking' ? 'checking' : slots[0].status === 'blocked' ? 'sign in again'
+                    : <>{detail && `${detail} · `}{ready} ready</>}
+            </span>
+        </div>
+    );
+}
+
 function WalletPanel({
     wallet, walletAccountKey, account, accountMessage, isAccountBehind,
     toKey, value, nonce, submitMessage, isSubmitting, spinner,
@@ -1833,6 +1869,9 @@ function WalletPanel({
     onSubmit: () => void;
     onRetry: () => void;
 }) {
+    const slots = useSyncExternalStore(wallet.subscribe, wallet.signingSlots);
+    const ready = slots.filter((slot) => slot.status === 'ready').length;
+    const pending = slots.filter((slot) => slot.status === 'pending').length;
     const verified = account?.status === 'verified' ? account : null;
     const isNew = account?.status === 'not-found';
     const loading = accountMessage === 'loading account proof';
@@ -1877,9 +1916,10 @@ function WalletPanel({
                     <SpinnerText active={loading} spinner={spinner}>{accountMessage}</SpinnerText>
                 </div>
             )}
-            {wallet.pending > 0 && !isSubmitting && (
+            <SigningSlots slots={slots} ready={ready} />
+            {pending > 0 && !isSubmitting && (
                 <button type="button" className="wallet__link" onClick={onRetry}>
-                    resend {wallet.pending} pending {wallet.pending === 1 ? 'payment' : 'payments'}
+                    resend {pending} pending {pending === 1 ? 'payment' : 'payments'}
                 </button>
             )}
             {verified?.balance === 0n ? (
@@ -1897,7 +1937,7 @@ function WalletPanel({
                             inputMode="numeric" disabled={isSubmitting} />
                     </label>
                     <button className="transfer__submit" type="submit"
-                        disabled={!account || !toKey.trim() || !value.trim() || isSubmitting}>send</button>
+                        disabled={!account || !ready || !toKey.trim() || !value.trim() || isSubmitting}>send</button>
                 </form>
             )}
             {submitMessage && (

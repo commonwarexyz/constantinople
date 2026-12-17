@@ -80,9 +80,15 @@ async function enroll(id: string, signal: AbortSignal) {
             user: { id: random(), name, displayName: name },
             // The authenticator supplies local PRF output. No WebAuthn signature goes on chain.
             pubKeyCredParams: [{ type: 'public-key', alg: -8 }, { type: 'public-key', alg: -257 }],
-            authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+            // The vault stores the credential ID for the next sign-in.
+            authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
             extensions: { prf: { eval: { first: salt } } },
         },
+    }).catch((error: unknown) => {
+        if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'NotSupportedError')) {
+            throw new Error('Passkey creation was cancelled or unavailable. Try a provider that supports PRF and EdDSA or RSA.');
+        }
+        throw error;
     });
     if (!(credential instanceof PublicKeyCredential)) throw new Error('Passkey creation was cancelled.');
 
@@ -187,6 +193,7 @@ async function replace(network: string, before: Encrypted | undefined, after: En
 
 export class Vault {
     private key: CryptoKey | null;
+    private changes?: BroadcastChannel;
     private readonly network: string;
     private readonly id: string;
 
@@ -214,22 +221,41 @@ export class Vault {
         return { vault: new Vault(network, id, key), state };
     }
 
+    private async load(key: CryptoKey) {
+        const record = await read(this.network, this.id);
+        if (!record) throw new Error('Wallet data was cleared. Use your recovery code.');
+        return { record, state: await decrypt(this.network, record, key) };
+    }
+
+    /** Other tabs signal a change. Only the authenticated journal supplies slot state. */
+    watch(listener: (state: Journal | null) => void) {
+        this.changes = new BroadcastChannel(`${VERSION}.${this.network}.${this.id}`);
+        const refresh = () => {
+            if (this.key) void this.load(this.key).then(({ state }) => listener(state), () => listener(null));
+        };
+        this.changes.onmessage = refresh;
+        refresh();
+    }
+
     async update<T>(change: (state: Journal) => T): Promise<T> {
         // A losing tab recomputes from the winner's cursor before calling the signer.
         while (this.key) {
             const key = this.key;
-            const record = await read(this.network, this.id);
-            if (!record) throw new Error('Wallet data was cleared. Use your recovery code.');
-            const state = await decrypt(this.network, record, key);
+            const { record, state } = await this.load(key);
             const result = change(state);
             const after = await encrypt(this.network, record, key, state);
             if (!this.key) break;
-            if (await replace(this.network, record, after)) return result;
+            if (await replace(this.network, record, after)) {
+                this.changes?.postMessage(null);
+                return result;
+            }
         }
         throw new Error('Wallet is locked.');
     }
 
     lock() {
+        this.changes?.close();
+        this.changes = undefined;
         this.key = null;
     }
 }

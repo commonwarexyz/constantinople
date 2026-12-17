@@ -31,7 +31,9 @@ a newer epoch. Treat the application origin and checkpoint cookie as trusted.
 
 The wallet requires a secure origin (HTTPS or localhost), strict IndexedDB
 writes, and a passkey that supports user verification and the PRF extension.
-The browser requests EdDSA or RSA credentials for local unlocking. The
+The browser requests EdDSA or RSA credentials for local unlocking. Providers
+that only offer ES256 cannot enroll. The wallet remembers the credential ID,
+so an authenticator can also use a non-discoverable credential. The
 authenticator's PRF supplies an AES-256-GCM key. Only WOTS+C signs transactions.
 The account address is scoped to the network's genesis checkpoint.
 
@@ -49,7 +51,9 @@ verified slot 3 at step 0
    -> verify step 1 before signing with key 11
 ```
 
-The wallet maintains eight independent slots. A dropped payment can be
+The wallet picks uniformly at random among eight independent slots that
+are ready to sign. Amber marks a slot in use. A green check marks the last
+slot once the browser verifies its new key. A dropped payment can be
 resent byte for byte. Losing a reservation before its signed bytes are
 saved leaves that slot unavailable until recovery. Locking or reloading
 requires a fresh passkey assertion.

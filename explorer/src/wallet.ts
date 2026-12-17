@@ -19,10 +19,19 @@ export type WalletAction =
     | { kind: 'open'; id: string }
     | { kind: 'create' | 'recover'; code: string };
 
+export type SlotStatus = 'checking' | 'ready' | 'signing' | 'reserved' | 'pending' | 'exhausted' | 'blocked';
+
+export interface SigningSlot {
+    readonly status: SlotStatus;
+    readonly confirmed: bigint;
+    readonly last: boolean;
+}
+
 export interface ActiveWallet {
     readonly publicKey: Uint8Array;
     readonly generation: bigint;
-    readonly pending: number;
+    readonly signingSlots: () => readonly SigningSlot[];
+    readonly subscribe: (listener: () => void) => () => void;
     readonly observe: (state: SigningState | null) => void;
     readonly takeRecoveryProof: () => VerifiedAccountBundle | undefined;
     readonly reserve: (nonces: NonceState) => Promise<{
@@ -190,25 +199,37 @@ export async function openWallet(network: WalletNetwork, action: WalletAction, s
     return activeWallet(network, vault, signer, generation, state.slots, proof);
 }
 
-/** Reserve the payment nonce and position in the same encrypted record across all tabs. */
-export function reservePosition(
-    slots: Journal['slots'], confirmed: bigint[], cursor: number, nonces: NonceState,
-) {
-    if (slots.some((slot, i) => BigInt(slot.step) < confirmed[i])) throw new Error(CONFLICT);
+/** The display and the durable allocator use the same eligibility check. */
+export function slotStatuses(slots: Journal['slots'], confirmed?: bigint[]): SlotStatus[] {
+    if (!confirmed) return slots.map(() => 'checking');
+    if (slots.some((slot, i) => BigInt(slot.step) < confirmed[i])) return slots.map(() => 'blocked');
+    return slots.map((slot, i) => {
+        if (BigInt(slot.step) > confirmed[i]) return slot.payment ? 'pending' : 'reserved';
+        const position = confirmed[i] * STRIDE + BigInt(i);
+        return position < MAX_U64 - STRIDE ? 'ready' : 'exhausted';
+    });
+}
+
+/** Reserve a random ready position and its nonce in the same encrypted record. */
+export function reservePosition(slots: Journal['slots'], confirmed: bigint[], nonces: NonceState) {
+    const status = slotStatuses(slots, confirmed);
+    if (status.includes('blocked')) throw new Error(CONFLICT);
+    const ready = status.flatMap((phase, i) => phase === 'ready' ? [i] : []);
+    if (!ready.length) throw new Error('All slots are waiting. Refresh, retry pending payments or recover with your code.');
+
+    // A byte has to cover each eligible index equally often, even for three or seven choices.
+    const limit = 256 - 256 % ready.length;
+    const sample = new Uint8Array(1);
+    do { crypto.getRandomValues(sample); } while (sample[0] >= limit);
+    const index = ready[sample[0] % ready.length];
+
+    // Other tabs can hold nonces that the latest account proof still shows as free.
     const held = slots.flatMap((slot) => slot.nonce === null ? [] : [BigInt(slot.nonce)]);
     const nonce = nextAvailableNonce(reserveNonces(nonces, held));
     if (nonce >= MAX_U64) throw new Error('Account nonce exhausted.');
-
-    // A pending slot cannot issue its successor until the predecessor settles.
-    for (let offset = 0; offset < SLOT_COUNT; offset++) {
-        const i = (cursor + offset) % SLOT_COUNT;
-        if (BigInt(slots[i].step) !== confirmed[i]) continue;
-        const position = confirmed[i] * STRIDE + BigInt(i);
-        if (position >= MAX_U64 - STRIDE) continue;
-        slots[i] = { step: (confirmed[i] + 1n).toString(), nonce: nonce.toString(), payment: null };
-        return { position, nonce };
-    }
-    throw new Error('All slots are waiting. Refresh, retry pending payments or recover with your code.');
+    const position = confirmed[index] * STRIDE + BigInt(index);
+    slots[index] = { step: (confirmed[index] + 1n).toString(), nonce: nonce.toString(), payment: null };
+    return { position, nonce };
 }
 
 function activeWallet(
@@ -217,23 +238,57 @@ function activeWallet(
 ): ActiveWallet {
     let locked = false;
     let steps: bigint[] | undefined;
-    let cursor = 0;
+    const signing = new Set<number>();
+    const listeners = new Set<() => void>();
+    let snapshot = describe();
+
+    // A read triggered by another tab can finish after a newer local commit.
+    function remember(next: Journal['slots']) {
+        slots = next.map((slot, i) => {
+            const local = slots[i];
+            return BigInt(local.step) > BigInt(slot.step) || (local.step === slot.step && local.payment)
+                ? local : slot;
+        });
+    }
+
+    vault.watch((state) => {
+        if (locked) return;
+        if (!state || state.recovery || BigInt(state.generation) !== generation) {
+            steps = undefined;
+        } else {
+            remember(state.slots);
+        }
+        publish();
+    });
+
+    function describe(): SigningSlot[] {
+        const nonces = slots.map((slot) => slot.nonce === null ? -1n : BigInt(slot.nonce));
+        const latest = nonces.reduce((max, nonce) => nonce > max ? nonce : max);
+        return slotStatuses(slots, steps).map((status, i) => ({
+            status: status === 'reserved' && signing.has(i) ? 'signing' : status,
+            confirmed: steps?.[i] ?? 0n,
+            last: latest >= 0n && nonces[i] === latest,
+        }));
+    }
+
+    function publish() {
+        snapshot = describe();
+        for (const listener of listeners) listener();
+    }
 
     function check(state: Journal) {
         if (locked || !steps || state.recovery || BigInt(state.generation) !== generation) throw new Error(CONFLICT);
         return steps;
     }
 
-    function pending() {
-        const confirmed = steps;
-        if (!confirmed) return [];
-        return slots.flatMap((slot, i) => slot.payment && BigInt(slot.step) > confirmed[i] ? [fromHex(slot.payment)] : []);
-    }
-
     return {
         publicKey: signer.public_key(),
         generation,
-        get pending() { return pending().length; },
+        signingSlots: () => snapshot,
+        subscribe(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        },
         takeRecoveryProof() {
             const proof = recoveryProof;
             recoveryProof = undefined;
@@ -242,44 +297,61 @@ function activeWallet(
         observe(state) {
             if (locked) return;
             steps = undefined;
-            if (generation !== (state?.generation ?? 0n) ||
-                (generation !== 0n && !bytesEqual(state!.root, signer.root()))) throw new Error(CONFLICT);
-            steps = Array.from({ length: SLOT_COUNT }, (_, i) => {
-                const head = state?.slots[i];
-                if (!head || head.step === 0n) return 0n;
-                const position = head.step * STRIDE + BigInt(i);
-                if (position >= MAX_U64 || !bytesEqual(head.commitment, signer.commitment(position))) throw new Error(CONFLICT);
-                return head.step;
-            });
+            try {
+                if (generation !== (state?.generation ?? 0n) ||
+                    (generation !== 0n && !bytesEqual(state!.root, signer.root()))) throw new Error(CONFLICT);
+                steps = Array.from({ length: SLOT_COUNT }, (_, i) => {
+                    const head = state?.slots[i];
+                    if (!head || head.step === 0n) return 0n;
+                    const position = head.step * STRIDE + BigInt(i);
+                    if (position >= MAX_U64 || !bytesEqual(head.commitment, signer.commitment(position))) throw new Error(CONFLICT);
+                    return head.step;
+                });
+            } finally {
+                publish();
+            }
         },
         async reserve(nonces) {
             // A crash after strict commit strands one position until recovery.
-            const { position, nonce } = await vault.update((state) =>
-                reservePosition(state.slots, check(state), cursor, nonces));
+            const reservation = await vault.update((state) => ({
+                ...reservePosition(state.slots, check(state), nonces),
+                slots: state.slots,
+            }));
+            const { position, nonce } = reservation;
             const index = Number(position % STRIDE);
-            cursor = (index + 1) % SLOT_COUNT;
+            remember(reservation.slots);
+            publish();
             return {
                 nonce,
                 async sign(recipient, amount, requested) {
-                    if (locked || requested !== nonce) throw new Error(CONFLICT);
-                    const bytes = signer.sign(position, recipient, amount, nonce);
+                    if (locked || requested !== nonce || signing.has(index)) throw new Error(CONFLICT);
+                    signing.add(index);
+                    publish();
+                    try {
+                        const bytes = signer.sign(position, recipient, amount, nonce);
 
-                    // Save the exact bytes for a retry before a caller can submit them.
-                    slots = await vault.update((state) => {
-                        check(state);
-                        const slot = state.slots[index];
-                        if (BigInt(slot.step) !== position / STRIDE + 1n || slot.payment
-                            || slot.nonce !== nonce.toString()) throw new Error(CONFLICT);
-                        slot.payment = toHex(bytes);
-                        return state.slots;
-                    });
-                    if (locked) throw new Error('Wallet is locked.');
-                    return bytes;
+                        // Save the exact bytes for a retry before a caller can submit them.
+                        const saved = await vault.update((state) => {
+                            check(state);
+                            const slot = state.slots[index];
+                            if (BigInt(slot.step) !== position / STRIDE + 1n || slot.payment
+                                || slot.nonce !== nonce.toString()) throw new Error(CONFLICT);
+                            slot.payment = toHex(bytes);
+                            return state.slots;
+                        });
+                        if (locked) throw new Error('Wallet is locked.');
+                        remember(saved);
+                        return bytes;
+                    } finally {
+                        signing.delete(index);
+                        publish();
+                    }
                 },
             };
         },
         async resend() {
-            const payments = pending();
+            const payments = slots.flatMap((slot, i) =>
+                snapshot[i].status === 'pending' && slot.payment ? [fromHex(slot.payment)] : []);
             if (locked || !payments.length) return;
             await submitTransactions(network.indexerUrl, encodeTransactionBatch(payments));
         },

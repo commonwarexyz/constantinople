@@ -180,6 +180,10 @@ wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
   balance during refresh. Show the proven nonce and transaction count below it, or a spinner
   and `updating` while a verified transfer is newer. Use the account page’s WOTS+C CERT and
   ACCOUNT PROOF cells, including certified age, only after verifying the update.
+- **Signing slots.** Keep slots 0 through 7 in a single row between the balance and transfer form.
+  Below 66ch, move the row under the label and ready count. Mark signing and pending slots in
+  amber. Show a green check on the last slot only after verifying its successor. Include slot
+  numbers and states in the accessible labels.
 - **Transfers.** Keep recipient, amount and `send` on one line, stacked at ≤760px.
   Show input errors beneath the form until the user edits it. At a verified zero balance,
   replace the form with instructions for receiving funds and refreshing the balance.
