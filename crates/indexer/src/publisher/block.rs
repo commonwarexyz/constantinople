@@ -122,8 +122,9 @@ where
                 reason: "self-transfer history indices differ",
             });
         }
-        // The first captured position anchors each account's history in this
-        // block; later appearances advance across both transaction roles.
+
+        // The first entry fixes the account's starting index in this block.
+        // Sending and receiving both advance the same history.
         for (account, account_index) in [
             (sender, appended.sender_index),
             (receiver, appended.recipient_index),
@@ -131,14 +132,14 @@ where
         .into_iter()
         .take(if sender == receiver { 1 } else { 2 })
         {
-            if let Some(previous) = account_indices.insert(account, account_index) {
-                if previous.checked_add(1) != Some(account_index) {
-                    return Err(PublishError::InvalidTransaction {
-                        height,
-                        index,
-                        reason: "account history indices are not consecutive",
-                    });
-                }
+            if let Some(previous) = account_indices.insert(account, account_index)
+                && previous.checked_add(1) != Some(account_index)
+            {
+                return Err(PublishError::InvalidTransaction {
+                    height,
+                    index,
+                    reason: "account history indices are not consecutive",
+                });
             }
         }
         sql.push(encode_tx_meta_row(TxMetaRow {

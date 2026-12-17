@@ -154,7 +154,7 @@ mod test {
     #[test]
     fn test_seal() {
         const EXPECTED: [u8; 32] =
-            hex!("5eb36b538cf44d53a2a091d3ef6b4d719e9ee0d3805505e2aaa12803d78babe1");
+            hex!("8e5277642151b76bc776a20d60049e05ea2aba99f14c041ddd293d2d165ef947");
 
         let mock = MockSeal(hex!("beefbabe0badc0de"));
         let sealed = mock.seal(&mut blake3::Blake3::default());

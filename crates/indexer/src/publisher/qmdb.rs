@@ -1609,12 +1609,11 @@ mod tests {
 
     #[test]
     fn queue_codec_round_trips_exact_inputs() {
-        let native_state = empty_states(1).remove(0);
+        let state = empty_states(1).remove(0);
         let transaction_operations = [
             TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
             TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
         ];
-        let state = native_state.clone();
         let transactions = queued_range(&encode_operations(&transaction_operations), 1, 2);
         let upload = queued_upload(1, state, transactions);
         let encoded = upload.encode();
@@ -1660,14 +1659,14 @@ mod tests {
 
     #[test]
     fn uncertified_upload_round_trips() {
-        let native_state = empty_states(1).remove(0);
+        let state = empty_states(1).remove(0);
         let transaction_operations = [
             TransactionOperation::<Blake3>::Commit(None, Location::new(0)),
             TransactionOperation::<Blake3>::Commit(None, Location::new(1)),
         ];
         let mut upload = queued_upload(
             1,
-            native_state.clone(),
+            state,
             queued_range(&encode_operations(&transaction_operations), 1, 2),
         );
         upload.finalization = None;
@@ -2925,7 +2924,7 @@ mod tests {
                         .then_some(state.range.start + offset as u64)
                 })
                 .expect("native floor walk emits account update");
-            let block = test_block(height, &state, &transactions);
+            let block = test_block(height, state, &transactions);
             let rows = encode_metadata_rows(&block, 1_000, &state.range, &transactions)
                 .expect("account rows");
             let account_rows: Vec<_> = rows
