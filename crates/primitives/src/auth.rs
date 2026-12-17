@@ -278,7 +278,7 @@ impl Wallet {
             .saturating_sub(self.issued.load(Ordering::Relaxed)) as u32
     }
 
-    pub fn root(&self) -> Digest {
+    pub const fn root(&self) -> Digest {
         self.root
     }
 
