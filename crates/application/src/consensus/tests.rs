@@ -838,7 +838,7 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
                 .collect();
             LazySignedTransaction::pack(&mut offered);
             let (state_batch, transaction_batch) = dbs.new_batches().await;
-            let execution = super::execution::execute_proposal(
+            let execution = Box::pin(super::execution::execute_proposal(
                 Sequential,
                 &context,
                 state_batch,
@@ -849,7 +849,7 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
                 offered.clone(),
                 &mut TestSource::new(Vec::new()),
                 true,
-            )
+            ))
             .await;
             let body = execution.body;
             assert_eq!(body.len(), kept.len());
