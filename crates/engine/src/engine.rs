@@ -595,7 +595,7 @@ where
                     mailbox_size: MAILBOX_SIZE,
                     epoch,
                     floor,
-                    views_per_section: NZU64!(64),
+                    views_per_section: NZU64!(1024),
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: history_page_cache.clone(),
