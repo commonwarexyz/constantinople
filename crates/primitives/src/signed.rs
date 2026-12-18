@@ -84,7 +84,7 @@ where
     /// Creates a new [`Signed`] instance with the given sealed value and signature.
     ///
     /// The caller must ensure `signature` is a valid signature over `inner.seal()`.
-    pub fn new_unchecked(inner: Sealed<T, H>, signature: Sig) -> Self {
+    pub const fn new_unchecked(inner: Sealed<T, H>, signature: Sig) -> Self {
         Self {
             inner,
             signature: Lazy::new(signature),
