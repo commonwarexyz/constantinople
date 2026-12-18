@@ -6,6 +6,8 @@ alias f := fmt-fix
 alias l := lint
 alias t := test
 
+nightly := "nightly-2026-11-26"
+
 # default recipe to display help information
 default:
   @just --list
@@ -14,18 +16,22 @@ default:
 build *args='':
   cargo build --workspace --all-features $@
 
+# Install the pinned compiler for formatting, Clippy, and dependency checks.
+install-lint-toolchain:
+  rustup toolchain install {{nightly}} --profile minimal --component rustfmt,clippy
+
 # Fixes the formatting of the workspace
 fmt-fix:
-  cargo +nightly fmt --all
+  cargo +{{nightly}} fmt --all
 
 # Check the formatting of the workspace
 fmt-check:
-  cargo +nightly fmt --all -- --check
+  cargo +{{nightly}} fmt --all -- --check
 
 # Nightly's next trait solver overflows on the recursive application bounds.
 # Keep its use limited to coherence checks while running Clippy.
 lint: fmt-check docs-check
-  RUSTFLAGS="--cfg commonware_stability_WIP -Znext-solver=coherence" cargo +nightly clippy --workspace --all --all-features --all-targets -- -D warnings
+  RUSTFLAGS="--cfg commonware_stability_WIP -Znext-solver=coherence" cargo +{{nightly}} clippy --workspace --all --all-features --all-targets -- -D warnings
 
 # Run all tests
 test *args='': docs-test deploy-script-test
@@ -45,7 +51,7 @@ docs-check *args='':
 
 # Check for unused dependencies
 udeps:
-  cargo +nightly udeps --all-targets
+  cargo +{{nightly}} udeps --all-targets
 
 # Test the Explorer submission and proof helpers.
 explorer-test:
