@@ -6,7 +6,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digested, Digestible, Hasher, PublicKey};
 use commonware_glue::stateful::{
-    Application as StatefulApplication, Finality, Input, Proposed, db::DatabaseSet,
+    Application as StatefulApplication, ExecutionError, Finality, Input, Proposed, db::DatabaseSet,
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
@@ -239,14 +239,15 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: Input<Self::Input, Self::Provider>,
-    ) -> Handoff<Proposed<Self, E>> {
-        self.inner
+    ) -> Result<Handoff<Proposed<Self, E>>, ExecutionError> {
+        Ok(self
+            .inner
             .prepare(context, InnerAncestry::new(ancestry), batches, input)
-            .await
+            .await?
             .map(|proposed| Proposed {
                 block: proposed.block.into(),
                 merkleized: proposed.merkleized,
-            })
+            }))
     }
 
     async fn propose(
@@ -255,15 +256,15 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, E>> {
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
         let proposed = self
             .inner
             .propose(context, InnerAncestry::new(ancestry), batches, input)
             .await?;
-        Some(Proposed {
+        Ok(proposed.map(|proposed| Proposed {
             block: proposed.block.into(),
             merkleized: proposed.merkleized,
-        })
+        }))
     }
 
     async fn process(
@@ -272,7 +273,7 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
         self.inner
             .process(context, InnerAncestry::new(ancestry), batches, finality)
             .await

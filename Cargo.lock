@@ -1283,7 +1283,7 @@ dependencies = [
 [[package]]
 name = "commonware-actor"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1296,7 +1296,7 @@ dependencies = [
 [[package]]
 name = "commonware-allocator"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "cc",
  "commonware-macros",
@@ -1306,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "commonware-broadcast"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-actor",
  "commonware-codec",
@@ -1322,7 +1322,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1340,7 +1340,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1351,7 +1351,7 @@ dependencies = [
 [[package]]
 name = "commonware-coding"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1367,7 +1367,7 @@ dependencies = [
 [[package]]
 name = "commonware-conformance"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-conformance-macros",
  "commonware-formatting",
@@ -1381,7 +1381,7 @@ dependencies = [
 [[package]]
 name = "commonware-conformance-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1391,7 +1391,7 @@ dependencies = [
 [[package]]
 name = "commonware-consensus"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1427,7 +1427,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1472,7 +1472,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-aes"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
@@ -1482,17 +1482,18 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-blake3"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
+ "subtle",
  "zeroize",
 ]
 
 [[package]]
 name = "commonware-cryptography-crc"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
@@ -1501,7 +1502,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-faest"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1521,7 +1522,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-fn-dsa"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1540,7 +1541,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-keccak"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
@@ -1550,7 +1551,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-ml-dsa"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "aws-lc-rs",
@@ -1572,7 +1573,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-sha2"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
@@ -1582,7 +1583,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-slh-dsa"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1603,7 +1604,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography-wots-c"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1625,7 +1626,7 @@ dependencies = [
 [[package]]
 name = "commonware-deployer"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1635,7 +1636,7 @@ dependencies = [
 [[package]]
 name = "commonware-formatting"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
  "const-hex",
@@ -1644,7 +1645,7 @@ dependencies = [
 [[package]]
 name = "commonware-glue"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "ahash",
  "bytes",
@@ -1670,7 +1671,7 @@ dependencies = [
 [[package]]
 name = "commonware-invariants"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "commonware-formatting",
@@ -1683,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros-impl",
  "tokio",
@@ -1692,7 +1693,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros-impl"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1704,7 +1705,7 @@ dependencies = [
 [[package]]
 name = "commonware-math"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -1719,7 +1720,7 @@ dependencies = [
 [[package]]
 name = "commonware-p2p"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "commonware-actor",
@@ -1741,7 +1742,7 @@ dependencies = [
 [[package]]
 name = "commonware-parallel"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1756,7 +1757,7 @@ dependencies = [
 [[package]]
 name = "commonware-resolver"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -1777,7 +1778,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -1820,7 +1821,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime-macros"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1831,7 +1832,7 @@ dependencies = [
 [[package]]
 name = "commonware-simd"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-macros",
 ]
@@ -1839,7 +1840,7 @@ dependencies = [
 [[package]]
 name = "commonware-storage"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -1863,7 +1864,7 @@ dependencies = [
 [[package]]
 name = "commonware-stream"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "arbitrary",
  "commonware-codec",
@@ -1880,7 +1881,7 @@ dependencies = [
 [[package]]
 name = "commonware-stream-wots-c"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "commonware-codec",
  "commonware-cryptography",
@@ -1897,7 +1898,7 @@ dependencies = [
 [[package]]
 name = "commonware-utils"
 version = "2026.11.0"
-source = "git+https://github.com/commonwarexyz/monorepo?rev=4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f#4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=c3b128b5a79266827b78faf7999e4e4873eb64e7#c3b128b5a79266827b78faf7999e4e4873eb64e7"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -3581,7 +3582,7 @@ dependencies = [
 [[package]]
 name = "exoware-qmdb"
 version = "2026.11.0"
-source = "git+https://github.com/exowarexyz/monorepo?rev=028e83ff28500d2ac8c20843c192dee532220ed0#028e83ff28500d2ac8c20843c192dee532220ed0"
+source = "git+https://github.com/exowarexyz/monorepo?rev=cb1a5fd50f834d5a265808d05f352e8f287a21bf#cb1a5fd50f834d5a265808d05f352e8f287a21bf"
 dependencies = [
  "axum",
  "buffa",
@@ -3613,7 +3614,7 @@ dependencies = [
 [[package]]
 name = "exoware-sdk"
 version = "2026.11.0"
-source = "git+https://github.com/exowarexyz/monorepo?rev=028e83ff28500d2ac8c20843c192dee532220ed0#028e83ff28500d2ac8c20843c192dee532220ed0"
+source = "git+https://github.com/exowarexyz/monorepo?rev=cb1a5fd50f834d5a265808d05f352e8f287a21bf#cb1a5fd50f834d5a265808d05f352e8f287a21bf"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3648,7 +3649,7 @@ dependencies = [
 [[package]]
 name = "exoware-server"
 version = "2026.11.0"
-source = "git+https://github.com/exowarexyz/monorepo?rev=028e83ff28500d2ac8c20843c192dee532220ed0#028e83ff28500d2ac8c20843c192dee532220ed0"
+source = "git+https://github.com/exowarexyz/monorepo?rev=cb1a5fd50f834d5a265808d05f352e8f287a21bf#cb1a5fd50f834d5a265808d05f352e8f287a21bf"
 dependencies = [
  "axum",
  "buffa",
@@ -3674,7 +3675,7 @@ dependencies = [
 [[package]]
 name = "exoware-simplex"
 version = "2026.11.0"
-source = "git+https://github.com/exowarexyz/monorepo?rev=028e83ff28500d2ac8c20843c192dee532220ed0#028e83ff28500d2ac8c20843c192dee532220ed0"
+source = "git+https://github.com/exowarexyz/monorepo?rev=cb1a5fd50f834d5a265808d05f352e8f287a21bf#cb1a5fd50f834d5a265808d05f352e8f287a21bf"
 dependencies = [
  "bytes",
  "clap",
@@ -3698,7 +3699,7 @@ dependencies = [
 [[package]]
 name = "exoware-simulator"
 version = "2026.11.0"
-source = "git+https://github.com/exowarexyz/monorepo?rev=028e83ff28500d2ac8c20843c192dee532220ed0#028e83ff28500d2ac8c20843c192dee532220ed0"
+source = "git+https://github.com/exowarexyz/monorepo?rev=cb1a5fd50f834d5a265808d05f352e8f287a21bf#cb1a5fd50f834d5a265808d05f352e8f287a21bf"
 dependencies = [
  "axum",
  "buffa",
@@ -3723,7 +3724,7 @@ dependencies = [
 [[package]]
 name = "exoware-sql"
 version = "2026.11.0"
-source = "git+https://github.com/exowarexyz/monorepo?rev=028e83ff28500d2ac8c20843c192dee532220ed0#028e83ff28500d2ac8c20843c192dee532220ed0"
+source = "git+https://github.com/exowarexyz/monorepo?rev=cb1a5fd50f834d5a265808d05f352e8f287a21bf#cb1a5fd50f834d5a265808d05f352e8f287a21bf"
 dependencies = [
  "async-trait",
  "axum",

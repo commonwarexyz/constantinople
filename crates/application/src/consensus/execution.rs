@@ -47,27 +47,22 @@
 //! workers.
 
 use super::{
-    INVALID_TRANSACTION_FLOOR, MALFORMED_TRANSACTION, Result, STATIC_INVALID_TRANSACTION,
+    MALFORMED_TRANSACTION, Result as Validation, STATIC_INVALID_TRANSACTION,
     body::PreparedBody,
     db::{self, StateBatch, StateSlots, StateStaged, TransactionBatch, apply_transaction_entries},
-    history, reject_verify,
+    history, invalid, reject_verify,
 };
 use crate::executor::{self, PreparedTransfer, TransferAccount};
 use commonware_codec::EncodeSize;
 use commonware_consensus::types::Round;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_glue::{
-    stateful::db::Merkleized as _,
+    stateful::{ExecutionError, db::Merkleized as _},
     transfers::{Change, Plan, Selection, Transfer},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::TracedExt as _};
-use commonware_storage::{
-    merkle::Family,
-    mmr,
-    qmdb::{Error as QmdbError, chain::Bounds},
-    translator::EightCap,
-};
+use commonware_storage::{merkle::Family, mmr, qmdb::chain::Bounds, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::{AccountKey, Header, LazySignedTransaction, SignedTransaction};
@@ -133,13 +128,13 @@ where
 ///
 /// Plans the transfers, consumes the batch to stage every account the plan touches, and settles the
 /// plan into one slot per staged account. Returns the staged batch alongside `None` if the body
-/// cannot settle (the whole body is rejected).
+/// cannot settle. A failed read returns the storage error to the stateful actor.
 #[tracing::instrument(name = "application.execute.compute", level = "info", skip_all)]
 pub async fn compute<E, H, S>(
     batch: StateBatch<E, H, EightCap, S>,
     transfers: Arc<Vec<PreparedTransfer>>,
     strategy: &S,
-) -> (StateStaged<E, H, EightCap, S>, Option<StateSlots>)
+) -> Result<(StateStaged<E, H, EightCap, S>, Option<StateSlots>), ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -155,7 +150,7 @@ async fn compute_with<E, H, S, R>(
     transfers: Arc<Vec<PreparedTransfer>>,
     strategy: &S,
     finish: impl FnOnce(&[AccountKey], StateSlots) -> R + Send + 'static,
-) -> (StateStaged<E, H, EightCap, S>, Option<R>)
+) -> Result<(StateStaged<E, H, EightCap, S>, Option<R>), ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -172,7 +167,7 @@ where
         })
         .await;
     let Ok(plan) = plan else {
-        return (stage_empty(batch).await, None);
+        return Ok((stage_empty(batch).await?, None));
     };
 
     // One staged QMDB read lets the storage layer sort and batch journal
@@ -180,10 +175,7 @@ where
     // batch merkleizes.
     let (staged, reads) = {
         let keys: Vec<&AccountKey> = plan.keys().iter().collect();
-        batch
-            .stage(&keys)
-            .await
-            .expect("account state loading must succeed")
+        batch.stage(&keys).await?
     };
 
     // The starting accounts arrive in the plan's key order, so each settled
@@ -199,23 +191,20 @@ where
             })
         })
         .await;
-    (staged, slots)
+    Ok((staged, slots))
 }
 
 /// Stages a batch with no reads, for paths that reject or skip execution.
 pub(super) async fn stage_empty<E, H, S>(
     batch: StateBatch<E, H, EightCap, S>,
-) -> StateStaged<E, H, EightCap, S>
+) -> Result<StateStaged<E, H, EightCap, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
-    let (staged, _) = batch
-        .stage(&[] as &[AccountKey])
-        .await
-        .expect("staging no reads must succeed");
-    staged
+    let (staged, _) = batch.stage(&[] as &[AccountKey]).await?;
+    Ok(staged)
 }
 
 pub fn prepare_signed<H, S>(
@@ -239,7 +228,7 @@ where
 pub(super) fn prepare_lazy<H, S>(
     strategy: &S,
     body: &[LazySignedTransaction<H>],
-) -> Result<(Vec<PreparedTransfer>, Vec<H::Digest>)>
+) -> Validation<(Vec<PreparedTransfer>, Vec<H::Digest>)>
 where
     H: Hasher,
     S: Strategy,
@@ -303,7 +292,7 @@ pub(super) async fn execute_proposal<E, C, P, H, S, I>(
     candidates: Vec<LazySignedTransaction<H>>,
     input: &mut I,
     skip_final_refill: bool,
-) -> ProposalExecution<E, H, S>
+) -> Result<ProposalExecution<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     C: Digest,
@@ -377,10 +366,7 @@ where
             async {
                 let keys: Vec<&AccountKey> = selection.keys()[touched.clone()].iter().collect();
                 let reads = if let Some(batch) = unstaged.take() {
-                    let (next, reads) = batch
-                        .stage(&keys)
-                        .await
-                        .expect("account state loading must succeed");
+                    let (next, reads) = batch.stage(&keys).await?;
                     staged = Some(next);
                     reads
                 } else {
@@ -388,16 +374,16 @@ where
                         .take()
                         .expect("staged batch exists after the first round")
                         .expand(&keys)
-                        .await
-                        .expect("account state loading must succeed");
+                        .await?;
                     debug_assert_eq!(range, touched);
                     staged = Some(next);
                     reads
                 };
                 selection.register(executor::starting_accounts(reads));
+                Ok::<_, ExecutionError>(())
             }
             .instrument(stage_span)
-            .await;
+            .await?;
         }
 
         // Apply in block order and fold the survivors into the body, all in
@@ -474,7 +460,7 @@ where
     // batch, so stage one with no reads.
     let staged = match staged {
         Some(staged) => staged,
-        None => stage_empty(unstaged.take().expect("nothing was staged")).await,
+        None => stage_empty(unstaged.take().expect("nothing was staged")).await?,
     };
 
     let settle_span = info_span!(
@@ -528,14 +514,13 @@ where
         transaction_batch,
         parent_floor,
         transaction_count,
-        "database merkleization must succeed",
     )
-    .await;
-    ProposalExecution {
+    .await?;
+    Ok(ProposalExecution {
         block,
         body: Arc::new(body.await),
         body_size,
-    }
+    })
 }
 
 #[tracing::instrument(name = "application.execute", level = "info", skip_all)]
@@ -545,7 +530,7 @@ pub(super) async fn execute_body<E, H, S>(
     transaction_batch: TransactionBatch<E, H, S>,
     parent_floor: mmr::Location,
     body: PreparedBody<H>,
-) -> Result<BlockExecution<E, H, S>>
+) -> Result<BlockExecution<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -558,7 +543,8 @@ where
         .spawn(work_size, move |s| {
             prepare_span.in_scope(|| prepare_lazy(&s, body.as_ref().as_slice()))
         })
-        .await?;
+        .await
+        .map_err(invalid)?;
 
     let transaction_count = transfers.len();
     let transfers = Arc::new(transfers);
@@ -567,8 +553,8 @@ where
     let (staged, settled) = compute_with(state_batch, transfers, &strategy, move |keys, slots| {
         (slots, keys.to_vec())
     })
-    .await;
-    let (slots, keys) = settled.ok_or(STATIC_INVALID_TRANSACTION)?;
+    .await?;
+    let (slots, keys) = settled.ok_or_else(|| invalid(STATIC_INVALID_TRANSACTION))?;
 
     // History entries derive from the settled counts but are not needed by the state
     // merkleize, so their derivation and append run beside it instead of ahead of it.
@@ -581,15 +567,14 @@ where
         })
     });
 
-    Ok(finalize_child(
+    finalize_child(
         staged,
         slots,
         transaction_batch,
         parent_floor,
         transaction_count,
-        "database merkleization during verification must succeed",
     )
-    .await)
+    .await
 }
 
 #[tracing::instrument(name = "application.apply.body", level = "info", skip_all)]
@@ -600,7 +585,7 @@ pub(super) async fn apply_prepared_body<E, H, S>(
     transfers: Vec<PreparedTransfer>,
     digests: Vec<H::Digest>,
     strategy: S,
-) -> Result<db::MerkleizedDatabases<E, H, S>>
+) -> Result<db::MerkleizedDatabases<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -612,8 +597,8 @@ where
     let (staged, settled) = compute_with(state_batch, transfers, &strategy, move |keys, slots| {
         (slots, keys.to_vec())
     })
-    .await;
-    let (slots, keys) = settled.ok_or(STATIC_INVALID_TRANSACTION)?;
+    .await?;
+    let (slots, keys) = settled.ok_or_else(|| invalid(STATIC_INVALID_TRANSACTION))?;
     let apply_span = info_span!("application.execute.apply", txs = accepted.len().traced());
     let counts = history::tx_counts(&slots);
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
@@ -624,16 +609,7 @@ where
         })
     });
 
-    // The replayed header supplies the transaction-history floor, and merkleize
-    // rejects a floor below the parent's or past this block's commit. Any other
-    // merkleize failure is a storage failure.
-    match db::finalize_execution(staged, slots, transaction_batch).await {
-        Ok(merkleized) => Ok(merkleized),
-        Err(QmdbError::FloorRegressed(..) | QmdbError::FloorBeyondCommit(..)) => {
-            Err(INVALID_TRANSACTION_FLOOR)
-        }
-        Err(error) => panic!("database merkleization during replay must succeed: {error:?}"),
-    }
+    db::finalize_execution(staged, slots, transaction_batch).await
 }
 
 pub(super) fn commitments_match<E, C, P, H, S>(
@@ -678,8 +654,7 @@ async fn finalize_child<E, H, S>(
     transaction_batch: impl Future<Output = TransactionBatch<E, H, S>>,
     parent_floor: mmr::Location,
     transaction_count: usize,
-    expect_message: &'static str,
-) -> BlockExecution<E, H, S>
+) -> Result<BlockExecution<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -688,19 +663,17 @@ where
     let transaction_batch =
         async move { transaction_batch.await.with_inactivity_floor(parent_floor) };
     let (state, transactions) =
-        db::finalize_execution(state_staged, state_slots, transaction_batch)
-            .await
-            .expect(expect_message);
+        db::finalize_execution(state_staged, state_slots, transaction_batch).await?;
     let state_sync_range = non_empty_range!(*state.sync_boundary(), *state.bounds().tip.size);
     let transactions_range = range_from_bounds(transactions.bounds());
 
-    BlockExecution {
+    Ok(BlockExecution {
         state,
         transactions,
         state_sync_range,
         transactions_range,
         transaction_count,
-    }
+    })
 }
 
 fn range_from_bounds<F, D>(bounds: &Bounds<F, D>) -> commonware_utils::range::NonEmptyRange<u64>

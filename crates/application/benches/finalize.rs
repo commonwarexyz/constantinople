@@ -132,7 +132,9 @@ fn main() {
             .await;
 
             // Seed 1M accounts and finalize both databases once.
-            let (mut state_batch, transaction_batch) = dbs.new_batches().await;
+            let (mut state_batch, transaction_batch) = Dbs::new_batches(&dbs.readers())
+                .await
+                .expect("open databases");
             for index in 0..ACCOUNTS {
                 state_batch = state_batch.write(
                     key(index),
@@ -146,8 +148,9 @@ fn main() {
             }
             let state = state_batch.merkleize().await.expect("seed state");
             let transactions = transaction_batch.merkleize().await.expect("seed txs");
-            dbs.apply((state, transactions)).await;
-            assert!(dbs.finalize().await.durable().await);
+            let dbs = dbs.apply((state, transactions)).await;
+            let (dbs, _, barrier) = dbs.finalize().await;
+            assert!(barrier.durable().await);
 
             let transfers = Arc::new(transfers());
             let digests: Vec<_> = (0..TXS as u64)
@@ -158,9 +161,13 @@ fn main() {
             let mut roots: [Option<(String, String)>; 3] = [None, None, None];
             for iter in 0..(WARMUP + ITERS) {
                 for variant in 0..3 {
-                    let (state_batch, mut transaction_batch) = dbs.new_batches().await;
+                    let (state_batch, mut transaction_batch) = Dbs::new_batches(&dbs.readers())
+                        .await
+                        .expect("open databases");
                     let (staged, slots) =
-                        consensus::compute(state_batch, Arc::clone(&transfers), &strategy).await;
+                        consensus::compute(state_batch, Arc::clone(&transfers), &strategy)
+                            .await
+                            .expect("execution must complete");
                     let slots = slots.expect("compute");
                     for digest in &digests {
                         transaction_batch = transaction_batch.append(

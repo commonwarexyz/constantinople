@@ -7,12 +7,12 @@ use crate::{
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE},
     routing::{get, post},
 };
 use commonware_actor::Feedback;
-use commonware_codec::{Decode, DecodeExt, EncodeSize, FixedSize, RangeCfg};
+use commonware_codec::{Decode, EncodeSize, FixedSize, RangeCfg};
 use commonware_consensus::{
     Epochable, Reporter, Viewable,
     types::{Epoch, Round, TermLength, View},
@@ -21,9 +21,9 @@ use commonware_cryptography::blake3;
 use commonware_formatting::{from_hex, hex};
 use commonware_parallel::Strategy;
 use constantinople_engine::types::EngineActivity;
-use constantinople_mempool::webserver::{AccountReader, TxStatus};
+use constantinople_mempool::webserver::{AccountReader, TxStatus, fetch_account};
 use constantinople_primitives::{
-    Account, Nonce, SignedTransaction, TransactionPublicKey,
+    SignedTransaction,
     epoch::{Identity, VoteTree},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -207,7 +207,10 @@ fn router<St: Strategy>(state: AppState<St>) -> Router {
 
     Router::new()
         .route("/transactions", post(submit_transactions::<St>))
-        .route("/account/{public_key}", get(account::<St>))
+        .route(
+            "/account/{public_key}",
+            get(fetch_account).with_state(state.account_reader.clone()),
+        )
         .route("/health", get(health))
         .route("/ready", get(ready::<St>))
         .layer(DefaultBodyLimit::max(max_request_bytes(
@@ -437,65 +440,6 @@ fn finalized_response(status: TxStatus, evidence: Option<Vec<u8>>) -> RelayRespo
         |_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
         |body| (StatusCode::OK, body),
     )
-}
-
-async fn account<St: Strategy>(
-    State(state): State<AppState<St>>,
-    Path(public_key): Path<String>,
-) -> (StatusCode, String) {
-    let Some(bytes) = from_hex(&public_key) else {
-        return (StatusCode::BAD_REQUEST, String::new());
-    };
-    if bytes.len() != TransactionPublicKey::SIZE {
-        return (StatusCode::BAD_REQUEST, String::new());
-    }
-    let public_key = match TransactionPublicKey::decode(bytes) {
-        Ok(public_key) => public_key,
-        Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
-    };
-
-    let Some(reader) = state.account_reader.get() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
-    };
-    let Some(account) = reader.get(public_key).await else {
-        return (StatusCode::NOT_FOUND, String::new());
-    };
-
-    (
-        StatusCode::OK,
-        serde_json::to_string(&AccountResponse::from(account))
-            .expect("account serialization cannot fail"),
-    )
-}
-
-#[derive(Serialize)]
-struct AccountResponse {
-    balance: u64,
-    nonce: NonceResponse,
-}
-
-#[derive(Serialize)]
-struct NonceResponse {
-    base: u64,
-    bitmap: u64,
-}
-
-impl From<Account> for AccountResponse {
-    fn from(account: Account) -> Self {
-        Self {
-            balance: account.balance,
-            nonce: NonceResponse::from(account.nonce),
-        }
-    }
-}
-
-impl From<Nonce> for NonceResponse {
-    fn from(nonce: Nonce) -> Self {
-        Self {
-            base: nonce.base,
-            bitmap: nonce.bitmap,
-        }
-    }
 }
 
 async fn health() -> StatusCode {

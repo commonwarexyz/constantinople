@@ -112,7 +112,10 @@ where
         )
         .route("/transactions/ingest", post(ingest_batch::<C, P, H, St>))
         .route("/transactions/{batch_id}", get(fetch_status::<C, P, H, St>))
-        .route("/account/{public_key}", get(fetch_account::<C, P, H, St>))
+        .route(
+            "/account/{public_key}",
+            get(fetch_account).with_state(state.account_reader.clone()),
+        )
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(cors)
         .with_state(state)
@@ -398,23 +401,12 @@ where
     ok_json(&status.to_wire())
 }
 
-/// Returns the committed account for the hex-encoded public key.
-///
-/// Responds with:
-/// - `200 OK` and account JSON if the account exists.
-/// - `404 Not Found` if the account has not been written.
-/// - `400 Bad Request` if the path is not a valid public key hex string.
-/// - `503 Service Unavailable` if the state database has not been attached yet.
-async fn fetch_account<C, P, H, St>(
-    State(state): State<SharedState<C, P, H, St>>,
+/// Returns the committed account for a hex-encoded public key.
+/// A missing account returns 404. An unavailable database returns 503.
+pub async fn fetch_account(
+    State(readers): State<AccountReaderCell>,
     Path(public_key): Path<String>,
-) -> (StatusCode, String)
-where
-    C: Digest,
-    P: PublicKey,
-    H: Hasher,
-    St: Strategy,
-{
+) -> (StatusCode, String) {
     let Some(bytes) = from_hex(&public_key) else {
         return (StatusCode::BAD_REQUEST, String::new());
     };
@@ -426,14 +418,15 @@ where
         Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
     };
 
-    let Some(reader) = state.account_reader.get() else {
+    let Some(reader) = readers.get() else {
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     };
 
-    reader.get(public_key).await.map_or_else(
-        || (StatusCode::NOT_FOUND, String::new()),
-        |account| ok_json(&AccountResponse::from(account)),
-    )
+    match reader.get(public_key).await {
+        Ok(Some(account)) => ok_json(&AccountResponse::from(account)),
+        Ok(None) => (StatusCode::NOT_FOUND, String::new()),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -744,6 +737,40 @@ mod tests {
             let response = request_task.await.expect("request task should finish");
 
             assert_eq!(response.status(), StatusCode::OK);
+        });
+    }
+
+    #[test]
+    fn account_lookup_distinguishes_missing_state_from_a_failed_read() {
+        use crate::webserver::AccountReader;
+        use axum::extract::{Path, State};
+        use constantinople_primitives::{Account, TransactionPublicKey};
+        use futures::future::BoxFuture;
+
+        struct Reader(Result<Option<Account>, &'static str>);
+
+        impl AccountReader for Reader {
+            fn get(
+                &self,
+                _: TransactionPublicKey,
+            ) -> BoxFuture<'_, Result<Option<Account>, axum::BoxError>> {
+                Box::pin(std::future::ready(self.0.map_err(Into::into)))
+            }
+        }
+
+        commonware_runtime::tokio::Runner::default().start(|_| async move {
+            let key = constantinople_primitives::fixtures::wallet(1).public_key();
+            let path = commonware_formatting::hex(&key.encode());
+            for (result, expected) in [
+                (Ok(Some(Account::default())), StatusCode::OK),
+                (Ok(None), StatusCode::NOT_FOUND),
+                (Err("database closed"), StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let reader: Arc<dyn AccountReader> = Arc::new(Reader(result));
+                let cell = Arc::new(std::sync::OnceLock::from(reader));
+                let (status, _) = super::fetch_account(State(cell), Path(path.clone())).await;
+                assert_eq!(status, expected);
+            }
         });
     }
 

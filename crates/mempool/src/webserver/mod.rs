@@ -25,6 +25,7 @@ mod mailbox;
 pub use mailbox::{ActorReceiver, Mailbox};
 
 mod http;
+pub use http::fetch_account;
 
 /// Sets how many ingress batches are admitted to verification at once. Call before the actor
 /// starts.

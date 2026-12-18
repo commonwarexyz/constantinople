@@ -49,35 +49,35 @@ constantinople-primitives = { path = "crates/primitives" }
 constantinople-application = { path = "crates/application" }
 
 # Commonware versions must match Exoware so public Rust types are compatible.
-commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-allocator = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-glue = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-math = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-formatting = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-coding = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-deployer = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f", default-features = false }
-commonware-cryptography-slh-dsa = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-cryptography-wots-c = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
-commonware-stream-wots-c = { git = "https://github.com/commonwarexyz/monorepo", rev = "4c4c75f70ee38ed7ce99fe107b3752af7eabbd1f" }
+commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-allocator = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-p2p = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-glue = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-math = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-codec = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-formatting = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-utils = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-coding = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-runtime = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-storage = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-deployer = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-parallel = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-resolver = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-broadcast = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7", default-features = false }
+commonware-cryptography-slh-dsa = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-cryptography-wots-c = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
+commonware-stream-wots-c = { git = "https://github.com/commonwarexyz/monorepo", rev = "c3b128b5a79266827b78faf7999e4e4873eb64e7" }
 
 # Exoware
-exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "028e83ff28500d2ac8c20843c192dee532220ed0" }
-exoware-server = { git = "https://github.com/exowarexyz/monorepo", rev = "028e83ff28500d2ac8c20843c192dee532220ed0" }
-exoware-qmdb = { git = "https://github.com/exowarexyz/monorepo", rev = "028e83ff28500d2ac8c20843c192dee532220ed0" }
-exoware-simplex = { git = "https://github.com/exowarexyz/monorepo", rev = "028e83ff28500d2ac8c20843c192dee532220ed0" }
-exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "028e83ff28500d2ac8c20843c192dee532220ed0" }
-exoware-sql = { git = "https://github.com/exowarexyz/monorepo", rev = "028e83ff28500d2ac8c20843c192dee532220ed0" }
+exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "cb1a5fd50f834d5a265808d05f352e8f287a21bf" }
+exoware-server = { git = "https://github.com/exowarexyz/monorepo", rev = "cb1a5fd50f834d5a265808d05f352e8f287a21bf" }
+exoware-qmdb = { git = "https://github.com/exowarexyz/monorepo", rev = "cb1a5fd50f834d5a265808d05f352e8f287a21bf" }
+exoware-simplex = { git = "https://github.com/exowarexyz/monorepo", rev = "cb1a5fd50f834d5a265808d05f352e8f287a21bf" }
+exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "cb1a5fd50f834d5a265808d05f352e8f287a21bf" }
+exoware-sql = { git = "https://github.com/exowarexyz/monorepo", rev = "cb1a5fd50f834d5a265808d05f352e8f287a21bf" }
 datafusion = "55"
 
 # Other

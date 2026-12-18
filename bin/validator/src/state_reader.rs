@@ -36,13 +36,13 @@ where
     H: Hasher,
     T: Strategy,
 {
-    fn get<'a>(&'a self, public_key: TransactionPublicKey) -> BoxFuture<'a, Option<Account>> {
+    fn get<'a>(
+        &'a self,
+        public_key: TransactionPublicKey,
+    ) -> BoxFuture<'a, Result<Option<Account>, axum::BoxError>> {
         async move {
-            let db = self.db.read().await;
-            db.get(&AccountKey::from_public_key(&public_key))
-                .await
-                .ok()
-                .flatten()
+            let db = self.db.read().await?;
+            Ok(db.get(&AccountKey::from_public_key(&public_key)).await?)
         }
         .boxed()
     }

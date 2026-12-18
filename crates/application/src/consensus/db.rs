@@ -1,9 +1,12 @@
 //! Database aliases and batch helpers for consensus execution.
 
 use commonware_cryptography::Hasher;
-use commonware_glue::stateful::db::{
-    DatabaseSet, Reader, Shared, Unmerkleized, current::CurrentStaged,
-    qmdb::Unmerkleized as QmdbUnmerkleized,
+use commonware_glue::stateful::{
+    ExecutionError,
+    db::{
+        DatabaseSet, Reader, Single, Unmerkleized, current::CurrentStaged,
+        qmdb::Unmerkleized as QmdbUnmerkleized,
+    },
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
@@ -25,9 +28,9 @@ use commonware_storage::{
 use constantinople_primitives::{Account, AccountKey, TransactionHistoryEntry};
 use std::future::Future;
 
-/// Shared QMDB handle for the application state database.
+/// The application's account state.
 pub type StateDatabase<E, H, T, S> =
-    Shared<fixed::Db<mmr::Family, E, AccountKey, Account, H, T, 32, S>>;
+    Single<fixed::Db<mmr::Family, E, AccountKey, Account, H, T, 32, S>>;
 
 pub type TransactionHistoryDb<E, H, S> =
     keyless_fixed::CompactDb<mmr::Family, E, TransactionHistoryEntry<<H as Hasher>::Digest>, H, S>;
@@ -41,8 +44,8 @@ pub type StateOperation =
 pub type StateSyncTarget<D> = Target<mmr::Family, D>;
 pub type TransactionHistoryTarget<D> = Target<mmr::Family, D>;
 
-/// Shared QMDB handle for the append-only transaction history database.
-pub type TransactionDatabase<E, H, S> = Shared<TransactionHistoryDb<E, H, S>>;
+/// The application's append-only transaction history.
+pub type TransactionDatabase<E, H, S> = Single<TransactionHistoryDb<E, H, S>>;
 
 /// The backing databases owned by the application.
 pub type Databases<E, H, T, S> = (StateDatabase<E, H, T, S>, TransactionDatabase<E, H, S>);
@@ -113,7 +116,7 @@ pub(super) async fn finalize_execution<E, H, S>(
     state_staged: StateStaged<E, H, EightCap, S>,
     slots: StateSlots,
     transaction_batch: impl Future<Output = TransactionBatch<E, H, S>>,
-) -> Result<MerkleizedDatabases<E, H, S>, commonware_storage::qmdb::Error<mmr::Family>>
+) -> Result<MerkleizedDatabases<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -196,6 +199,12 @@ mod tests {
         }
     }
 
+    async fn batch(db: &Db) -> Batch {
+        Db::new_batches(&db.readers())
+            .await
+            .expect("state database is open")
+    }
+
     /// Opens a state database holding `accounts`, finalized.
     async fn seeded(context: deterministic::Context, accounts: &[(AccountKey, Account)]) -> Db {
         let cache = CacheRef::new(NZU16!(16), NZUsize!(4096));
@@ -204,13 +213,14 @@ mod tests {
 
         // Commit the accounts durably so every later batch reads them as
         // block-start state.
-        let mut seed = db.new_batches().await;
+        let mut seed = batch(&db).await;
         for (key, account) in accounts {
             seed = seed.write(*key, Some(*account));
         }
         let seed = seed.merkleize().await.expect("seed state");
-        db.apply(seed).await;
-        assert!(db.finalize().await.durable().await);
+        let db = db.apply(seed).await;
+        let (db, _, barrier) = db.finalize().await;
+        assert!(barrier.durable().await);
         db
     }
 
@@ -223,8 +233,7 @@ mod tests {
             let db = seeded(context, &[(c, account(300)), (a, account(100))]).await;
 
             // Stage the keys in one order and settle each to its final value.
-            let (staged, _) = db
-                .new_batches()
+            let (staged, _) = batch(&db)
                 .await
                 .stage(&[&a, &b, &c, &d])
                 .await
@@ -237,8 +246,7 @@ mod tests {
                 .root();
 
             // Stage the keys in reverse order with the same final values.
-            let (staged, _) = db
-                .new_batches()
+            let (staged, _) = batch(&db)
                 .await
                 .stage(&[&d, &c, &b, &a])
                 .await
@@ -319,10 +327,11 @@ mod tests {
             for seed in 0..3 {
                 let plan = Plan::with_seed(&body, seed, &Sequential).expect("body must plan");
                 orders.push(plan.keys().to_vec());
-                roots.push(settle(db.new_batches().await, plan).await);
+                roots.push(settle(batch(&db).await, plan).await);
             }
-            let (staged, slots) =
-                compute(db.new_batches().await, Arc::new(body), &Sequential).await;
+            let (staged, slots) = compute(batch(&db).await, Arc::new(body), &Sequential)
+                .await
+                .expect("execution must complete");
             roots.push(
                 staged
                     .merkleize(slots.expect("body must settle"), Vec::new())

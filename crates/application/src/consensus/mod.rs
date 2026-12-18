@@ -158,7 +158,6 @@ pub type FinalizedTransactionsHookFn<C, H, P> =
 type Result<T> = core::result::Result<T, &'static str>;
 
 const INVALID_SIGNATURE: &str = "invalid signature";
-const INVALID_TRANSACTION_FLOOR: &str = "invalid transaction floor";
 const MALFORMED_TRANSACTION: &str = "malformed transaction";
 const STATIC_INVALID_TRANSACTION: &str = "statically invalid transaction";
 
@@ -256,6 +255,10 @@ where
     }
 }
 
-fn reject_verify(height: u64, reason: &'static str) {
+fn invalid(reason: &str) -> commonware_glue::stateful::ExecutionError {
+    commonware_glue::stateful::ExecutionError::Invalid(reason.into())
+}
+
+fn reject_verify(height: u64, reason: &str) {
     tracing::warn!(height, reason, "application.verify.reject");
 }

@@ -9,7 +9,7 @@ mod run;
 mod state_reader;
 
 use clap::Parser;
-use commonware_allocator::bcmalloc::{Bcmalloc as Mailloc, Config};
+use commonware_allocator::mailloc::{Config, Mailloc};
 
 /// Keep pages available across blocks by purging only above 16 GiB.
 #[global_allocator]

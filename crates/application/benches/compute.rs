@@ -470,7 +470,9 @@ fn main() {
 
             // Seed and durably commit every account, so each iteration starts from the same
             // state.
-            let mut batch = db.new_batches().await;
+            let mut batch = Db::new_batches(&db.readers())
+                .await
+                .expect("open databases");
             for index in 0..ACCOUNTS {
                 batch = batch.write(
                     key(index),
@@ -483,8 +485,9 @@ fn main() {
                 );
             }
             let merkleized = batch.merkleize().await.expect("seed merkleize");
-            db.apply(merkleized).await;
-            assert!(db.finalize().await.durable().await);
+            let db = db.apply(merkleized).await;
+            let (db, _, barrier) = db.finalize().await;
+            assert!(barrier.durable().await);
 
             for &n in &counts {
                 for fixture in Fixture::ALL {
@@ -503,7 +506,9 @@ fn main() {
                         let mut stages = Stages::new(VERIFY_STAGES);
                         let mut outcome = None;
                         for iter in 0..(warmup + iters) {
-                            let batch = db.new_batches().await;
+                            let batch = Db::new_batches(&db.readers())
+                                .await
+                                .expect("open databases");
                             let (times, writes, root) = verify(batch, &body, &strategy).await;
                             match &outcome {
                                 None => outcome = Some((writes, root)),
@@ -531,7 +536,9 @@ fn main() {
                         let mut stages = Stages::new(PROPOSE_STAGES);
                         let mut outcome = None;
                         for iter in 0..(warmup + iters) {
-                            let batch = db.new_batches().await;
+                            let batch = Db::new_batches(&db.readers())
+                                .await
+                                .expect("open databases");
                             let (times, accepted, root) =
                                 propose(batch, &candidates, &strategy).await;
                             assert_eq!(accepted, n, "every candidate must apply");

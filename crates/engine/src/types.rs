@@ -24,7 +24,10 @@ use commonware_consensus::{
     types::{FixedEpocher, Height},
 };
 use commonware_cryptography::{Hasher, PublicKey};
-use commonware_glue::stateful::{Stateful, db::Shared};
+use commonware_glue::stateful::{
+    Stateful,
+    db::{ManagedDb, Reader, p2p},
+};
 use commonware_storage::{
     mmr,
     qmdb::{current::unordered::fixed, sync::Database},
@@ -144,31 +147,33 @@ pub(crate) type CodingBlock<H, P> = StoredCodedBlock<EngineBlock<H, P>, ReedSolo
 
 pub type StateDb<E, H, T> = fixed::Db<mmr::Family, E, AccountKey, Account, H, EightCap, 32, T>;
 
-pub type StateSyncDb<E, H, T> = Shared<StateDb<E, H, T>>;
+pub type StateSyncDb<E, H, T> = Reader<StateDb<E, H, T>>;
 
-pub(crate) type StateResolverMailbox<E, H, T> = commonware_glue::stateful::db::p2p::Mailbox<
-    StateDb<E, H, T>,
+type StateSnapshot<E, H, T> = <StateDb<E, H, T> as ManagedDb<E>>::Snapshot;
+type TransactionSnapshot<E, H, T> = <TransactionDb<E, H, T> as ManagedDb<E>>::Snapshot;
+pub(crate) type Snapshots<E, H, T> = (StateSnapshot<E, H, T>, TransactionSnapshot<E, H, T>);
+
+pub(crate) type StateResolverMailbox<E, H, T> = p2p::Mailbox<
     mmr::Family,
     <StateDb<E, H, T> as Database>::Op,
     <StateDb<E, H, T> as Database>::Digest,
 >;
 
 pub(crate) type StateResolverActor<E, P, M, B, H, T> =
-    commonware_glue::stateful::db::p2p::Actor<E, P, M, B, mmr::Family, StateDb<E, H, T>>;
+    p2p::Actor<E, P, M, B, mmr::Family, Snapshots<E, H, T>, StateSnapshot<E, H, T>>;
 
 pub type TransactionDb<E, H, T> = TransactionHistoryDb<E, H, T>;
 
-pub type TransactionSyncDb<E, H, T> = Shared<TransactionDb<E, H, T>>;
+pub type TransactionSyncDb<E, H, T> = Reader<TransactionDb<E, H, T>>;
 
-pub(crate) type TransactionResolverMailbox<E, H, T> = commonware_glue::stateful::db::p2p::Mailbox<
-    TransactionDb<E, H, T>,
+pub(crate) type TransactionResolverMailbox<E, H, T> = p2p::Mailbox<
     mmr::Family,
     <TransactionDb<E, H, T> as Database>::Op,
     <TransactionDb<E, H, T> as Database>::Digest,
 >;
 
 pub(crate) type TransactionResolverActor<E, P, M, B, H, T> =
-    commonware_glue::stateful::db::p2p::Actor<E, P, M, B, mmr::Family, TransactionDb<E, H, T>>;
+    p2p::Actor<E, P, M, B, mmr::Family, Snapshots<E, H, T>, TransactionSnapshot<E, H, T>>;
 
 pub(crate) type App<E, H, P, V, I, St> = EngineApplication<E, H, P, V, I, St>;
 

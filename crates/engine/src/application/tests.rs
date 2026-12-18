@@ -50,6 +50,13 @@ type TestDbs = Databases<deterministic::Context, blake3::Blake3, EightCap, Seque
 type TestBatches =
     <TestDbs as commonware_glue::stateful::db::DatabaseSet<deterministic::Context>>::Merkleized;
 
+async fn commit(dbs: TestDbs, batches: TestBatches) -> TestDbs {
+    let dbs = dbs.apply(batches).await;
+    let (dbs, _, barrier) = dbs.finalize().await;
+    assert!(barrier.durable().await);
+    dbs
+}
+
 async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBatches, TestBlock) {
     let cache = CacheRef::new(NZU16!(16), NZUsize!(4096));
     let state_config = FixedConfig {
@@ -91,7 +98,9 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
     )
     .await;
 
-    let (state, transactions) = dbs.new_batches().await;
+    let (state, transactions) = TestDbs::new_batches(&dbs.readers())
+        .await
+        .expect("open databases");
     let state = state
         .write(
             AccountKey::from([1; 32]),
@@ -194,8 +203,7 @@ fn finalized_hook_shares_the_engine_block_allocation() {
             .await;
         assert!(captured.artifacts.is_some());
         assert!(captured.transactions.is_none());
-        Box::pin(dbs.apply(batches)).await;
-        assert!(Box::pin(dbs.finalize()).await.durable().await);
+        let dbs = Box::pin(commit(dbs, batches)).await;
 
         // The hook must survive application cloning and finish before finalized returns.
         app.clone()
@@ -237,8 +245,7 @@ fn transactions_hook_observes_only_the_transaction_range() {
             .await;
         assert!(captured.artifacts.is_none());
         assert!(captured.transactions.is_some());
-        Box::pin(dbs.apply(batches)).await;
-        assert!(Box::pin(dbs.finalize()).await.durable().await);
+        let dbs = Box::pin(commit(dbs, batches)).await;
         app.clone()
             .finalized(
                 (context.child("finalized"), block.context()),
@@ -281,8 +288,7 @@ fn capture_is_disabled_without_a_hook() {
             .await;
         assert!(captured.artifacts.is_none());
         assert!(captured.transactions.is_none());
-        Box::pin(dbs.apply(batches)).await;
-        assert!(Box::pin(dbs.finalize()).await.durable().await);
+        let dbs = Box::pin(commit(dbs, batches)).await;
         app.finalized(
             (context.child("finalized"), block.context()),
             &block,
@@ -312,13 +318,16 @@ fn prepare_forwards_the_inner_stage() {
             .prepare(
                 (context.child("prepare"), consensus_context),
                 ancestry::from_iter([Digested::precomputed(genesis.clone(), genesis.digest())]),
-                dbs.new_batches().await,
+                TestDbs::new_batches(&dbs.readers())
+                    .await
+                    .expect("open databases"),
                 Input {
                     upstream: (),
                     provider: StaticTransactionSource::new(Vec::new()),
                 },
             )
-            .await;
+            .await
+            .expect("execution must complete");
         let Handoff::Stage(prepared) = prepared else {
             panic!("the wrapper must forward the inner application's staged block");
         };

@@ -29,7 +29,7 @@ use commonware_cryptography::{
 };
 use commonware_glue::stateful::{
     Config as StatefulConfig, PruneConfig, Stateful, SyncPlan,
-    db::{ManagedDb, SyncEngineConfig, p2p as qmdb_resolver},
+    db::{ManagedDb, Publisher, SyncEngineConfig, p2p as qmdb_resolver},
 };
 use commonware_macros::boxed;
 use commonware_p2p::{Blocker, Provider as PeerProvider, Receiver, Sender};
@@ -78,7 +78,7 @@ const WRITE_BUFFER: NonZero<usize> = NZUsize!(1024 * 1024);
 /// Each physical page (the logical page and its CRC record) fills exactly one blob page.
 const PAGE_CACHE_PAGE_SIZE: NonZeroU16 = paged::page_size(BLOB_PAGE_SIZE);
 
-const ITEMS_PER_BLOB: NonZero<u64> = NZU64!(1_048_576 * 25); // ~1gb
+const ITEMS_PER_BLOB: NonZero<u64> = NZU64!(1_048_576 * 25);
 const MAX_REPAIR: NonZero<usize> = NZUsize!(200);
 pub const MAX_PENDING_ACKS: NonZero<usize> = NZUsize!(4);
 const WITNESS_ITEMS_PER_SECTION: NonZero<u64> = NZU64!(64);
@@ -328,13 +328,16 @@ where
         let epocher = FixedEpocher::new(NZU64!(EPOCH_LENGTH));
         let provider = config.schedule;
 
+        // Publish both databases at the same applied height. Each resolver serves only its member.
+        let (snapshot_publisher, snapshots) =
+            Publisher::<Snapshots<E, H, St>>::new(&context.child("snapshots"));
+        let (state_snapshots, transaction_snapshots) = snapshots.members();
         let (state_resolver, state_sync_resolver) =
             StateResolverActor::<_, C::PublicKey, _, _, H, St>::new(
                 context.child("state_resolver"),
                 qmdb_resolver::Config {
                     peer_provider: config.manager.clone(),
                     blocker: config.blocker.clone(),
-                    database: None,
                     operation_codec_config: (),
                     mailbox_size: MAILBOX_SIZE,
                     me: Some(config.signer.public_key()),
@@ -344,6 +347,7 @@ where
                     priority_responses: false,
                     max_serve_ops: NZU64!(4096),
                 },
+                state_snapshots,
             );
         let (transaction_resolver, transaction_sync_resolver) =
             TransactionResolverActor::<_, C::PublicKey, _, _, H, St>::new(
@@ -351,7 +355,6 @@ where
                 qmdb_resolver::Config {
                     peer_provider: config.manager.clone(),
                     blocker: config.blocker.clone(),
-                    database: None,
                     operation_codec_config: (),
                     mailbox_size: MAILBOX_SIZE,
                     me: Some(config.signer.public_key()),
@@ -361,6 +364,7 @@ where
                     priority_responses: false,
                     max_serve_ops: NZU64!(4096),
                 },
+                transaction_snapshots,
             );
         let n_participants = u16::try_from(provider.participants().len())
             .expect("participant count must fit in u16");
@@ -544,6 +548,7 @@ where
                 mailbox_size: MAILBOX_SIZE,
                 plan: startup_plan,
                 resolvers: (state_sync_resolver, transaction_sync_resolver),
+                snapshot_publisher,
                 sync_config: config.sync_config,
                 prune_config: config.prune_config,
                 strategy: config.strategy.clone(),

@@ -7,7 +7,8 @@ use super::{
 use commonware_consensus::{Handoff, simplex::marshal::ancestry::Ancestry};
 use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme};
 use commonware_glue::stateful::{
-    Application as CApplication, Finality, Input as CInput, Proposed, db::DatabaseSet,
+    Application as CApplication, ExecutionError, Finality, Input as CInput, Proposed,
+    db::DatabaseSet,
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
@@ -45,7 +46,7 @@ where
         batches: &<Databases<E, H, EightCap, St> as DatabaseSet<E>>::Merkleized,
         readers: &<Databases<E, H, EightCap, St> as DatabaseSet<E>>::Readers,
     ) -> Option<FinalizedTransactions<H>> {
-        let database = readers.1.read().await;
+        let database = readers.1.read().await.ok()?;
         let (start, operations) = batches.1.operations();
         let pinned_nodes = batches.1.pinned_nodes(&database).ok()?;
         Some(FinalizedRange {
@@ -125,11 +126,11 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: CInput<Self::Input, Self::Provider>,
-    ) -> Handoff<Proposed<Self, E>> {
+    ) -> Result<Handoff<Proposed<Self, E>>, ExecutionError> {
         self.propose(context, ancestry, batches, input)
             .instrument(tracing::info_span!("application.prepare"))
             .await
-            .map_or(Handoff::Wait, Handoff::Stage)
+            .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Stage))
     }
 
     async fn propose(
@@ -138,10 +139,12 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: CInput<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, E>> {
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
         let mut input = input.provider;
         let mut ancestry = Box::pin(ancestry);
-        let parent = Arc::from(ancestry.next().await?);
+        let Some(parent) = ancestry.next().await.map(Arc::from) else {
+            return Ok(None);
+        };
         let result = self
             .propose_child(context, parent, batches, &mut input)
             .await;
@@ -168,9 +171,11 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
-        let block = Arc::from(ancestry.next().await?);
+        let Some(block) = ancestry.next().await.map(Arc::from) else {
+            return Ok(None);
+        };
         let result = match finality {
             // The parent fetch is passed as a future so verify_child can start
             // signature verification (which needs only the block body) while the
@@ -205,7 +210,11 @@ where
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) -> Self::Captured {
         let state = {
-            let database = readers.0.read().await;
+            let database = readers
+                .0
+                .read()
+                .await
+                .expect("the stateful actor owns the writer throughout capture");
             let (start, operations) = batches.0.operations();
             let pinned_nodes = batches
                 .0
@@ -221,7 +230,11 @@ where
         };
 
         let transactions = {
-            let database = readers.1.read().await;
+            let database = readers
+                .1
+                .read()
+                .await
+                .expect("the stateful actor owns the writer throughout capture");
             let (start, operations) = batches.1.operations();
             let pinned_nodes = batches
                 .1

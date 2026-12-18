@@ -12,7 +12,7 @@ use commonware_cryptography::{
     Digest, Digested, Digestible as _, Hasher as _, Signer as _, blake3,
 };
 use commonware_glue::stateful::{
-    Application as StatefulApplication, Finality, Input,
+    Application as StatefulApplication, ExecutionError, Finality, Input,
     db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
 };
 use commonware_parallel::Sequential;
@@ -117,6 +117,12 @@ struct VerifyHarness {
     transaction_target: TransactionHistoryTarget<blake3::Digest>,
 }
 
+async fn batches(dbs: &TestDbs) -> <TestDbs as DatabaseSet<deterministic::Context>>::Unmerkleized {
+    TestDbs::new_batches(&dbs.readers())
+        .await
+        .expect("open databases")
+}
+
 async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     let cache = CacheRef::new(NZU16!(16), NZUsize!(4096));
     let dbs = TestDbs::init(
@@ -134,7 +140,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     let recipient = wallet(23);
     let alt_sender = wallet(24);
 
-    let (mut state_batch, transaction_batch) = dbs.new_batches().await;
+    let (mut state_batch, transaction_batch) = batches(&dbs).await;
     for funded in [&sender, &alt_sender] {
         state_batch = state_batch.write(
             AccountKey::from_public_key(&funded.public_key()),
@@ -166,8 +172,9 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
             transactions.bounds().tip.size
         ),
     };
-    dbs.apply((state, transactions)).await;
-    assert!(dbs.finalize().await.durable().await);
+    let dbs = dbs.apply((state, transactions)).await;
+    let (dbs, _, barrier) = dbs.finalize().await;
+    assert!(barrier.durable().await);
 
     let parent = Block::<blake3::Digest, _, blake3::Blake3>::new(
         Header {
@@ -298,9 +305,10 @@ fn verify_checks_block_size_before_fetching_parent() {
                         parent_polled = true;
                         None
                     },
-                    dbs.new_batches().await,
+                    batches(&dbs).await,
                 )
-                .await;
+                .await
+                .expect("execution must complete");
 
             assert!(result.is_none());
             assert_eq!(parent_polled, encoded_size <= MAXIMUM_BLOCK_SIZE);
@@ -348,10 +356,11 @@ fn propose_rejects_oversized_transaction_source_output() {
             .propose_child(
                 (context.child("propose_size"), consensus_context),
                 Arc::new(parent),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut input,
             )
-            .await;
+            .await
+            .expect("execution must complete");
 
         assert!(proposed.is_none());
     });
@@ -387,10 +396,11 @@ fn only_the_registered_successor_can_be_finalized_at_the_boundary() {
             .propose_child(
                 (context.child("propose_boundary"), round.clone()),
                 parent.clone(),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut TestSource::new(Vec::new()),
             )
             .await
+            .expect("execution must complete")
             .unwrap()
             .block;
         assert_eq!(proposed.header.height, EPOCH_LENGTH - 1);
@@ -414,9 +424,10 @@ fn only_the_registered_successor_can_be_finalized_at_the_boundary() {
                     (context.child("verify_boundary"), round.clone()),
                     Arc::new(block),
                     std::future::ready(Some(parent.clone())),
-                    dbs.new_batches().await,
+                    batches(&dbs).await,
                 )
-                .await;
+                .await
+                .expect("execution must complete");
             assert_eq!(verified.is_some(), checkpoint == Some(next));
         }
     });
@@ -441,10 +452,11 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
             .propose_child(
                 (context.child("propose_witness"), consensus_context.clone()),
                 Arc::new(parent.clone()),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut TestSource::new(Vec::new()),
             )
             .await
+            .expect("execution must complete")
             .expect("empty child proposes");
         assert!(proposed.block.verify_state_root());
         assert!(
@@ -455,9 +467,10 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
                 ),
                 Arc::new(proposed.block.clone()),
                 std::future::ready(Some(Arc::new(parent.clone()))),
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
             .await
+            .expect("execution must complete")
             .is_some()
         );
         assert!(
@@ -471,10 +484,11 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
                     proposed.block.clone(),
                     proposed.block.digest(),
                 )]),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 Finality::Finalized,
             )
             .await
+            .expect("execution must complete")
             .is_some()
         );
 
@@ -502,9 +516,10 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
                     ),
                     Arc::new(invalid.clone()),
                     std::future::ready(Some(Arc::new(parent.clone()))),
-                    dbs.new_batches().await,
+                    batches(&dbs).await,
                 )
                 .await
+                .expect("execution must complete")
                 .is_none()
             );
             assert!(
@@ -515,10 +530,11 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
                         consensus_context.clone()
                     ),
                     ancestry::from_iter([Digested::precomputed(invalid.clone(), invalid.digest())]),
-                    dbs.new_batches().await,
+                    batches(&dbs).await,
                     Finality::Finalized,
                 )
                 .await
+                .expect("execution must complete")
                 .is_none()
             );
         }
@@ -559,9 +575,10 @@ fn verify_rejects_invalid_body() {
                 (context.child("verify"), consensus_context),
                 Arc::new(block),
                 std::future::ready(Some(Arc::new(parent))),
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
-            .await;
+            .await
+            .expect("execution must complete");
 
         assert!(result.is_none());
     });
@@ -603,10 +620,11 @@ fn replay_rejects_invalid_body() {
             &mut app,
             (context.child("replay"), consensus_context),
             ancestry::from_iter([Digested::precomputed(block.clone(), block.digest())]),
-            dbs.new_batches().await,
+            batches(&dbs).await,
             Finality::Finalized,
         )
-        .await;
+        .await
+        .expect("execution must complete");
 
         assert!(result.is_none());
     });
@@ -648,10 +666,11 @@ fn replay_rejects_transaction_floor_past_commit() {
             &mut app,
             (context.child("replay"), consensus_context),
             ancestry::from_iter([Digested::precomputed(block.clone(), block.digest())]),
-            dbs.new_batches().await,
+            batches(&dbs).await,
             Finality::Finalized,
         )
-        .await;
+        .await
+        .expect("execution must complete");
 
         assert!(result.is_none());
     });
@@ -690,9 +709,10 @@ fn verify_rejects_missing_parent() {
                 (context.child("verify"), consensus_context),
                 Arc::new(block),
                 std::future::ready(None),
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
-            .await;
+            .await
+            .expect("execution must complete");
 
         assert!(result.is_none());
     });
@@ -733,10 +753,11 @@ fn propose_drops_inapplicable_and_refills() {
             .propose_child(
                 (context.child("propose"), consensus_context.clone()),
                 Arc::new(parent.clone()),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut input,
             )
             .await
+            .expect("execution must complete")
             .expect("best-effort proposal must succeed");
         assert_eq!(
             body_digests(&proposed.block),
@@ -750,17 +771,19 @@ fn propose_drops_inapplicable_and_refills() {
                 (context.child("verify"), consensus_context.clone()),
                 Arc::new(proposed.block.clone()),
                 std::future::ready(Some(Arc::new(parent))),
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
             .await
+            .expect("execution must complete")
             .expect("accepted body verifies");
         let replayed = app
             .apply_block(
                 (context.child("replay"), consensus_context.clone()),
                 &proposed.block,
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
             .await
+            .expect("execution must complete")
             .expect("accepted body replays");
         for execution in [&accepted, &replayed] {
             assert_eq!(execution.0.root(), proposed.merkleized.0.root());
@@ -837,7 +860,7 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
                 .map(LazySignedTransaction::new)
                 .collect();
             LazySignedTransaction::pack(&mut offered);
-            let (state_batch, transaction_batch) = dbs.new_batches().await;
+            let (state_batch, transaction_batch) = batches(&dbs).await;
             let execution = Box::pin(super::execution::execute_proposal(
                 Sequential,
                 &context,
@@ -850,7 +873,8 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
                 &mut TestSource::new(Vec::new()),
                 true,
             ))
-            .await;
+            .await
+            .expect("execution must complete");
             let body = execution.body;
             assert_eq!(body.len(), kept.len());
 
@@ -919,21 +943,22 @@ fn prepare_stages_the_block_propose_builds() {
             &mut app,
             (context.child("prepare"), consensus_context.clone()),
             ancestry(),
-            dbs.new_batches().await,
+            batches(&dbs).await,
             input(),
         )
         .await
-        else {
+        .expect("execution must complete") else {
             panic!("prepare must stage the block it builds");
         };
         let proposed = StatefulApplication::propose(
             &mut app,
             (context.child("propose"), consensus_context),
             ancestry(),
-            dbs.new_batches().await,
+            batches(&dbs).await,
             input(),
         )
         .await
+        .expect("execution must complete")
         .expect("propose must build a block");
 
         // Each build reads the clock, so only the timestamps may differ.
@@ -980,19 +1005,21 @@ fn prepare_restages_on_a_replacement_parent() {
             .propose_child(
                 (context.child("propose_p1"), parent_context.clone()),
                 Arc::new(genesis.clone()),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut TestSource::new(vec![vec![transfer(&sender, &recipient, 1)]]),
             )
             .await
+            .expect("execution must complete")
             .expect("P1 must build");
         let p2 = app
             .propose_child(
                 (context.child("propose_p2"), parent_context),
                 Arc::new(genesis),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut TestSource::new(vec![vec![transfer(&alt_sender, &recipient, 1)]]),
             )
             .await
+            .expect("execution must complete")
             .expect("P2 must build");
 
         // Stamping P2 ahead of the local clock lets only a child of P2 take
@@ -1035,7 +1062,7 @@ fn prepare_restages_on_a_replacement_parent() {
             input(),
         )
         .await
-        else {
+        .expect("execution must complete") else {
             panic!("prepare must stage a block on P1");
         };
         let Handoff::Stage(on_p2) = StatefulApplication::prepare(
@@ -1046,7 +1073,7 @@ fn prepare_restages_on_a_replacement_parent() {
             input(),
         )
         .await
-        else {
+        .expect("execution must complete") else {
             panic!("prepare must stage a block on the replacement P2");
         };
 
@@ -1076,10 +1103,11 @@ fn prepare_restages_on_a_replacement_parent() {
             .verify_child(
                 (context.child("verify_p2"), header.context.clone()),
                 Arc::new(on_p2.block.clone()),
-                std::future::ready(Some(Arc::new(p2_block))),
+                std::future::ready(Some(Arc::new(p2_block.clone()))),
                 fork(&p2_state),
             )
-            .await;
+            .await
+            .expect("execution must complete");
         assert!(accepted.is_some());
         let applied = StatefulApplication::process(
             &mut app,
@@ -1092,6 +1120,7 @@ fn prepare_restages_on_a_replacement_parent() {
             Finality::Finalized,
         )
         .await
+        .expect("execution must complete")
         .expect("the block must apply on P2's state");
         assert!(
             <TestDbs as DatabaseSet<deterministic::Context>>::matches_sync_targets(
@@ -1107,11 +1136,38 @@ fn prepare_restages_on_a_replacement_parent() {
             .verify_child(
                 (context.child("verify_p1"), header.context),
                 Arc::new(on_p2.block),
-                std::future::ready(Some(Arc::new(p1.block))),
+                std::future::ready(Some(Arc::new(p1.block.clone()))),
                 fork(&p1.merkleized),
             )
-            .await;
+            .await
+            .expect("execution must complete");
         assert!(rejected.is_none());
+
+        // Applying P2 makes the batch forked from P1 stale before its first read.
+        let discarded = fork(&p1.merkleized);
+        let dbs = Box::pin(dbs.apply(p2_state)).await;
+        let stale = StatefulApplication::prepare(
+            &mut app,
+            (context.child("stale"), child_context(&p1.block)),
+            ancestry_of(&p1.block),
+            discarded,
+            input(),
+        )
+        .await;
+        assert!(matches!(stale, Err(ExecutionError::Stale)));
+
+        // Dropping the writer closes reads even on the winning fork.
+        let closed = batches(&dbs).await;
+        drop(dbs);
+        let shutdown = StatefulApplication::prepare(
+            &mut app,
+            (context.child("closed"), child_context(&p2_block)),
+            ancestry_of(&p2_block),
+            closed,
+            input(),
+        )
+        .await;
+        assert!(matches!(shutdown, Err(ExecutionError::Closed)));
     });
 }
 
@@ -1139,13 +1195,14 @@ fn prepare_waits_without_a_parent() {
             &mut app,
             (context.child("prepare"), consensus_context),
             ancestry::from_iter(std::iter::empty::<Digested<TestBlock>>()),
-            dbs.new_batches().await,
+            batches(&dbs).await,
             Input {
                 upstream: (),
                 provider: TestSource::new(Vec::new()),
             },
         )
-        .await;
+        .await
+        .expect("execution must complete");
         assert!(prepared.is_wait());
     });
 }
@@ -1174,7 +1231,7 @@ fn finalized_capture_preserves_both_authenticated_ranges() {
     deterministic::Runner::default().start(|context| async move {
         let VerifyHarness {
             mut app,
-            dbs,
+            mut dbs,
             mut parent,
             leader,
             sender,
@@ -1203,10 +1260,11 @@ fn finalized_capture_preserves_both_authenticated_ranges() {
                 .propose_child(
                     (context.child("propose"), consensus_context.clone()),
                     Arc::new(parent),
-                    dbs.new_batches().await,
+                    batches(&dbs).await,
                     &mut input,
                 )
                 .await
+                .expect("execution must complete")
                 .expect("proposal succeeds");
             let artifacts = StatefulApplication::capture(
                 &mut app,
@@ -1261,7 +1319,7 @@ fn finalized_capture_preserves_both_authenticated_ranges() {
                 );
             }
 
-            Box::pin(dbs.apply(proposed.merkleized)).await;
+            dbs = Box::pin(dbs.apply(proposed.merkleized)).await;
             parent = proposed.block;
         }
     });
@@ -1297,10 +1355,11 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
             .propose_child(
                 (context.child("propose"), consensus_context.clone()),
                 Arc::new(parent.clone()),
-                dbs.new_batches().await,
+                batches(&dbs).await,
                 &mut input,
             )
             .await
+            .expect("execution must complete")
             .expect("empty proposal must succeed");
         assert_eq!(proposed.block.header.timestamp, parent.header.timestamp);
 
@@ -1312,10 +1371,11 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
                 proposed.block.clone(),
                 proposed.block.digest(),
             )]),
-            dbs.new_batches().await,
+            batches(&dbs).await,
             Finality::Finalized,
         )
         .await
+        .expect("execution must complete")
         .expect("valid block replays");
         assert_eq!(replayed.0.root(), proposed.block.header.state_root);
         assert_eq!(replayed.1.root(), proposed.block.header.transactions_root);
@@ -1326,9 +1386,10 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
                 (context.child("verify"), consensus_context.clone()),
                 Arc::new(proposed.block.clone()),
                 std::future::ready(Some(Arc::new(parent.clone()))),
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
-            .await;
+            .await
+            .expect("execution must complete");
         assert!(accepted.is_some());
 
         // The identical block with its timestamp rewound below the parent's is
@@ -1350,9 +1411,10 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
                 (context.child("verify_stale"), consensus_context),
                 Arc::new(stale),
                 std::future::ready(Some(Arc::new(parent))),
-                dbs.new_batches().await,
+                batches(&dbs).await,
             )
-            .await;
+            .await
+            .expect("execution must complete");
         assert!(rejected.is_none());
     });
 }
@@ -1420,7 +1482,7 @@ fn initial_state_sync_proof_matches_native_empty_database() {
         )
         .await;
         let readers = dbs.readers();
-        let state = readers.0.read().await;
+        let state = readers.0.read().await.expect("open state");
         let proof = StateSyncProof::initial::<blake3::Blake3>();
         assert_eq!(proof.ops_root, state.ops_root());
         assert_eq!(proof.witness, state.ops_root_witness().clone());
@@ -1578,10 +1640,11 @@ fn build_timeout_bounds_refill_rounds() {
             .propose_child(
                 (context.child("propose_deadline"), ctx1),
                 Arc::new(harness.parent.clone()),
-                harness.dbs.new_batches().await,
+                batches(&harness.dbs).await,
                 &mut input,
             )
             .await
+            .expect("execution must complete")
             .expect("proposal must succeed");
 
         assert_eq!(
@@ -1632,10 +1695,11 @@ fn skip_final_refill_ends_after_a_round_without_drops() {
                 .propose_child(
                     (context.child("propose"), consensus_context.clone()),
                     Arc::new(parent.clone()),
-                    dbs.new_batches().await,
+                    batches(&dbs).await,
                     &mut input,
                 )
                 .await
+                .expect("execution must complete")
                 .expect("best-effort proposal must succeed");
             let body = body_digests(&proposed.block);
             assert_eq!(
