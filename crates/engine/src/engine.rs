@@ -667,7 +667,7 @@ where
                 blocker: self.blocker.clone(),
                 mailbox_size: MAILBOX_SIZE,
                 fetch_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
-                fetch_retry_delay: STATE_SYNC_RETRY,
+                fetch_retry_delay: Duration::from_millis(300),
                 priority_requests: false,
                 priority_responses: false,
             },
