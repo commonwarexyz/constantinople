@@ -124,6 +124,8 @@ where
     }
 }
 
+type ComputedState<E, H, S, R> = (StateStaged<E, H, EightCap, S>, Option<R>);
+
 /// Settles a body's transfers against the batch's block-start state.
 ///
 /// Plans the transfers, consumes the batch to stage every account the plan touches, and settles the
@@ -134,7 +136,7 @@ pub async fn compute<E, H, S>(
     batch: StateBatch<E, H, EightCap, S>,
     transfers: Arc<Vec<PreparedTransfer>>,
     strategy: &S,
-) -> Result<(StateStaged<E, H, EightCap, S>, Option<StateSlots>), ExecutionError>
+) -> Result<ComputedState<E, H, S, StateSlots>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
@@ -150,7 +152,7 @@ async fn compute_with<E, H, S, R>(
     transfers: Arc<Vec<PreparedTransfer>>,
     strategy: &S,
     finish: impl FnOnce(&[AccountKey], StateSlots) -> R + Send + 'static,
-) -> Result<(StateStaged<E, H, EightCap, S>, Option<R>), ExecutionError>
+) -> Result<ComputedState<E, H, S, R>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
     H: Hasher,

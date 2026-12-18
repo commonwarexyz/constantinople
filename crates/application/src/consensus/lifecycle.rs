@@ -3,6 +3,7 @@
 use super::{
     Application,
     body::{verify_signatures, wait_for_timestamp},
+    db::MerkleizedDatabases,
     execution::{
         apply_prepared_body, commitments_match, execute_body, execute_proposal, prepare_lazy,
     },
@@ -196,10 +197,7 @@ where
         block: Arc<SealedBlock<C, P, H>>,
         parent: impl Future<Output = Option<Arc<SealedBlock<C, P, H>>>> + Send,
         batches: <<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> Result<
-        Option<<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Merkleized>,
-        ExecutionError,
-    >
+    ) -> Result<Option<MerkleizedDatabases<E, H, St>>, ExecutionError>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
         S: Scheme<
@@ -352,10 +350,7 @@ where
         (_, _): (E, Context<C, P>),
         block: &SealedBlock<C, P, H>,
         batches: <<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> Result<
-        Option<<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Merkleized>,
-        ExecutionError,
-    >
+    ) -> Result<Option<MerkleizedDatabases<E, H, St>>, ExecutionError>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
         S: Scheme<
