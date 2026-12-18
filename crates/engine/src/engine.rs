@@ -81,7 +81,7 @@ const PAGE_CACHE_PAGE_SIZE: NonZeroU16 = paged::page_size(BLOB_PAGE_SIZE);
 const ITEMS_PER_BLOB: NonZero<u64> = NZU64!(1_048_576 * 25);
 const MAX_REPAIR: NonZero<usize> = NZUsize!(200);
 pub const MAX_PENDING_ACKS: NonZero<usize> = NZUsize!(4);
-const WITNESS_ITEMS_PER_SECTION: NonZero<u64> = NZU64!(64);
+const WITNESS_ITEMS_PER_SECTION: NonZero<u64> = NZU64!(65_536);
 const SHARD_PEER_BUFFER_SIZE: NonZero<usize> = NZUsize!(64);
 
 const DB_WRITE_BUFFER: NonZero<usize> = NZUsize!(8 * 1024 * 1024);
