@@ -21,7 +21,7 @@ wasm = ["dep:js-sys", "dep:wasm-bindgen"]
 [dependencies]
 commonware-parallel.workspace = true
 commonware-consensus.workspace = true
-commonware-coding.workspace = true
+commonware-coding-reed-solomon.workspace = true
 constantinople-primitives.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }

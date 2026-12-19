@@ -1,5 +1,5 @@
 use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
-use commonware_coding::ReedSolomon;
+use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
     Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
     simplex::types::Context,

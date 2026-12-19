@@ -880,7 +880,8 @@ where
 mod unit_tests {
     use super::*;
     use commonware_codec::{Decode, Encode, EncodeSize};
-    use commonware_coding::{Config as CodingConfig, ReedSolomon};
+    use commonware_coding::Config as CodingConfig;
+    use commonware_coding_reed_solomon::ReedSolomon;
     use commonware_consensus::{
         simplex::{marshal::coding::types::Shard, types::Context},
         types::{Epoch, Round, View},

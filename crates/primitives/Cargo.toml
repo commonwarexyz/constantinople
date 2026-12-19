@@ -33,7 +33,7 @@ derive_more = { workspace = true, features = ["full"] }
 [dev-dependencies]
 # Commonware
 commonware-cryptography-wots-c = { workspace = true, features = ["arbitrary"] }
-commonware-coding.workspace = true
+commonware-coding-reed-solomon.workspace = true
 commonware-math = { workspace = true, features = ["arbitrary"] }
 commonware-codec = { workspace = true, features = ["arbitrary"] }
 commonware-utils = { workspace = true, features = ["arbitrary"] }

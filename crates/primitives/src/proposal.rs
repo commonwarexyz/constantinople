@@ -47,7 +47,7 @@ mod tests {
     use super::*;
     use crate::{Block, Header, SealedBlock, SignedTransaction, StateSyncProof};
     use commonware_codec::Encode;
-    use commonware_coding::ReedSolomon;
+    use commonware_coding_reed_solomon::ReedSolomon;
     use commonware_consensus::{
         simplex::types::Context,
         types::{Epoch, Round, View, coding::Commitment as CodingCommitment},

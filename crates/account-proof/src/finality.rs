@@ -7,7 +7,7 @@
 //! ```
 
 use commonware_codec::{Copying, DecodeExt, Read, ReadExt};
-use commonware_coding::ReedSolomon;
+use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
     simplex::types::{Finalization, Subject},
     types::{Round, coding::Commitment as Coded},

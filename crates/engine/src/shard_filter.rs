@@ -86,7 +86,8 @@ mod tests {
     use crate::types::{EngineBlock, EngineCommitment};
     use bytes::Bytes;
     use commonware_codec::Encode as _;
-    use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
+    use commonware_coding::{Config as CodingConfig, Scheme as _};
+    use commonware_coding_reed_solomon::ReedSolomon;
     use commonware_consensus::simplex::marshal::coding::types::{
         Shard, coding_config_for_participants,
     };

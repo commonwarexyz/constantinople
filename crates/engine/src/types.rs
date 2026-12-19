@@ -7,7 +7,7 @@
 use crate::application::{EngineApplication, EngineReporter};
 pub use crate::block::{EngineBlock, EngineCommitment};
 use commonware_actor::Feedback;
-use commonware_coding::ReedSolomon;
+use commonware_coding_reed_solomon::ReedSolomon;
 use commonware_consensus::{
     Reporter, Reporters,
     simplex::{
