@@ -118,8 +118,7 @@ impl<P: PublicKey> ExitCondition<P, ValidatorState> for RestartRecoveryComplete 
                 return Ok(false);
             }
 
-            // Replay can finish as the old epoch's counters retire. Process a
-            // new parent and child so the active voters exercise a handoff.
+            // Require every validator to process a fresh parent and child.
             //
             //     archived tip 255 -> parent 256 -> child 257
             let target = recovered_finalized + 2;
@@ -129,8 +128,13 @@ impl<P: PublicKey> ExitCondition<P, ValidatorState> for RestartRecoveryComplete 
                     recovered += 1;
                 }
             }
+            if recovered < target_count {
+                return Ok(false);
+            }
 
-            Ok(recovered >= target_count)
+            // Epoch changes retire the old counters. The first new parent
+            // can certify before its child is ready, so wait for an early relay.
+            PipelinedHandoffs::observed(states)
         })
     }
 }
@@ -312,6 +316,33 @@ impl Property<crate::tests::common::TestPublicKey, ValidatorState> for LateJoine
 #[derive(Clone, Copy)]
 pub(crate) struct PipelinedHandoffs;
 
+impl PipelinedHandoffs {
+    fn observed(states: &[&ValidatorState]) -> Result<bool, String> {
+        // All validators share one metrics registry.
+        let state = states
+            .first()
+            .ok_or_else(|| "no active validator".to_string())?;
+        let metrics = state.context.encode();
+        let events = |event: &str| -> u64 {
+            let label = format!("event=\"{event}\"");
+            metrics
+                .lines()
+                .filter(|line| line.contains("_handoff_events_total{") && line.contains(&label))
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum()
+        };
+
+        // An early vote fails the run even while we wait for the first relay.
+        let early_votes = events("VotedBeforeCertification");
+        if early_votes > 0 {
+            return Err(format!(
+                "{early_votes} prepared proposals were voted on before their parents certified"
+            ));
+        }
+        Ok(events("RelayedBeforeCertification") > 0)
+    }
+}
+
 impl Property<TestPublicKey, ValidatorState> for PipelinedHandoffs {
     fn name(&self) -> &str {
         "pipelined_handoffs"
@@ -323,38 +354,11 @@ impl Property<TestPublicKey, ValidatorState> for PipelinedHandoffs {
         states: &'a [&'a ValidatorState],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            // The first validator's context exports the metrics of every
-            // validator in the simulation.
-            let state = states
-                .first()
-                .ok_or_else(|| "no active validator".to_string())?;
-            let metrics = state.context.encode();
-
-            // Sum the handoff counter for one event across every validator's
-            // labeled series.
-            let handoff_events = |event: &str| -> u64 {
-                let label = format!("event=\"{event}\"");
-                metrics
-                    .lines()
-                    .filter(|line| line.contains("_handoff_events_total{") && line.contains(&label))
-                    .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
-                    .sum()
-            };
-
-            // Some leader must have relayed a prepared proposal early, and no
-            // leader may have voted for one before its parent certified.
-            if handoff_events("RelayedBeforeCertification") == 0 {
+            if !Self::observed(states)? {
                 return Err(
                     "no leader relayed a prepared proposal before its parent certified".to_string(),
                 );
             }
-            let early_votes = handoff_events("VotedBeforeCertification");
-            if early_votes > 0 {
-                return Err(format!(
-                    "{early_votes} prepared proposals were voted on before their parents certified"
-                ));
-            }
-
             Ok(())
         })
     }
