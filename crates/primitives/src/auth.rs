@@ -17,7 +17,8 @@
 use crate::{AccountKey, Sealable, SignedTransaction, TRANSACTION_NAMESPACE, Transaction};
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, ReadRangeExt, Write};
-use commonware_cryptography::{Blake3, Hasher, Secret, blake3::Digest};
+use commonware_cryptography::{Hasher, Secret, blake3::Digest};
+use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{Label, PreparedKey, Signature, WotsCBlake3W16};
 use commonware_parallel::Strategy;
 use commonware_storage::{

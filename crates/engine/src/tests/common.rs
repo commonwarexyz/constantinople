@@ -5,7 +5,8 @@ use commonware_consensus::{
     simplex::marshal::{self, Identifier},
     types::Height,
 };
-use commonware_cryptography::{Digestible, Signer, blake3::Blake3};
+use commonware_cryptography::{Digestible, Signer};
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::simulate::{processed::ProcessedHeight, tracker::FinalizationUpdate};
 use commonware_runtime::{Quota, deterministic};
 use commonware_utils::{

@@ -8,7 +8,8 @@
 #![recursion_limit = "256"]
 
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Blake3, Hasher as _};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
@@ -77,7 +78,6 @@ fn state_config(strategy: Rayon, cache: &CacheRef) -> FixedConfig<EightCap, Rayo
         },
         grafted_metadata_partition: "finalize-state-grafted-metadata".into(),
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 18)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(1),
     }

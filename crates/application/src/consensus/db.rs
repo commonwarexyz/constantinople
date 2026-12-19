@@ -141,7 +141,7 @@ mod tests {
         executor::{PreparedTransfer, account_slots, starting_accounts},
     };
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::Blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_glue::{
         stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
         transfers::Plan,
@@ -179,7 +179,6 @@ mod tests {
                 replay_buffer: NZUsize!(4096),
             },
             translator: EightCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(1),
             grafted_metadata_partition: "state-order-test-grafted-metadata".into(),

@@ -6,7 +6,8 @@
 
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_codec::{Decode as _, Encode as _, RangeCfg};
-use commonware_cryptography::{Hasher, blake3};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_blake3::Blake3;
 use constantinople_primitives::{SignedTransaction, Transaction, Wallet};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::{num::NonZeroU64, time::Duration};
@@ -19,7 +20,7 @@ static ALLOC: MiMalloc = MiMalloc::new(Config {
     ..Config::DEFAULT
 });
 
-type TestHasher = blake3::Blake3;
+type TestHasher = Blake3;
 
 const NAMESPACE: &[u8] = b"decode-bench";
 const TRANSACTION_COUNTS: &[usize] = &[2048, 32_768];

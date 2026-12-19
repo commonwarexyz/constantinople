@@ -9,7 +9,7 @@ mod traces;
 
 use crate::{config::IndexerConfig, run::CriticalTask};
 use budget::{FINALIZED_UPLOAD_AMPLIFICATION, FINALIZED_UPLOAD_BUDGET_QUANTUM_BYTES, UploadBudget};
-use commonware_cryptography::blake3::Blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Rayon;
 use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Strategizer as _, Supervisor as _,

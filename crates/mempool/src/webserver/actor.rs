@@ -1200,6 +1200,7 @@ mod tests {
     use ahash::{AHashMap, AHashSet};
     use commonware_codec::{Encode as _, EncodeSize as _};
     use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_runtime::Runner as _;
@@ -1219,8 +1220,7 @@ mod tests {
     #[should_panic(expected = "pool must leave capacity for background submissions")]
     fn background_requires_capacity_beyond_foreground_reserve() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
-            let (mailbox, receiver) =
-                Mailbox::<blake3::Digest, Identity, blake3::Blake3>::channel(1);
+            let (mailbox, receiver) = Mailbox::<blake3::Digest, Identity, Blake3>::channel(1);
             let config = Config {
                 max_pool_bytes: 1_000,
                 max_propose_bytes: 1_000,
@@ -1307,11 +1307,7 @@ mod tests {
             NonZeroU64::new(1).expect("non-zero"),
             0,
         )
-        .seal_and_sign(
-            &signer,
-            TRANSACTION_NAMESPACE,
-            &mut blake3::Blake3::default(),
-        )
+        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap();
         let duplicate = transaction.clone();
         let mut known: AHashSet<_> = AHashSet::new();
@@ -1532,14 +1528,14 @@ mod tests {
         );
     }
 
-    fn total_bytes_for(transactions: &[VerifiedTransaction<blake3::Blake3>]) -> usize {
+    fn total_bytes_for(transactions: &[VerifiedTransaction<Blake3>]) -> usize {
         transactions
             .iter()
             .map(|transaction| transaction.encode_size())
             .sum()
     }
 
-    fn signed_transactions(seed: u64, txs: usize) -> Vec<VerifiedTransaction<blake3::Blake3>> {
+    fn signed_transactions(seed: u64, txs: usize) -> Vec<VerifiedTransaction<Blake3>> {
         let signer = constantinople_primitives::fixtures::wallet(seed);
         let recipient = constantinople_primitives::fixtures::wallet(seed + 100).public_key();
         (0..txs as u64)
@@ -1550,17 +1546,13 @@ mod tests {
                     NonZeroU64::new(1).expect("non-zero"),
                     nonce,
                 )
-                .seal_and_sign(
-                    &signer,
-                    TRANSACTION_NAMESPACE,
-                    &mut blake3::Blake3::default(),
-                )
+                .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
                 .unwrap()
             })
             .collect()
     }
 
-    fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<blake3::Blake3> {
+    fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<Blake3> {
         let transactions = signed_transactions(seed, txs);
         PoolEntry {
             digests: transactions.iter().map(|tx| *tx.message_digest()).collect(),
@@ -1572,7 +1564,7 @@ mod tests {
         }
     }
 
-    fn digest_of(transaction: &LazySignedTransaction<blake3::Blake3>) -> blake3::Digest {
+    fn digest_of(transaction: &LazySignedTransaction<Blake3>) -> blake3::Digest {
         *transaction
             .get()
             .expect("pooled transactions are decoded")
@@ -1648,8 +1640,8 @@ mod tests {
         }
     }
 
-    type TestMailbox = Mailbox<blake3::Digest, Identity, blake3::Blake3>;
-    type ActorMessage = Message<blake3::Digest, Identity, blake3::Blake3>;
+    type TestMailbox = Mailbox<blake3::Digest, Identity, Blake3>;
+    type ActorMessage = Message<blake3::Digest, Identity, Blake3>;
 
     /// Starts an actor with the given pool and proposal budgets.
     async fn start_test_actor(
@@ -1679,7 +1671,7 @@ mod tests {
     async fn propose(
         sender: &mpsc::Sender<ActorMessage>,
         height: u64,
-    ) -> Vec<LazySignedTransaction<blake3::Blake3>> {
+    ) -> Vec<LazySignedTransaction<Blake3>> {
         let (response, result) = oneshot::channel();
         sender
             .send(Message::Propose {
@@ -1780,7 +1772,7 @@ mod tests {
         });
     }
 
-    fn digests_of(transactions: &[VerifiedTransaction<blake3::Blake3>]) -> Vec<blake3::Digest> {
+    fn digests_of(transactions: &[VerifiedTransaction<Blake3>]) -> Vec<blake3::Digest> {
         transactions
             .iter()
             .map(|transaction| *transaction.message_digest())
@@ -1791,7 +1783,7 @@ mod tests {
         mailbox: &TestMailbox,
         lane: SubmissionLane,
         batch_id: &str,
-        transactions: &[VerifiedTransaction<blake3::Blake3>],
+        transactions: &[VerifiedTransaction<Blake3>],
     ) -> oneshot::Receiver<TxStatus> {
         mailbox
             .try_submit_in_lane(
@@ -1823,7 +1815,7 @@ mod tests {
             );
 
             // A proposal frees room, and the identical batch is then admitted whole.
-            let proposed = |proposal: Vec<LazySignedTransaction<blake3::Blake3>>| {
+            let proposed = |proposal: Vec<LazySignedTransaction<Blake3>>| {
                 proposal.iter().map(digest_of).collect::<Vec<_>>()
             };
             assert_eq!(proposed(propose(&sender, 1).await), digests_of(&batches[0]));
@@ -1997,8 +1989,8 @@ mod tests {
     /// Actor bookkeeping just before a block report: six submitted batches, four of them
     /// proposed and two still pooled, with a waiter on each.
     struct ReportFixture {
-        foreground: PoolLane<blake3::Blake3>,
-        background: PoolLane<blake3::Blake3>,
+        foreground: PoolLane<Blake3>,
+        background: PoolLane<Blake3>,
         proposed: VecDeque<ProposedBatch<TestDigest>>,
         finalized: AHashSet<TestDigest>,
         known: AHashSet<TestDigest>,
@@ -2119,7 +2111,7 @@ mod tests {
 
     fn observe(
         mut fixture: ReportFixture,
-        served: &[LazySignedTransaction<blake3::Blake3>],
+        served: &[LazySignedTransaction<Blake3>],
     ) -> ReportOutcome {
         fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
             items.sort();
@@ -2212,7 +2204,7 @@ mod tests {
         )
     }
 
-    fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<blake3::Blake3>> {
+    fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<Blake3>> {
         pop_proposal(
             &mut fixture.foreground,
             &mut fixture.background,
@@ -2295,7 +2287,7 @@ mod tests {
     /// in arrival order, and leaves the other messages queued in arrival order.
     #[test]
     fn queued_proposals_are_served_ahead_of_other_messages() {
-        type TestMessage = Message<TestDigest, Identity, blake3::Blake3>;
+        type TestMessage = Message<TestDigest, Identity, Blake3>;
         let query = |batch_id: &str| -> TestMessage {
             let (response, _) = oneshot::channel();
             TestMessage::QueryStatus {
@@ -2344,7 +2336,7 @@ mod tests {
             &mut fixture.proposed,
             300,
         );
-        let digests = |served: Vec<LazySignedTransaction<blake3::Blake3>>| -> Vec<TestDigest> {
+        let digests = |served: Vec<LazySignedTransaction<Blake3>>| -> Vec<TestDigest> {
             served.iter().map(digest_of).collect()
         };
         assert_eq!(

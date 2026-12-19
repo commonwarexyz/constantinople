@@ -308,6 +308,7 @@ mod test {
     use arbitrary::{Arbitrary, unstructured::Unstructured};
     use commonware_codec::{Copying, DecodeExt, EncodeSize};
     use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
 
     fn test_sender() -> TransactionPublicKey {
         TransactionPublicKey::from_root(blake3::Digest([7; 32]))
@@ -334,7 +335,7 @@ mod test {
     fn transaction_hash_slow_deterministic() {
         let tx: Transaction<blake3::Digest> =
             Transaction::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
 
         let h1 = tx.hash_slow(hasher);
         let h2 = tx.hash_slow(hasher);
@@ -345,7 +346,7 @@ mod test {
     fn transaction_seal_matches_hash_slow() {
         let tx: Transaction<blake3::Digest> =
             Transaction::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
 
         let expected = tx.hash_slow(hasher);
         let sealed = tx.seal(hasher);

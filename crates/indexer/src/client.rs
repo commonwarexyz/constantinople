@@ -555,7 +555,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{blake3, blake3::Blake3};
+    use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
     use exoware_sql::CellValue;
 
     #[tokio::test]

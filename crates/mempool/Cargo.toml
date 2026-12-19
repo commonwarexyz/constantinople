@@ -48,6 +48,7 @@ constantinople-primitives = { workspace = true, features = ["test-utils"] }
 commonware-allocator.workspace = true
 commonware-math.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3.workspace = true
 
 # Other
 bytes.workspace = true

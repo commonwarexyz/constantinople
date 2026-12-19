@@ -30,7 +30,8 @@ use buffa::Message;
 use bytes::Bytes;
 use commonware_codec::{Decode, DecodeExt, Encode, FixedSize};
 use commonware_consensus::types::Height;
-use commonware_cryptography::blake3::{Blake3, Digest};
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_storage::{
     merkle::{Location, Proof, mmr, multi_proof_positions},
     qmdb::{any::unordered, keyless, value::FixedEncoding},

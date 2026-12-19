@@ -25,6 +25,7 @@ commonware-coding.workspace = true
 constantinople-primitives.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3.workspace = true
 commonware-storage.workspace = true
 thiserror.workspace = true
 

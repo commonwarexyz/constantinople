@@ -492,6 +492,7 @@ mod test {
         Write as _,
     };
     use commonware_cryptography::{Hasher, Signer, Verifier as _, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
@@ -517,7 +518,7 @@ mod test {
 
     #[test]
     fn signed_verify_works_for_slh_dsa() {
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
         let private_key = PrivateKey::random(test_rng());
         let signed = MockValue([1, 2, 3, 4]).seal_and_sign(&private_key, NAMESPACE, hasher);
 
@@ -526,7 +527,7 @@ mod test {
 
     #[test]
     fn signed_into_inner_returns_sealed() {
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
         let private_key = PrivateKey::random(test_rng());
         let signed = MockValue([9, 10, 11, 12]).seal_and_sign(&private_key, NAMESPACE, hasher);
 
@@ -539,7 +540,7 @@ mod test {
 
     #[test]
     fn wrong_namespace_fails_verification() {
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
         let private_key = PrivateKey::random(test_rng());
         let signed = MockValue([1, 2, 3, 4]).seal_and_sign(&private_key, NAMESPACE, hasher);
 
@@ -577,7 +578,7 @@ mod test {
 
     #[test]
     fn preload_transaction_chunks_forces_nested_signature_inputs() {
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
         let private_key = Wallet::new([42; 32], 0).unwrap();
         let public_key = private_key.public_key();
         let signed = Transaction::new(
@@ -597,7 +598,7 @@ mod test {
         transaction.len().write(&mut encoded);
         encoded.extend_from_slice(&transaction);
 
-        let lazy = LazySignedTransaction::<blake3::Blake3>::read(&mut Bytes::from(encoded))
+        let lazy = LazySignedTransaction::<Blake3>::read(&mut Bytes::from(encoded))
             .expect("outer transaction should decode");
         assert!(
             lazy.get().is_some(),
@@ -612,7 +613,7 @@ mod test {
 
     #[test]
     fn lazy_signed_transaction_exposes_pending_bytes_without_materializing() {
-        let hasher = &mut blake3::Blake3::default();
+        let hasher = &mut Blake3::default();
         let private_key = Wallet::new([42; 32], 0).unwrap();
         let public_key = private_key.public_key();
         let signed = Transaction::new(
@@ -632,7 +633,7 @@ mod test {
         transaction.len().write(&mut encoded);
         encoded.extend_from_slice(&transaction);
 
-        let lazy = LazySignedTransaction::<blake3::Blake3>::read(&mut Bytes::from(encoded))
+        let lazy = LazySignedTransaction::<Blake3>::read(&mut Bytes::from(encoded))
             .expect("outer transaction should decode");
 
         assert_eq!(lazy.encoded_signed_transaction().as_ref(), transaction);
@@ -646,11 +647,11 @@ mod test {
         );
     }
 
-    fn lazy_signed_view_fixtures() -> [SignedTransaction<blake3::Blake3>; 2] {
+    fn lazy_signed_view_fixtures() -> [SignedTransaction<Blake3>; 2] {
         [0, 2].map(|height| {
             let wallet = Wallet::new([height; 32], height).unwrap();
             Transaction::new(wallet.public_key(), wallet.public_key(), NonZeroU64::MIN, 0)
-                .seal_and_sign(&wallet, NAMESPACE, &mut blake3::Blake3::default())
+                .seal_and_sign(&wallet, NAMESPACE, &mut Blake3::default())
                 .unwrap()
         })
     }
@@ -659,7 +660,7 @@ mod test {
     /// deferring decoding of the payload itself.
     fn lazy_signed_view_read(
         payload: &[u8],
-    ) -> Result<LazySignedTransaction<blake3::Blake3>, commonware_codec::Error> {
+    ) -> Result<LazySignedTransaction<Blake3>, commonware_codec::Error> {
         let mut encoded = Vec::new();
         payload.len().write(&mut encoded);
         encoded.extend_from_slice(payload);
@@ -671,7 +672,7 @@ mod test {
         for transaction in lazy_signed_view_fixtures() {
             // Decode the same payload eagerly and lazily.
             let payload = transaction.encode();
-            let expected = SignedTransaction::<blake3::Blake3>::decode(payload.clone()).unwrap();
+            let expected = SignedTransaction::<Blake3>::decode(payload.clone()).unwrap();
             let lazy = lazy_signed_view_read(&payload).unwrap();
 
             // The lazy value matches the eager one, and its pending bytes stay
@@ -691,8 +692,7 @@ mod test {
             let mut payload = transaction.encode().to_vec();
             payload[..TransactionPublicKey::SIZE].copy_from_slice(&invalid_public_key_bytes());
             let expected =
-                SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(&payload))
-                    .unwrap();
+                SignedTransaction::<Blake3>::decode(Bytes::copy_from_slice(&payload)).unwrap();
             let lazy = lazy_signed_view_read(&payload).unwrap();
 
             // Both decoders accept the transaction and report no sender, and
@@ -713,8 +713,7 @@ mod test {
             for end in 0..payload.len() {
                 let truncated = &payload[..end];
                 assert!(
-                    SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(truncated))
-                        .is_err()
+                    SignedTransaction::<Blake3>::decode(Bytes::copy_from_slice(truncated)).is_err()
                 );
                 if let Ok(lazy) = lazy_signed_view_read(truncated) {
                     assert!(
@@ -728,7 +727,7 @@ mod test {
             let mut trailing = payload.to_vec();
             trailing.push(0);
             assert!(matches!(
-                SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(&trailing)),
+                SignedTransaction::<Blake3>::decode(Bytes::copy_from_slice(&trailing)),
                 Err(commonware_codec::Error::ExtraData(1))
             ));
             assert!(lazy_signed_view_read(&trailing).unwrap().get().is_none());
@@ -738,8 +737,7 @@ mod test {
             let value_start = TransactionPublicKey::SIZE + crate::AccountKey::SIZE;
             zero_value[value_start..value_start + u64::SIZE].fill(0);
             assert!(
-                SignedTransaction::<blake3::Blake3>::decode(Bytes::copy_from_slice(&zero_value))
-                    .is_err()
+                SignedTransaction::<Blake3>::decode(Bytes::copy_from_slice(&zero_value)).is_err()
             );
             assert!(lazy_signed_view_read(&zero_value).unwrap().get().is_none());
         }
@@ -815,9 +813,7 @@ mod test {
                     mutated[position] = byte;
 
                     // Any payload the decoder accepts is the only encoding of its value.
-                    let Ok(decoded) =
-                        SignedTransaction::<blake3::Blake3>::decode(Copying(&mutated))
-                    else {
+                    let Ok(decoded) = SignedTransaction::<Blake3>::decode(Copying(&mutated)) else {
                         continue;
                     };
                     accepted += 1;
@@ -898,7 +894,7 @@ mod test {
         assert!(last.is_unique());
 
         // An empty list packs to nothing.
-        LazySignedTransaction::<blake3::Blake3>::pack(&mut []);
+        LazySignedTransaction::<Blake3>::pack(&mut []);
     }
 
     fn invalid_public_key_bytes() -> [u8; TransactionPublicKey::SIZE] {

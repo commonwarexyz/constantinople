@@ -474,6 +474,7 @@ mod tests {
     };
     use commonware_codec::Encode;
     use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Metrics, Runner as _};
     use constantinople_primitives::{Transaction, epoch::Identity};
@@ -484,7 +485,7 @@ mod tests {
 
     const HTTP_TEST_NAMESPACE: &[u8] = b"mempool-http-test";
 
-    type TestMessage = Message<blake3::Digest, Identity, blake3::Blake3>;
+    type TestMessage = Message<blake3::Digest, Identity, Blake3>;
 
     fn test_router_with_receiver(
         context: impl Metrics,
@@ -512,7 +513,7 @@ mod tests {
         });
 
         (
-            router::<blake3::Digest, Identity, blake3::Blake3, Sequential>(state),
+            router::<blake3::Digest, Identity, Blake3, Sequential>(state),
             receiver,
         )
     }
@@ -530,7 +531,7 @@ mod tests {
             NonZeroU64::new(1).expect("non-zero"),
             0,
         )
-        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut blake3::Blake3::default())
+        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut Blake3::default())
         .unwrap();
         vec![transaction; count].encode()
     }

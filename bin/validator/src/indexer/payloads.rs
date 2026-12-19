@@ -7,7 +7,8 @@
 
 use super::{DURATION_BUCKETS, metric_i64};
 use bytes::Bytes;
-use commonware_cryptography::{Blake3, Hasher as _, blake3::Digest};
+use commonware_cryptography::{Hasher as _, blake3::Digest};
+use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as _, Error, Metrics, ReadOptions, Storage, WriteOptions,

@@ -36,7 +36,8 @@ pub fn verify_current_account_lookup(
 
 use super::finality;
 use commonware_codec::{Copying, DecodeExt};
-use commonware_cryptography::{Blake3, Hasher, blake3::Digest};
+use commonware_cryptography::{Hasher, blake3::Digest};
+use commonware_cryptography_blake3::Blake3;
 use constantinople_primitives::{AccountKey, Wallet, epoch::Checkpoint};
 
 fn invalid(message: &str) -> JsValue {

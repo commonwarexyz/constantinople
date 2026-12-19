@@ -11,7 +11,7 @@ use commonware_consensus::{
     simplex::elector::{Config as ElectorConfig, RoundRobin},
     types::{Epoch, TermLength, ViewDelta},
 };
-use commonware_cryptography::Blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::hex;
 use commonware_glue::stateful::{
     PruneConfig,

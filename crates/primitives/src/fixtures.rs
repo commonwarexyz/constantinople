@@ -4,7 +4,8 @@ use crate::{
     Wallet,
     epoch::{self, Identity, Roster, VoteSeed},
 };
-use commonware_cryptography::{Blake3, Hasher};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_blake3::Blake3;
 use commonware_utils::TryCollect;
 
 /// A body of exactly `size` encoded bytes near the block limit. Only the framing is valid.

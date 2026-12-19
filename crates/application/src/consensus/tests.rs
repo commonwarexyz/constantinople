@@ -11,6 +11,7 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Digest, Digested, Digestible as _, Hasher as _, Signer as _, blake3,
 };
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::stateful::{
     Application as StatefulApplication, ExecutionError, Finality, Input,
     db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
@@ -43,20 +44,20 @@ use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 type TestApp = Application<
     deterministic::Context,
-    blake3::Blake3,
+    Blake3,
     blake3::Digest,
     constantinople_primitives::epoch::VoteScheme,
     Identity,
-    StaticTransactionSource<blake3::Digest, Identity, blake3::Blake3>,
+    StaticTransactionSource<blake3::Digest, Identity, Blake3>,
     Sequential,
 >;
-type TestDbs = Databases<deterministic::Context, blake3::Blake3, EightCap, Sequential>;
+type TestDbs = Databases<deterministic::Context, Blake3, EightCap, Sequential>;
 
 const TEST_TX_NS: &[u8] = b"constantinople-application-test-transactions";
 
 fn empty_state_target() -> StateSyncTarget<blake3::Digest> {
     StateSyncTarget {
-        root: StateSyncProof::initial::<blake3::Blake3>().ops_root,
+        root: StateSyncProof::initial::<Blake3>().ops_root,
         range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
     }
 }
@@ -78,7 +79,6 @@ fn state_config(cache: CacheRef) -> FixedConfig<EightCap, Sequential> {
         },
         grafted_metadata_partition: "verify-invalid-state-grafted-metadata".into(),
         translator: EightCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(1),
     }
@@ -99,7 +99,7 @@ fn transaction_config(cache: CacheRef) -> keyless_fixed::CompactConfig<Sequentia
     }
 }
 
-type TestBlock = SealedBlock<blake3::Digest, Identity, blake3::Blake3>;
+type TestBlock = SealedBlock<blake3::Digest, Identity, Blake3>;
 
 /// Genesis-backed fixture shared by the propose/verify tests.
 ///
@@ -176,7 +176,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     let (dbs, _, barrier) = dbs.finalize().await;
     assert!(barrier.durable().await);
 
-    let parent = Block::<blake3::Digest, _, blake3::Blake3>::new(
+    let parent = Block::<blake3::Digest, _, Blake3>::new(
         Header {
             context: SimplexContext {
                 round: Round::zero(),
@@ -186,7 +186,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
             parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
-            state_root: state_sync.root::<blake3::Blake3>(),
+            state_root: state_sync.root::<Blake3>(),
             state_range: non_empty_range!(
                 state_target.range.start().as_u64(),
                 state_target.range.end().as_u64()
@@ -198,7 +198,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
         Vec::new(),
         state_sync,
     )
-    .seal(&mut blake3::Blake3::default());
+    .seal(&mut Blake3::default());
     VerifyHarness {
         app: TestApp::new(
             context.child("app"),
@@ -220,16 +220,16 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     }
 }
 
-type TestSource = StaticTransactionSource<blake3::Digest, Identity, blake3::Blake3>;
+type TestSource = StaticTransactionSource<blake3::Digest, Identity, Blake3>;
 
-fn transfer(sender: &Wallet, recipient: &Wallet, value: u64) -> SignedTransaction<blake3::Blake3> {
+fn transfer(sender: &Wallet, recipient: &Wallet, value: u64) -> SignedTransaction<Blake3> {
     Transaction::new(
         sender.public_key(),
         recipient.public_key(),
         NonZeroU64::new(value).expect("test value should be non-zero"),
         0,
     )
-    .seal_and_sign(sender, TEST_TX_NS, &mut blake3::Blake3::default())
+    .seal_and_sign(sender, TEST_TX_NS, &mut Blake3::default())
     .unwrap()
 }
 
@@ -262,7 +262,7 @@ fn sized_unverified_block(
         state_sync,
         body: body.into(),
     }
-    .seal(&mut blake3::Blake3::default());
+    .seal(&mut Blake3::default());
     assert_eq!(block.encode_size(), encoded_size);
     assert_eq!(block.encode().len(), encoded_size);
     block
@@ -347,7 +347,7 @@ fn propose_rejects_oversized_transaction_source_output() {
                     nonce as u64,
                 );
                 payment.key = key_use(payment.nonce);
-                let unsigned = payment.seal(&mut blake3::Blake3::default());
+                let unsigned = payment.seal(&mut Blake3::default());
                 SignedTransaction::new_unchecked(unsigned, sample.signature().clone())
             })
             .collect();
@@ -381,7 +381,7 @@ fn only_the_registered_successor_can_be_finalized_at_the_boundary() {
         } = Box::pin(verify_harness(&context)).await;
         let mut parent = parent.into_inner();
         parent.header.height = EPOCH_LENGTH - 2;
-        let parent = Arc::new(parent.seal(&mut blake3::Blake3::default()));
+        let parent = Arc::new(parent.seal(&mut Blake3::default()));
         let current = Committee::new(0).checkpoint;
         let next = Committee::new(1).checkpoint;
         let mut app = app.with_checkpoints(Arc::from([current, next]));
@@ -414,7 +414,7 @@ fn only_the_registered_successor_can_be_finalized_at_the_boundary() {
         for checkpoint in [Some(next), None, Some(wrong_root), Some(current)] {
             let mut block = proposed.clone().into_inner();
             block.header.next_epoch = checkpoint;
-            let block = block.seal(&mut blake3::Blake3::default());
+            let block = block.seal(&mut Blake3::default());
             assert_eq!(
                 block.digest() == proposed.digest(),
                 checkpoint == Some(next)
@@ -506,7 +506,7 @@ fn verify_and_replay_reject_invalid_constructed_state_witness() {
                 invalid.state_sync.witness.grafted_root = blake3::Digest::EMPTY;
             }
             assert!(!invalid.verify_state_root());
-            let invalid = invalid.seal(&mut blake3::Blake3::default());
+            let invalid = invalid.seal(&mut Blake3::default());
             assert_eq!(invalid.digest(), proposed.block.digest());
             assert!(
                 app.verify_child(
@@ -560,7 +560,7 @@ fn verify_rejects_invalid_body() {
             parent: (View::zero(), *parent.seal()),
         };
         let header = unexecuted_child_header(&parent, &consensus_context);
-        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
+        let block = Block::<blake3::Digest, _, Blake3>::new(
             header,
             vec![
                 transfer(&sender, &recipient, 1),
@@ -568,7 +568,7 @@ fn verify_rejects_invalid_body() {
             ],
             parent.state_sync.clone(),
         )
-        .seal(&mut blake3::Blake3::default());
+        .seal(&mut Blake3::default());
 
         let result = app
             .verify_child(
@@ -605,7 +605,7 @@ fn replay_rejects_invalid_body() {
 
         // Both transfers spend the sender's nonce 0, so the body cannot settle.
         let header = unexecuted_child_header(&parent, &consensus_context);
-        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
+        let block = Block::<blake3::Digest, _, Blake3>::new(
             header,
             vec![
                 transfer(&sender, &recipient, 1),
@@ -613,7 +613,7 @@ fn replay_rejects_invalid_body() {
             ],
             parent.state_sync.clone(),
         )
-        .seal(&mut blake3::Blake3::default());
+        .seal(&mut Blake3::default());
 
         // Replaying the block as finalized must reject it.
         let result = StatefulApplication::process(
@@ -654,12 +654,9 @@ fn replay_rejects_transaction_floor_past_commit() {
         let commit = parent.header.transactions_range.end();
         let mut header = unexecuted_child_header(&parent, &consensus_context);
         header.transactions_range = non_empty_range!(commit + 1, commit + 2);
-        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
-            header,
-            Vec::new(),
-            parent.state_sync.clone(),
-        )
-        .seal(&mut blake3::Blake3::default());
+        let block =
+            Block::<blake3::Digest, _, Blake3>::new(header, Vec::new(), parent.state_sync.clone())
+                .seal(&mut Blake3::default());
 
         // Replay must reject the floor as invalid instead of panicking.
         let result = StatefulApplication::process(
@@ -695,12 +692,12 @@ fn verify_rejects_missing_parent() {
             parent: (View::zero(), *parent.seal()),
         };
         let header = unexecuted_child_header(&parent, &consensus_context);
-        let block = Block::<blake3::Digest, _, blake3::Blake3>::new(
+        let block = Block::<blake3::Digest, _, Blake3>::new(
             header,
             vec![transfer(&sender, &recipient, 1)],
             parent.state_sync.clone(),
         )
-        .seal(&mut blake3::Blake3::default());
+        .seal(&mut Blake3::default());
 
         // Signature verification dispatches before the parent resolves; a
         // parent that never arrives must still reject the block.
@@ -802,7 +799,7 @@ fn propose_drops_inapplicable_and_refills() {
             .operations
             .iter()
             .filter_map(|op| match op {
-                super::TransactionHistoryOperation::<blake3::Blake3>::Append(entry) => Some(*entry),
+                super::TransactionHistoryOperation::<Blake3>::Append(entry) => Some(*entry),
                 _ => None,
             })
             .collect();
@@ -1035,7 +1032,7 @@ fn prepare_restages_on_a_replacement_parent() {
             state_sync,
             body,
         }
-        .seal(&mut blake3::Blake3::default());
+        .seal(&mut Blake3::default());
         let p2_state = p2.merkleized;
 
         // Each request for view 2 offers the sender's nonce-0 transfer.
@@ -1211,7 +1208,7 @@ fn finalized_range_root<Op: Encode>(
     range: &super::FinalizedRange<blake3::Digest, Op>,
     floor: u64,
 ) -> blake3::Digest {
-    let hasher = commonware_storage::qmdb::hasher::<blake3::Blake3>();
+    let hasher = commonware_storage::qmdb::hasher::<Blake3>();
     let mut memory =
         Mem::<mmr::Family, _>::from_components(Vec::new(), range.start, range.pinned_nodes.clone())
             .expect("captured frontier initializes the prefix");
@@ -1341,7 +1338,7 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
         // takes the parent's timestamp.
         let mut parent = parent.into_inner();
         parent.header.timestamp = 10_000;
-        let parent = parent.seal(&mut blake3::Blake3::default());
+        let parent = parent.seal(&mut Blake3::default());
 
         // Propose an empty child while the local clock is still behind the
         // parent.
@@ -1404,8 +1401,8 @@ fn verify_accepts_proposed_child_and_rejects_stale_timestamp() {
             "stale block must mirror the empty proposal"
         );
         header.timestamp = parent.header.timestamp - 1;
-        let stale = Block::<blake3::Digest, _, blake3::Blake3>::new(header, Vec::new(), state_sync)
-            .seal(&mut blake3::Blake3::default());
+        let stale = Block::<blake3::Digest, _, Blake3>::new(header, Vec::new(), state_sync)
+            .seal(&mut Blake3::default());
         let rejected = app
             .verify_child(
                 (context.child("verify_stale"), consensus_context),
@@ -1431,8 +1428,8 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
             commonware_storage::mmr::Location::new(1)
         ),
     };
-    let mut header = genesis_block::<blake3::Digest, _, blake3::Blake3>(
-        &mut blake3::Blake3::default(),
+    let mut header = genesis_block::<blake3::Digest, _, Blake3>(
+        &mut Blake3::default(),
         leader.public_key(),
         0,
         empty_state_target(),
@@ -1443,7 +1440,7 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
     header.transactions_range = non_empty_range!(5, 10);
 
     let to = recipient.public_key();
-    let parent = Block::<blake3::Digest, _, blake3::Blake3>::new(
+    let parent = Block::<blake3::Digest, _, Blake3>::new(
         header,
         (0..3)
             .map(|nonce| {
@@ -1456,14 +1453,14 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
                 .seal_and_sign(
                     &payer,
                     constantinople_primitives::TRANSACTION_NAMESPACE,
-                    &mut blake3::Blake3::default(),
+                    &mut Blake3::default(),
                 )
                 .unwrap()
             })
             .collect(),
-        StateSyncProof::initial::<blake3::Blake3>(),
+        StateSyncProof::initial::<Blake3>(),
     )
-    .seal(&mut blake3::Blake3::default());
+    .seal(&mut Blake3::default());
 
     assert_eq!(
         parent_transactions_inactivity_floor(&parent),
@@ -1483,16 +1480,16 @@ fn initial_state_sync_proof_matches_native_empty_database() {
         .await;
         let readers = dbs.readers();
         let state = readers.0.read().await.expect("open state");
-        let proof = StateSyncProof::initial::<blake3::Blake3>();
+        let proof = StateSyncProof::initial::<Blake3>();
         assert_eq!(proof.ops_root, state.ops_root());
         assert_eq!(proof.witness, state.ops_root_witness().clone());
-        assert_eq!(proof.root::<blake3::Blake3>(), state.root());
-        assert!(proof.verify::<blake3::Blake3>(&state.root()));
+        assert_eq!(proof.root::<Blake3>(), state.root());
+        assert!(proof.verify::<Blake3>(&state.root()));
         assert_eq!(state.sync_boundary(), mmr::Location::new(0));
         assert_eq!(state.bounds().end, mmr::Location::new(1));
 
-        let block = genesis_block::<blake3::Digest, _, blake3::Blake3>(
-            &mut blake3::Blake3::default(),
+        let block = genesis_block::<blake3::Digest, _, Blake3>(
+            &mut Blake3::default(),
             PrivateKey::from_seed(11).public_key(),
             0,
             StateSyncTarget {
@@ -1513,15 +1510,15 @@ fn initial_state_sync_proof_matches_native_empty_database() {
 fn genesis_block_uses_the_initialized_transaction_target() {
     let leader = PrivateKey::from_seed(11).public_key();
     let target = TransactionHistoryTarget {
-        root: blake3::Blake3::hash(&[b"genesis"]),
+        root: Blake3::hash(&[b"genesis"]),
         range: non_empty_range!(
             commonware_storage::mmr::Location::new(0),
             commonware_storage::mmr::Location::new(1)
         ),
     };
 
-    let block = genesis_block::<blake3::Digest, _, blake3::Blake3>(
-        &mut blake3::Blake3::default(),
+    let block = genesis_block::<blake3::Digest, _, Blake3>(
+        &mut Blake3::default(),
         leader,
         0,
         empty_state_target(),
@@ -1565,15 +1562,13 @@ impl Clone for DelayedSource {
     }
 }
 
-impl constantinople_mempool::TransactionSource<blake3::Digest, Identity, blake3::Blake3>
-    for DelayedSource
-{
+impl constantinople_mempool::TransactionSource<blake3::Digest, Identity, Blake3> for DelayedSource {
     async fn propose(
         &mut self,
         parent: &Header<blake3::Digest, blake3::Digest, Identity>,
         round: Round,
         filled: usize,
-    ) -> Vec<constantinople_primitives::LazySignedTransaction<blake3::Blake3>> {
+    ) -> Vec<constantinople_primitives::LazySignedTransaction<Blake3>> {
         self.context.sleep(self.delay).await;
         self.inner.propose(parent, round, filled).await
     }
@@ -1605,7 +1600,7 @@ fn build_timeout_bounds_refill_rounds() {
         };
         let mut app: Application<
             deterministic::Context,
-            blake3::Blake3,
+            Blake3,
             blake3::Digest,
             constantinople_primitives::epoch::VoteScheme,
             Identity,

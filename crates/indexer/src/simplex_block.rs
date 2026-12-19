@@ -57,7 +57,8 @@ mod tests {
         simplex::types::Context,
         types::{Round, View},
     };
-    use commonware_cryptography::{Blake3, Digest, Signer, blake3};
+    use commonware_cryptography::{Digest, Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_utils::non_empty_range;
     use constantinople_engine::types::EngineCommitment;
     use constantinople_primitives::{

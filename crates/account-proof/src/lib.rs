@@ -3,7 +3,8 @@
 pub mod finality;
 
 use commonware_codec::{Copying, Decode, DecodeExt, FixedSize};
-use commonware_cryptography::{Blake3, blake3::Digest};
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_storage::{
     merkle::{MAX_PROOF_DIGESTS_PER_ELEMENT, mmr},
     qmdb::{any::unordered::fixed::Operation, current::proof::constant::OperationProof},

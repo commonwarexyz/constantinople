@@ -3,7 +3,8 @@
 
 use bytes::Bytes;
 use commonware_codec::{Decode, Encode, RangeCfg};
-use commonware_cryptography::{Blake3, Hasher};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_utils::NZUsize;
 use constantinople_primitives::{

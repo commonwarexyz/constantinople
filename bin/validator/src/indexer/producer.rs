@@ -6,7 +6,7 @@ use super::{
     traces::CaptureTraces,
 };
 use commonware_codec::Encode;
-use commonware_cryptography::blake3::Blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_runtime::{
     Clock as _, Metrics, Spawner as _, Supervisor as _,
     telemetry::metrics::{Histogram, MetricsExt as _},

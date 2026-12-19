@@ -24,6 +24,7 @@ use commonware_consensus::{
     types::{FixedEpocher, Height},
 };
 use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::stateful::{
     Stateful,
     db::{ManagedDb, Reader, p2p},
@@ -84,16 +85,16 @@ pub type EngineProbeMailbox<H, P, V> =
     commonware_glue::stateful::probe::Mailbox<VoteScheme<P, V>, EngineVariant<H, P>>;
 
 /// A finalization certificate over the epoch's voting scheme.
-pub type EngineFinalization<P, V, H = commonware_cryptography::blake3::Blake3> =
+pub type EngineFinalization<P, V, H = Blake3> =
     Finalization<VoteScheme<P, V>, EngineCommitment<H, P>>;
 
 /// A finalization with signer paths to the epoch super root.
-pub type LightFinalization<P, V, H = commonware_cryptography::Blake3> =
+pub type LightFinalization<P, V, H = Blake3> =
     Finalization<LightVerifier<P, V>, EngineCommitment<H, P>>;
 
 /// Simplex activity stream observed by the engine, used by the optional
 /// `simplex_observer` reporter slot in [`crate::Config`].
-pub type EngineActivity<P, V, H = commonware_cryptography::blake3::Blake3> =
+pub type EngineActivity<P, V, H = Blake3> =
     simplex::types::Activity<VoteScheme<P, V>, EngineCommitment<H, P>>;
 
 type NoopReporterMarker<P, V, H> = fn() -> (P, V, H);
@@ -108,9 +109,7 @@ pub(crate) type EngineFinalizedTransactionsHook<H, P> =
 /// Pass `None::<NoopActivityReporter<P, V>>` to [`crate::Config::simplex_observer`]
 /// when no external observer is wired in. The type parameter exists only to
 /// pin the activity type; the reporter never forwards anything.
-pub struct NoopActivityReporter<P, V, H = commonware_cryptography::blake3::Blake3>(
-    PhantomData<NoopReporterMarker<P, V, H>>,
-);
+pub struct NoopActivityReporter<P, V, H = Blake3>(PhantomData<NoopReporterMarker<P, V, H>>);
 
 impl<P, V, H> Default for NoopActivityReporter<P, V, H> {
     fn default() -> Self {

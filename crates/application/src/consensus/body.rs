@@ -49,7 +49,7 @@ where
 mod tests {
     use super::*;
     use commonware_codec::{DecodeExt as _, FixedSize as _, Write as _};
-    use commonware_cryptography::blake3::Blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::NZUsize;

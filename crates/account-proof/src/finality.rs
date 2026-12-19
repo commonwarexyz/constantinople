@@ -12,7 +12,8 @@ use commonware_consensus::{
     simplex::types::{Finalization, Subject},
     types::{Round, coding::Commitment as Coded},
 };
-use commonware_cryptography::{Blake3, Hasher, blake3::Digest};
+use commonware_cryptography::{Hasher, blake3::Digest};
+use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Sequential;
 use constantinople_primitives::{
     Header, SealedBlock, SignedTransaction, TRANSACTION_NAMESPACE,

@@ -6,6 +6,7 @@ use commonware_consensus::{
     types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{Digest as _, Digested, Digestible as _, Signer as _, blake3};
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::stateful::{
     Application as StatefulApplication, Input,
     db::{DatabaseSet as _, Merkleized as _, Unmerkleized as _},
@@ -34,19 +35,19 @@ use constantinople_primitives::{
 };
 use std::sync::{Arc, Mutex};
 
-type TestCommitment = EngineCommitment<blake3::Blake3, Identity>;
-type TestBlock = EngineBlock<blake3::Blake3, Identity>;
-type TestHook = FinalizedHookFn<TestCommitment, blake3::Blake3, Identity>;
-type TestTransactionsHook = FinalizedTransactionsHookFn<TestCommitment, blake3::Blake3, Identity>;
+type TestCommitment = EngineCommitment<Blake3, Identity>;
+type TestBlock = EngineBlock<Blake3, Identity>;
+type TestHook = FinalizedHookFn<TestCommitment, Blake3, Identity>;
+type TestTransactionsHook = FinalizedTransactionsHookFn<TestCommitment, Blake3, Identity>;
 type TestApp = EngineApplication<
     deterministic::Context,
-    blake3::Blake3,
+    Blake3,
     Identity,
     constantinople_primitives::epoch::VoteTree,
-    StaticTransactionSource<TestCommitment, Identity, blake3::Blake3>,
+    StaticTransactionSource<TestCommitment, Identity, Blake3>,
     Sequential,
 >;
-type TestDbs = Databases<deterministic::Context, blake3::Blake3, EightCap, Sequential>;
+type TestDbs = Databases<deterministic::Context, Blake3, EightCap, Sequential>;
 type TestBatches =
     <TestDbs as commonware_glue::stateful::db::DatabaseSet<deterministic::Context>>::Merkleized;
 
@@ -75,7 +76,6 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
         },
         grafted_metadata_partition: "hook-state-grafted-metadata".into(),
         translator: EightCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(1),
     };
@@ -151,7 +151,7 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
             witness: state.ops_root_witness().clone(),
         },
     )
-    .seal(&mut blake3::Blake3::default())
+    .seal(&mut Blake3::default())
     .into();
     let inner = Application::new(
         context.child("app"),

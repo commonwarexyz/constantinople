@@ -233,10 +233,8 @@ mod tests {
         simplex::types::Context,
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::{
-        Digest, Signer,
-        blake3::{self, Blake3},
-    };
+    use commonware_cryptography::{Digest, Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_utils::{NZU16, non_empty_range, range::NonEmptyRange};
     use constantinople_engine::types::{EngineBlock, EngineCommitment};

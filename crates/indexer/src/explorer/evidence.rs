@@ -9,7 +9,8 @@ use super::{Bundle, Certificate, TransactionRow};
 use crate::publisher::certificate::CertifiedHeader;
 use buffa::Message;
 use commonware_codec::Encode;
-use commonware_cryptography::blake3::{Blake3, Digest};
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_storage::{
     merkle::{Family as _, Location, Proof, mem::Mem, mmr, multi_proof_positions},
     qmdb,

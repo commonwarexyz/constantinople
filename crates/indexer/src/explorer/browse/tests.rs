@@ -215,7 +215,6 @@ fn state_boundaries(
                     },
                     grafted_metadata_partition: "browse-state-grafted-meta".into(),
                     translator: TwoCap,
-                    init_cache: None,
                     init_buffer: NZUsize!(4096),
                     init_concurrency: NZUsize!(1),
                 },

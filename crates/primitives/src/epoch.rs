@@ -10,9 +10,10 @@ use bytes::BufMut;
 use commonware_codec::{Buf, Error, FixedSize, RangeCfg, Read, ReadExt, Write};
 use commonware_consensus::{simplex::scheme::wots_c, types::Epoch};
 use commonware_cryptography::{
-    Blake3, Hasher, PublicKey, Secret,
+    Hasher, PublicKey, Secret,
     certificate::{Provider, Scoped},
 };
+use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_slh_dsa::{self as slh, SlhDsaBlake3_128f};
 pub use commonware_cryptography_wots_c::consensus::{Epoch2p10Roots4 as VoteTree, EpochConfig};
 use commonware_cryptography_wots_c::{

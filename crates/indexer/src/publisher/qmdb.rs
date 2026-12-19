@@ -16,7 +16,8 @@ use commonware_codec::{
     Buf, Codec, Copying, DecodeExt as _, Encode, EncodeSize, Error as CodecError, FixedSize,
     RangeCfg, Read, ReadExt, Write,
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey, blake3::Blake3};
+use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::{
@@ -1485,10 +1486,8 @@ mod tests {
         simplex::types::{Context as SimplexContext, Finalization, Proposal},
         types::{Round, View},
     };
-    use commonware_cryptography::{
-        Signer as _,
-        blake3::{Blake3, Digest as Blake3Digest},
-    };
+    use commonware_cryptography::{Signer as _, blake3::Digest as Blake3Digest};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Metrics as _, Runner as _, Supervisor as _,
@@ -3550,7 +3549,6 @@ mod tests {
                         },
                         grafted_metadata_partition: "publisher-fixture-grafted-meta".into(),
                         translator: TwoCap,
-                        init_cache: None,
                         init_buffer: NZUsize!(4096),
                         init_concurrency: NZUsize!(1),
                     },

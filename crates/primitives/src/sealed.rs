@@ -135,6 +135,7 @@ where
 mod test {
     use super::*;
     use commonware_cryptography::{Hasher, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_formatting::hex;
 
     #[derive(core::fmt::Debug, Clone, PartialEq, Eq)]
@@ -157,7 +158,7 @@ mod test {
             hex!("8e5277642151b76bc776a20d60049e05ea2aba99f14c041ddd293d2d165ef947");
 
         let mock = MockSeal(hex!("beefbabe0badc0de"));
-        let sealed = mock.seal(&mut blake3::Blake3::default());
+        let sealed = mock.seal(&mut Blake3::default());
 
         assert_eq!(sealed.seal().as_ref(), EXPECTED);
     }
@@ -165,14 +166,14 @@ mod test {
     #[test]
     fn sealed_deref() {
         let mock = MockSeal([1, 2, 3, 4, 5, 6, 7, 8]);
-        let sealed = mock.seal(&mut blake3::Blake3::default());
+        let sealed = mock.seal(&mut Blake3::default());
         assert_eq!(sealed.0, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
     fn sealed_into_inner() {
         let mock = MockSeal([10; 8]);
-        let sealed = mock.seal(&mut blake3::Blake3::default());
+        let sealed = mock.seal(&mut Blake3::default());
         let inner = sealed.into_inner();
         assert_eq!(inner.0, [10; 8]);
     }
@@ -180,15 +181,15 @@ mod test {
     #[test]
     fn sealed_clone_eq() {
         let mock = MockSeal([0xAB; 8]);
-        let sealed = mock.seal(&mut blake3::Blake3::default());
+        let sealed = mock.seal(&mut Blake3::default());
         let cloned = sealed.clone();
         assert_eq!(sealed, cloned);
     }
 
     #[test]
     fn different_inputs_produce_different_seals() {
-        let a = MockSeal([0x00; 8]).seal(&mut blake3::Blake3::default());
-        let b = MockSeal([0xFF; 8]).seal(&mut blake3::Blake3::default());
+        let a = MockSeal([0x00; 8]).seal(&mut Blake3::default());
+        let b = MockSeal([0xFF; 8]).seal(&mut Blake3::default());
         assert_ne!(a.seal(), b.seal());
     }
 }

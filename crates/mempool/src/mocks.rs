@@ -122,6 +122,7 @@ mod tests {
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{Digest, Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_utils::non_empty_range;
     use constantinople_primitives::{
@@ -133,11 +134,8 @@ mod tests {
 
     const NAMESPACE: &[u8] = b"mempool-test";
 
-    fn sign_tx(
-        key: &constantinople_primitives::Wallet,
-        nonce: u64,
-    ) -> VerifiedTransaction<blake3::Blake3> {
-        let hasher = &mut blake3::Blake3::default();
+    fn sign_tx(key: &constantinople_primitives::Wallet, nonce: u64) -> VerifiedTransaction<Blake3> {
+        let hasher = &mut Blake3::default();
         let public_key = key.public_key();
         Transaction::new(
             public_key.clone(),
@@ -164,11 +162,10 @@ mod tests {
         let key = constantinople_primitives::fixtures::wallet(9);
         let tx1 = sign_tx(&key, 0);
         let tx2 = sign_tx(&key, 1);
-        let mut source =
-            StaticTransactionSource::<blake3::Digest, Identity, blake3::Blake3>::new(vec![
-                vec![tx1.clone()],
-                vec![tx2],
-            ]);
+        let mut source = StaticTransactionSource::<blake3::Digest, Identity, Blake3>::new(vec![
+            vec![tx1.clone()],
+            vec![tx2],
+        ]);
         let parent = Header {
             context: test_context(),
             parent: blake3::Digest::EMPTY,

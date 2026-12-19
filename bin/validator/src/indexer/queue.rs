@@ -2,7 +2,8 @@
 
 use super::{FinalizedPayloads, payloads::PayloadDescriptor};
 use commonware_codec::{Buf, FixedSize, Read, ReadExt as _, Write};
-use commonware_cryptography::blake3::{Blake3, Digest};
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Supervisor,
     buffer::paged::{self, CacheRef},

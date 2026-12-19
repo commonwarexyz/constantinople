@@ -53,13 +53,14 @@ mod tests {
         types::{Epoch, Round, View, coding::Commitment as CodingCommitment},
     };
     use commonware_cryptography::{Digest, Signer};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_utils::non_empty_range;
     use std::num::NonZeroU64;
 
     type Commitment = CodingCommitment<
-        SealedBlock<blake3::Digest, Identity, blake3::Blake3>,
-        ReedSolomon<blake3::Blake3>,
-        blake3::Blake3,
+        SealedBlock<blake3::Digest, Identity, Blake3>,
+        ReedSolomon<Blake3>,
+        Blake3,
     >;
 
     fn maximum_header() -> Header<Commitment, blake3::Digest, Identity> {
@@ -84,7 +85,7 @@ mod tests {
         }
     }
 
-    fn signature_size_extremes() -> [SignedTransaction<blake3::Blake3>; 2] {
+    fn signature_size_extremes() -> [SignedTransaction<Blake3>; 2] {
         let wallet = crate::Wallet::new([1; 32], 0).unwrap();
         let minimum = wallet
             .sign_reserved(
@@ -110,15 +111,14 @@ mod tests {
     }
 
     fn maximum_state_sync() -> StateSyncProof<blake3::Digest> {
-        let mut proof = StateSyncProof::initial::<blake3::Blake3>();
+        let mut proof = StateSyncProof::initial::<Blake3>();
         proof.witness.partial_chunk.as_mut().unwrap().0 = u64::MAX;
         proof
     }
 
     #[test]
     fn empty_block_bound_matches_maximum_header_codec() {
-        let block =
-            Block::<_, _, blake3::Blake3>::new(maximum_header(), Vec::new(), maximum_state_sync());
+        let block = Block::<_, _, Blake3>::new(maximum_header(), Vec::new(), maximum_state_sync());
         assert_eq!(
             maximum_header_size()
                 + StateSyncProof::<blake3::Digest>::max_encode_size()

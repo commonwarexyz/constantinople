@@ -36,6 +36,7 @@ commonware-parallel.workspace = true
 commonware-consensus.workspace = true
 commonware-storage.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3.workspace = true
 
 # Other
 ahash.workspace = true

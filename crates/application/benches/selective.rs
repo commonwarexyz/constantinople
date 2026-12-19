@@ -3,7 +3,8 @@
 
 use ahash::AHashMap;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Blake3, Hasher as _};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::transfers::{Plan, Selection};
 use commonware_parallel::Sequential;
 use commonware_storage::qmdb::any::batch::Slot;

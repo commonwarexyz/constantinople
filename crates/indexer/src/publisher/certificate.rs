@@ -571,10 +571,8 @@ mod tests {
         simplex::types::{Context as SimplexContext, Finalization, Proposal},
         types::{Round, View},
     };
-    use commonware_cryptography::{
-        Digest as _, Signer as _,
-        blake3::{Blake3, Digest as Blake3Digest},
-    };
+    use commonware_cryptography::{Digest as _, Signer as _, blake3::Digest as Blake3Digest};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_runtime::{Runner as _, Supervisor as _, telemetry::metrics::has_metric_value};
     use commonware_utils::{NZU16, non_empty_range};
     use constantinople_primitives::{

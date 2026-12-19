@@ -60,7 +60,6 @@ async fn database(context: deterministic::Context) -> TestDb {
             },
             grafted_metadata_partition: "proof-grafted-meta".into(),
             translator: TwoCap,
-            init_cache: None,
             init_buffer: NZUsize!(4096),
             init_concurrency: NZUsize!(1),
         },

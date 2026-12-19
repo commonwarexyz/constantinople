@@ -1,7 +1,8 @@
 //! Inclusion evidence the relayer attaches to the finalization reports it forwards.
 
 use commonware_consensus::types::Height;
-use commonware_cryptography::blake3::{Blake3, Digest};
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_runtime::{
     Metrics,
     telemetry::metrics::{Counter, Histogram, MetricsExt as _},

@@ -520,6 +520,7 @@ mod tests {
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_utils::non_empty_range;
     use rand::{SeedableRng, rngs::StdRng};
@@ -540,7 +541,7 @@ mod tests {
             parent: blake3::Digest::EMPTY,
             height: 42,
             timestamp: 1000,
-            state_root: StateSyncProof::initial::<blake3::Blake3>().root::<blake3::Blake3>(),
+            state_root: StateSyncProof::initial::<Blake3>().root::<Blake3>(),
             state_range: non_empty_range!(0, 1),
             transactions_root: blake3::Digest::EMPTY,
             next_epoch: None,
@@ -572,30 +573,28 @@ mod tests {
 
     #[test]
     fn block_codec_roundtrip_empty_body() {
-        let block = Block::<blake3::Digest, Identity, blake3::Blake3>::new(
+        let block = Block::<blake3::Digest, Identity, Blake3>::new(
             test_header(),
             vec![],
-            StateSyncProof::initial::<blake3::Blake3>(),
+            StateSyncProof::initial::<Blake3>(),
         );
 
         let mut buf = Vec::with_capacity(block.encode_size());
         block.write(&mut buf);
 
-        let decoded = Block::<blake3::Digest, Identity, blake3::Blake3>::decode_cfg(
-            buf,
-            &BlockCfg::default(),
-        )
-        .expect("decoding should succeed");
+        let decoded =
+            Block::<blake3::Digest, Identity, Blake3>::decode_cfg(buf, &BlockCfg::default())
+                .expect("decoding should succeed");
         assert_eq!(decoded, block);
     }
 
     #[test]
     fn block_decode_authenticates_state_sync_proof() {
-        type TestBlock = Block<blake3::Digest, Identity, blake3::Blake3>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
         let block = TestBlock::new(
             test_header(),
             Vec::new(),
-            StateSyncProof::initial::<blake3::Blake3>(),
+            StateSyncProof::initial::<Blake3>(),
         );
         assert!(block.verify_state_root());
 
@@ -621,7 +620,7 @@ mod tests {
 
     #[test]
     fn state_sync_proof_size_bound_covers_chunk_shapes() {
-        let mut proof = StateSyncProof::initial::<blake3::Blake3>();
+        let mut proof = StateSyncProof::initial::<Blake3>();
         for partial in [
             None,
             Some((1, blake3::Digest::EMPTY)),
@@ -638,14 +637,14 @@ mod tests {
 
     #[test]
     fn cloned_block_shares_body_and_preserves_deferred_wire_bytes() {
-        type TestBlock = Block<blake3::Digest, Identity, blake3::Blake3>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
         // Frame two minimum-size transactions of filler bytes that never
         // decode, so the block holds only deferred wire bytes.
         let payload_size =
             crate::Transaction::<blake3::Digest>::SIZE + crate::TransactionSignature::MIN_SIZE;
         let mut encoded = test_header().encode().to_vec();
-        StateSyncProof::initial::<blake3::Blake3>().write(&mut encoded);
+        StateSyncProof::initial::<Blake3>().write(&mut encoded);
         2usize.write(&mut encoded);
         for fill in [0xfe, 0xff] {
             payload_size.write(&mut encoded);
@@ -686,13 +685,13 @@ mod tests {
         .seal_and_sign(
             &signer,
             crate::TRANSACTION_NAMESPACE,
-            &mut blake3::Blake3::default(),
+            &mut Blake3::default(),
         )
         .unwrap();
         let block = Block::new(
             test_header(),
             vec![transaction],
-            StateSyncProof::initial::<blake3::Blake3>(),
+            StateSyncProof::initial::<Blake3>(),
         );
 
         // A clone shares the body and its decoded transactions.
@@ -707,7 +706,7 @@ mod tests {
 
     #[test]
     fn packed_block_encodes_like_a_block_built_from_values() {
-        type TestBlock = Block<blake3::Digest, Identity, blake3::Blake3>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
         // Sign transfers with different authentication path lengths.
         let transactions = [0, 1, 3]
@@ -722,7 +721,7 @@ mod tests {
                 .seal_and_sign(
                     &signer,
                     crate::TRANSACTION_NAMESPACE,
-                    &mut blake3::Blake3::default(),
+                    &mut Blake3::default(),
                 )
                 .unwrap()
             })
@@ -730,7 +729,7 @@ mod tests {
         let expected = TestBlock::new(
             test_header(),
             transactions.clone(),
-            StateSyncProof::initial::<blake3::Blake3>(),
+            StateSyncProof::initial::<Blake3>(),
         );
         let encoded = expected.encode();
 
@@ -742,7 +741,7 @@ mod tests {
         LazySignedTransaction::pack(&mut body);
         let packed = TestBlock {
             header: test_header(),
-            state_sync: StateSyncProof::initial::<blake3::Blake3>(),
+            state_sync: StateSyncProof::initial::<Blake3>(),
             body: Arc::new(body),
         };
 
@@ -752,8 +751,8 @@ mod tests {
         assert_eq!(packed.encode_size(), encoded.len());
         assert_eq!(packed, expected);
         assert_eq!(
-            packed.clone().seal(&mut blake3::Blake3::default()).seal(),
-            expected.clone().seal(&mut blake3::Blake3::default()).seal()
+            packed.clone().seal(&mut Blake3::default()).seal(),
+            expected.clone().seal(&mut Blake3::default()).seal()
         );
         let decoded = TestBlock::decode_cfg(packed.encode(), &BlockCfg::default()).unwrap();
         assert_eq!(decoded, expected);
@@ -762,14 +761,14 @@ mod tests {
 
     fn encoded_block_with_size(size: usize) -> Vec<u8> {
         let mut encoded = test_header().encode().to_vec();
-        StateSyncProof::initial::<blake3::Blake3>().write(&mut encoded);
+        StateSyncProof::initial::<Blake3>().write(&mut encoded);
         crate::fixtures::sized_block_body(size - encoded.len()).write(&mut encoded);
         encoded
     }
 
     #[test]
     fn block_codec_enforces_encoded_size_limit() {
-        type TestBlock = Block<blake3::Digest, Identity, blake3::Blake3>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
         for size in [MAXIMUM_BLOCK_SIZE - 1, MAXIMUM_BLOCK_SIZE] {
             let mut encoded = encoded_block_with_size(size);
@@ -787,10 +786,10 @@ mod tests {
 
     #[test]
     fn block_encode_size_matches_written() {
-        let block = Block::<blake3::Digest, Identity, blake3::Blake3>::new(
+        let block = Block::<blake3::Digest, Identity, Blake3>::new(
             test_header(),
             vec![],
-            StateSyncProof::initial::<blake3::Blake3>(),
+            StateSyncProof::initial::<Blake3>(),
         );
         let expected = block.encode_size();
 
@@ -811,19 +810,19 @@ mod tests {
         .seal_and_sign(
             &signer,
             crate::TRANSACTION_NAMESPACE,
-            &mut blake3::Blake3::default(),
+            &mut Blake3::default(),
         )
         .unwrap();
-        let block = Block::<blake3::Digest, Identity, blake3::Blake3>::new(
+        let block = Block::<blake3::Digest, Identity, Blake3>::new(
             test_header(),
             vec![signed],
-            StateSyncProof::initial::<blake3::Blake3>(),
+            StateSyncProof::initial::<Blake3>(),
         );
 
         let encoded = block.encode();
         let mut reader = encoded;
         let _decoded =
-            <Block<blake3::Digest, Identity, blake3::Blake3> as commonware_codec::Read>::read_cfg(
+            <Block<blake3::Digest, Identity, Blake3> as commonware_codec::Read>::read_cfg(
                 &mut reader,
                 &BlockCfg::default(),
             )

@@ -18,6 +18,7 @@ use commonware_consensus::{
     types::{Epoch, Round, TermLength, View},
 };
 use commonware_cryptography::blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::{from_hex, hex};
 use commonware_parallel::Strategy;
 use constantinople_engine::types::EngineActivity;
@@ -521,7 +522,7 @@ fn decode_batch(
         return Err(StatusCode::BAD_REQUEST);
     };
     let cfg = (RangeCfg::new(1..=max_transactions), ());
-    let transactions = Vec::<SignedTransaction<blake3::Blake3>>::decode_cfg(body.clone(), &cfg)
+    let transactions = Vec::<SignedTransaction<Blake3>>::decode_cfg(body.clone(), &cfg)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let total_bytes = transactions
         .iter()
@@ -668,7 +669,7 @@ mod tests {
             .collect()
     }
 
-    fn signed_transfer(seed: u64, nonce: u64) -> SignedTransaction<blake3::Blake3> {
+    fn signed_transfer(seed: u64, nonce: u64) -> SignedTransaction<Blake3> {
         use constantinople_primitives::Transaction;
 
         let sender = wallet(seed);
@@ -679,7 +680,7 @@ mod tests {
             core::num::NonZeroU64::new(1).expect("non-zero"),
             nonce,
         )
-        .seal_and_sign(&sender, b"relayer-test", &mut blake3::Blake3::default())
+        .seal_and_sign(&sender, b"relayer-test", &mut Blake3::default())
         .unwrap()
     }
 
@@ -936,7 +937,7 @@ mod tests {
         );
         let term_length = TermLength::new(std::num::NonZeroU32::new(3).unwrap());
         let configs = [
-            (TermLength::ONE, RoundRobin::<blake3::Blake3>::default()),
+            (TermLength::ONE, RoundRobin::<Blake3>::default()),
             (
                 term_length,
                 RoundRobin::default().with_term(

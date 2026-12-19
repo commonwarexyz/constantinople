@@ -85,7 +85,6 @@ const WITNESS_ITEMS_PER_SECTION: NonZero<u64> = NZU64!(65_536);
 const SHARD_PEER_BUFFER_SIZE: NonZero<usize> = NZUsize!(64);
 
 const DB_WRITE_BUFFER: NonZero<usize> = NZUsize!(8 * 1024 * 1024);
-const STATE_INIT_CACHE_SIZE: NonZero<usize> = NZUsize!(1 << 18);
 const STATE_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 const STATE_SYNC_RETRY: Duration = Duration::from_millis(100);
 
@@ -853,7 +852,6 @@ where
             replay_buffer: REPLAY_BUFFER,
         },
         translator: EightCap,
-        init_cache: Some(STATE_INIT_CACHE_SIZE),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(1),
         grafted_metadata_partition: format!("{partition_prefix}-state-grafted-metadata"),
@@ -892,6 +890,7 @@ mod unit_tests {
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{Digest, Digestible, Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{NZU16, non_empty_range};
@@ -912,7 +911,7 @@ mod unit_tests {
             minimum_shards: NZU16!(2),
             extra_shards: NZU16!(2),
         };
-        let parent = EngineCommitment::<blake3::Blake3, Identity>::from((
+        let parent = EngineCommitment::<Blake3, Identity>::from((
             blake3::Digest::EMPTY,
             blake3::Digest::EMPTY,
             blake3::Digest::EMPTY,
@@ -927,8 +926,8 @@ mod unit_tests {
             parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
-            state_root: constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>()
-                .root::<blake3::Blake3>(),
+            state_root: constantinople_primitives::StateSyncProof::initial::<Blake3>()
+                .root::<Blake3>(),
             state_range: non_empty_range!(0, 1),
             transactions_root: blake3::Digest::EMPTY,
             next_epoch: None,
@@ -937,20 +936,17 @@ mod unit_tests {
         let inner = Block::new(
             header,
             Vec::new(),
-            constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>(),
+            constantinople_primitives::StateSyncProof::initial::<Blake3>(),
         )
-        .seal(&mut blake3::Blake3::default());
+        .seal(&mut Blake3::default());
         let encoded = inner.encode();
-        let block: EngineBlock<blake3::Blake3, Identity> = inner.into();
+        let block: EngineBlock<Blake3, Identity> = inner.into();
 
         assert_eq!(block.encode(), encoded);
         assert_eq!(
-            EngineBlock::<blake3::Blake3, Identity>::decode_cfg(
-                encoded.clone(),
-                &BlockCfg::default(),
-            )
-            .expect("typed block encoding should decode")
-            .encode(),
+            EngineBlock::<Blake3, Identity>::decode_cfg(encoded.clone(), &BlockCfg::default(),)
+                .expect("typed block encoding should decode")
+                .encode(),
             encoded,
         );
     }
@@ -975,14 +971,14 @@ mod unit_tests {
                 leader: PrivateKey::from_seed(13).public_key(),
                 parent: (
                     View::new(u64::MAX),
-                    EngineCommitment::<blake3::Blake3, Identity>::default(),
+                    EngineCommitment::<Blake3, Identity>::default(),
                 ),
             },
             parent: blake3::Digest::EMPTY,
             height: u64::MAX,
             timestamp: u64::MAX,
-            state_root: constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>()
-                .root::<blake3::Blake3>(),
+            state_root: constantinople_primitives::StateSyncProof::initial::<Blake3>()
+                .root::<Blake3>(),
             state_range: non_empty_range!(u64::MAX - 1, u64::MAX),
             transactions_root: blake3::Digest::EMPTY,
             next_epoch: Some(constantinople_primitives::epoch::Checkpoint {
@@ -992,23 +988,19 @@ mod unit_tests {
             }),
             transactions_range: non_empty_range!(u64::MAX - 1, u64::MAX),
         };
-        let block: EngineBlock<blake3::Blake3, Identity> = Block::new(
+        let block: EngineBlock<Blake3, Identity> = Block::new(
             header,
             vec![transaction; transaction_count],
-            constantinople_primitives::StateSyncProof::initial::<blake3::Blake3>(),
+            constantinople_primitives::StateSyncProof::initial::<Blake3>(),
         )
-        .seal(&mut blake3::Blake3::default())
+        .seal(&mut Blake3::default())
         .into();
         assert!(block.encode_size() <= MAXIMUM_BLOCK_SIZE);
 
         // The budget reserves framing for minimum-size transactions, so the slack a maximum
         // proposal leaves grows with the block size.
         assert!(MAXIMUM_BLOCK_SIZE - block.encode_size() < MAXIMUM_BLOCK_SIZE / 4096);
-        type TestShard = Shard<
-            EngineBlock<blake3::Blake3, Identity>,
-            ReedSolomon<blake3::Blake3>,
-            blake3::Blake3,
-        >;
+        type TestShard = Shard<EngineBlock<Blake3, Identity>, ReedSolomon<Blake3>, Blake3>;
         for validators in [4, 7, 50] {
             let coding_config = coding_config_for_participants(validators);
             let shards = usize::from(coding_config.minimum_shards.get());

@@ -1,4 +1,4 @@
-# Commonware exposes mailloc and its runtime metrics at the WIP stability level.
+# Match the Commonware stability level used by the deployment image.
 [build]
 rustflags = ["--cfg", "commonware_stability_WIP"]
 rustdocflags = ["--cfg", "commonware_stability_WIP"]

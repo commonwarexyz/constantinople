@@ -1,6 +1,6 @@
 //! Ring-pattern transaction signing and batch sizing.
 
-use commonware_cryptography::Blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Strategy;
 use constantinople_primitives::{
     SignedTransaction, TRANSACTION_NAMESPACE, Transaction, TransactionPublicKey, Wallet,

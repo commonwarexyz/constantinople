@@ -90,10 +90,8 @@ mod tests {
     use commonware_consensus::simplex::marshal::coding::types::{
         Shard, coding_config_for_participants,
     };
-    use commonware_cryptography::{
-        Digest as _, Signer as _,
-        blake3::{self, Blake3},
-    };
+    use commonware_cryptography::{Digest as _, Signer as _, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_macros::test_traced;
     use commonware_p2p::{
         Manager as _, Receiver as _, Recipients, Sender as _,
