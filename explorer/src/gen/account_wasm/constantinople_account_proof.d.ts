@@ -8,11 +8,12 @@ export class SigningWallet {
     free(): void;
     [Symbol.dispose](): void;
     commitment(position: bigint): Uint8Array;
+    label(): Uint8Array;
     constructor(seed: Uint8Array, generation: bigint);
     public_key(): Uint8Array;
+    recovery_key(): Uint8Array;
     reset(): Uint8Array;
-    root(): Uint8Array;
-    sign(position: bigint, recipient: Uint8Array, amount: bigint, nonce: bigint): Uint8Array;
+    sign(position: bigint, recipient: Uint8Array, amount: bigint): Uint8Array;
 }
 
 export function authenticated_header(bytes: Uint8Array, digest: Uint8Array): any;
@@ -31,7 +32,7 @@ export function verify_current_account_lookup(proof: Uint8Array, root: Uint8Arra
 
 export function verify_finalization(checkpoint: Uint8Array, bytes: Uint8Array): any;
 
-export function verify_transaction(bytes: Uint8Array): Uint8Array;
+export function verify_transaction(bytes: Uint8Array): any;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -43,14 +44,15 @@ export interface InitOutput {
     readonly certificate_epoch: (a: number, b: number) => [bigint, number, number];
     readonly checkpoint_epoch: (a: number, b: number) => [bigint, number, number];
     readonly signingwallet_commitment: (a: number, b: bigint) => [number, number, number, number];
+    readonly signingwallet_label: (a: number) => [number, number];
     readonly signingwallet_new: (a: number, b: number, c: bigint) => [number, number, number];
     readonly signingwallet_public_key: (a: number) => [number, number];
+    readonly signingwallet_recovery_key: (a: number) => [number, number];
     readonly signingwallet_reset: (a: number) => [number, number, number, number];
-    readonly signingwallet_root: (a: number) => [number, number];
-    readonly signingwallet_sign: (a: number, b: bigint, c: number, d: number, e: bigint, f: bigint) => [number, number, number, number];
+    readonly signingwallet_sign: (a: number, b: bigint, c: number, d: number, e: bigint) => [number, number, number, number];
     readonly verify_current_account_lookup: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number, i: number) => [number, number, number];
     readonly verify_finalization: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly verify_transaction: (a: number, b: number) => [number, number, number, number];
+    readonly verify_transaction: (a: number, b: number) => [number, number, number];
     readonly rust_zstd_wasm_shim_calloc: (a: number, b: number) => number;
     readonly rust_zstd_wasm_shim_free: (a: number) => void;
     readonly rust_zstd_wasm_shim_malloc: (a: number) => number;

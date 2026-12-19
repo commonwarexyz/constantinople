@@ -1,68 +1,78 @@
 # `constantinople-primitives`
 
-Core types for the `constantinople` blockchain.
+## Account state
 
-Accounts encode a balance, nonce base, nonce bitmap, and transaction count as
-four big-endian `u64` values. The count starts at zero and advances
-once for every accepted transaction involving the account, including self-transfers.
+An account stores its balance, the length of its authenticated history and its
+wallet's signing state. Integers are big-endian.
 
-`TransactionHistoryEntry<D>` encodes a sealed message digest followed by the
-sender and recipient's zero-based history indices, each a big-endian `u64`.
-For BLAKE3 the value is 48 bytes. A self-transfer carries the same index in
-both fields. The account count authenticates the length of its history.
-The indexed entries bind its successive transactions to that length.
+```text
+offset    bytes   field
+  0          8    balance
+  8          8    transaction count
+ 16          8    generation
+ 24         16    WOTS+C label
+ 40         16    recovery public key
+ 56        160    eight slots, each a 4-byte step and a 16-byte public key
+216               end
+```
+
+Each accepted transaction increments the count once per distinct participant.
+`TransactionHistoryEntry<D>` stores the message digest and both zero-based
+history indices as `u64` values. A self-transfer or reset uses the same index
+twice. With BLAKE3, an entry takes 48 bytes.
 
 ## Wallet authorization
 
-The 32-byte address is the first BLAKE3 root. Each generation commits to a
-tree of up to eight independent payment keys and one maintenance key.
+A wallet's permanent 32-byte address commits to its initial label, recovery
+key and the digest of its eight ordered payment keys. Each slot has its own
+chain of one-time keys. A payment at step `s` in slot `i` signs the successor
+key for step `s + 1` in that slot.
 
 ```text
-root 0                                      root 1
-  +-- slot 0   key 0 --> key 8 --> key 16     +-- slot 0   key 0 --> ...
-  +-- slot 1   key 1 --> key 9                +-- slot 1   key 1 --> ...
-  |           ...                             |           ...
-  +-- reset --------------------------------> +-- reset
+position = 8 * step + slot
+
+                 slot 0    slot 1    slot 2
+initial             P0        P1        P2
+pay with P2         P0        P1       P10
+pay with P0         P8        P1       P10
+pay with P8        P16        P1       P10
 ```
 
-Every payment commits to the next key in its slot. The first payment opens
-the initial key against the generation root. Later payments open against the
-slot commitment in account state. A separate WOTS+C maintenance signature
-replaces the entire generation. A reset is a zero-value self transaction
-with nonce zero. It counts once in history and preserves the payment nonce
-and balance. Transactions signed under the retired generation cannot settle.
+All eight initial payments can be signed before any settle. Each carries
+the initial array with the recovery key in place of its own public key.
+The verifier restores that key from the signed message and checks the
+address. The first accepted payment installs the array. A later opening
+must match the installed key and advances only its own slot.
 
-The first payment authenticates a 16-byte label shared by all slots in its
-generation. Each later payment proves that it used the current public key at
-that label and position. The account stores the label once. A reset clears it
-along with every slot. In generation zero, the address supplies the root.
+Settlement checks the generation, label, step and current key. A replay
+cannot advance an already spent position. At step `4294967295` the slot
+is exhausted. Other slots remain usable.
+
+The recovery key signs one deterministic reset per generation at counter
+`u64::MAX`. The reset increments the generation, installs a fresh label,
+recovery key and eight payment keys, and leaves the balance and address
+unchanged. In generation zero it also supplies the initial payment digest
+so recovery works even before the first payment. A reset retires every
+outstanding payment in that generation. The last generation cannot reset.
+
+## Transaction encoding
+
+The sender is the scheme byte `03` followed by the permanent address.
+WOTS+C W256 signs the BLAKE3 digest of the entire message under
+`constantinople-tx/v3`. The payment position is the signature counter.
+A reset has an implicit zero amount and names its sender as the recipient.
 
 ```text
-account (280 bytes)
-  balance, nonce base, nonce bitmap, history count   4 x 8
-  generation, root, label                          8 + 32 + 16
-  eight slots, each with a step and public key      8 x (8 + 16)
+common    sender 33 | generation 8 | reset flag 1 | label 16 | current key 16
+payment   position 8 | successor 16 | [opening 128] | recipient 32 | amount 8
+reset     new label 16 | recovery key 16 | payment keys 128 | [payment digest 32]
+
+                                    message   signature   signed   in block
+generation 0, first use of a slot       266         272      538        540
+all other payments                      138         272      410        412
+generation 0 reset                      266         272      538        540
+later reset                             234         272      506        508
 ```
 
-The 161-byte transaction body is signed under the transfer namespace with
-WOTS+C over its BLAKE3 digest. The maintenance position is `u64::MAX`.
-
-```text
-sender  recipient  amount  nonce  generation  position  current  next
-33      32         8       8      8           8         32       32    bytes
-```
-
-The sender includes the scheme byte `02`. Each payment names its successor
-as a label and a 16-byte WOTS+C public key. On first use, `current` is the
-generation root. It then holds the previous payment's `next` for this slot.
-A reset names two roots and carries the maintenance label with its signature.
-
-```text
-                         body   label   W256 signature   path    signed   in block
-first use, eight slots    161       0              272    129       562        564
-later payment             161       0              272      1       434        436
-reset                     161      16              272     33       482        484
-```
-
-The path length takes one byte. Each sibling is a 32-byte BLAKE3 digest.
-The block adds a two-byte length prefix to each signed transaction.
+The flag, generation and position determine the length. The block adds
+a two-byte length prefix to each signed transaction.

@@ -21,19 +21,20 @@ pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>
         encoded.resize(encoded.len() + len, 0xff);
         LazySignedTransaction::decode(encoded).expect("valid lazy transaction frame")
     };
-    let minimum = Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE;
+    let minimum = Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE;
     let transaction = filler(minimum);
     let frame = transaction.encode_size();
     let count = (size - (size / frame).encode_size()) / frame;
     let mut body = vec![transaction; count];
 
-    // Distribute the remainder without exceeding any one signature's path bound.
+    // Keep each lazy payload within the signed transaction size bounds.
     let mut tail = size - count.encode_size() - count * frame;
     for item in &mut body {
         if tail == 0 {
             break;
         }
-        let extra = tail.min(TransactionSignature::MAX_SIZE - TransactionSignature::MIN_SIZE);
+        let extra = tail
+            .min(Transaction::<blake3::Digest>::MAX_SIZE - Transaction::<blake3::Digest>::MIN_SIZE);
         *item = filler(minimum + extra);
         tail -= extra;
     }
@@ -42,26 +43,29 @@ pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>
 }
 
 /// Synthetic consecutive slot commitments for settlement without a signature check.
-pub const fn key_use(position: u64) -> crate::KeyUse {
-    // Keep one label as the slot advances to distinct public keys.
-    const fn head(step: u64) -> [u8; 32] {
-        let mut bytes = [0; 32];
-        bytes[31] = (step % 255 + 1) as u8;
+pub fn key_use(position: u64) -> crate::KeyUse {
+    fn head(step: u64) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&step.to_be_bytes());
         bytes
     }
     let step = position / crate::SLOT_COUNT as u64;
     crate::KeyUse {
         generation: 0,
         position,
+        label: [0; 16],
         current: head(step),
-        next: head(step + 1),
+        update: crate::auth::Update::Payment {
+            next: head(step + 1),
+            opening: (step == 0).then(|| std::sync::Arc::new([head(0); crate::SLOT_COUNT])),
+        },
     }
 }
 
-/// A small test tree with eight signing slots.
+/// A test wallet with eight signing slots.
 pub fn wallet(seed: u64) -> Wallet {
     let secret = Blake3::hash(&[b"constantinople/test/wallet", &seed.to_be_bytes()]);
-    Wallet::new(secret.0, 3).unwrap()
+    Wallet::new(secret.0)
 }
 
 pub fn vote_seed(name: &Identity) -> VoteSeed {

@@ -98,9 +98,9 @@ of any validator was 12.83 GB.
 - Each of 180 streams used its own ring of 1,550 wallets. A batch held one transfer per wallet
   plus up to 10% more. The stream waited for its result before sending another batch and kept
   two signed batches ready. Each payment advanced one signing slot. The measured windows
-  covered steady payments on already opened slots. Including block framing, the first
-  payment in a slot takes 564 bytes and subsequent payments take 436 bytes. See
-  [wallet authorization](crates/primitives/README.md#wallet-authorization).
+  covered steady payments on already opened slots. The measured build used 564 bytes
+  for an opening and 436 for a subsequent payment, including framing. See
+  [transaction encoding](crates/primitives/README.md#transaction-encoding) for current sizes.
 - Virginia and Oregon each hosted 25 voting `c8a.16xlarge` instances. A separate Virginia
   `c8a.16xlarge` relayed transactions from a `c8a.24xlarge` load generator. The test excluded
   the indexer, Store and explorer. The client used 88 signing threads and jitter seed 74123.

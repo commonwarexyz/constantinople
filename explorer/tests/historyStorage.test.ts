@@ -3,7 +3,6 @@ import test from 'node:test';
 import type { VerifiedTransactionBundle } from '../src/proofBundle.ts';
 import { readStoredHistory } from '../src/historyStorage.ts';
 import { submittedTransactionHistoryKey } from '../src/historyKey.ts';
-import { emptyNonceState, nextAvailableNonce, reserveNonces } from '../src/nonce.ts';
 import {
     WAITING_FINALIZATION_CERTIFICATE,
     WAITING_FINALIZATION_PROOF,
@@ -19,7 +18,7 @@ const key = submittedTransactionHistoryKey({ indexerUrl: 'http://indexer', simpl
 const legacy = (committee = material, wallet = account) => `constantinople.submitted-transactions.v3:http%3A%2F%2Fsql:http%3A%2F%2Fqmdb:http%3A%2F%2Fstore:http%3A%2F%2Frelayer:${committee}:${wallet}`;
 const pending: SubmittedTransaction = {
     reconciliationVersion: 2, sender: account, digest: 'cc'.repeat(32), to: 'dd'.repeat(32),
-    value: '1', nonce: '0', submittedAt: 1, reportedInMs: null, reportedHeight: null, finalizationObservedInMs: null,
+    value: '1', generation: '0', position: '0', submittedAt: 1, reportedInMs: null, reportedHeight: null, finalizationObservedInMs: null,
     proofObservedInMs: null, status: 'reconciling', detail: 'delivery uncertain',
     finalizedHeight: null, certificate: WAITING_FINALIZATION_CERTIFICATE, proof: WAITING_FINALIZATION_PROOF,
 };
@@ -29,7 +28,7 @@ const verified: VerifiedTransactionBundle = {
     blockDigest: new Uint8Array(32),
     transaction: {
         digest: pending.digest, sender: pending.sender, recipient: pending.to,
-        value: 1n, nonce: 0n, location: 120n, index: 0,
+        value: 1n, generation: 0n, position: 0n, location: 120n, index: 0,
     },
     target: {
         epoch: 0n, superRoot: '00'.repeat(32), height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: new Uint8Array(32),
@@ -50,11 +49,10 @@ function memoryStorage(entries: [string, string][]): Storage {
     };
 }
 
-test('single-indexer upgrade keeps ambiguous nonce reservations from the same chain', () => {
+test('single-indexer upgrade keeps ambiguous submissions from the same chain', () => {
     const storage = memoryStorage([[legacy(), JSON.stringify([pending])]]);
     const history = readStoredHistory(key, storage);
-    const reserved = reserveNonces(emptyNonceState(), history.filter((tx) => tx.status !== 'rejected').map((tx) => BigInt(tx.nonce)));
-    assert.equal(nextAvailableNonce(reserved), 1n);
+    assert.equal(history[0]?.position, '0');
     assert.equal(storage.getItem(key), JSON.stringify(history));
     assert.equal(readStoredHistory(key, storage).length, 1);
 });
@@ -79,7 +77,7 @@ test('migration failure cannot report history as safely loaded', () => {
     assert.throws(() => readStoredHistory(key, storage), /storage blocked/);
 });
 
-test('duplicate legacy histories retain a nonce reservation regardless of cached status', () => {
+test('duplicate legacy histories keep a single submission regardless of cached status', () => {
     const second = legacy().replace('http%3A%2F%2Fsql', 'http%3A%2F%2Fother-sql');
     const storage = memoryStorage([
         [legacy(), JSON.stringify([pending])],
@@ -90,12 +88,12 @@ test('duplicate legacy histories retain a nonce reservation regardless of cached
     assert.equal(history[0]!.status, 'reconciling');
 });
 
-test('current stored finalized and rejected rows reserve nonces and require fresh proof', () => {
+test('current stored finalized and rejected rows keep their positions and require fresh proof', () => {
     const stored = ['finalized', 'rejected', 'dropped'].map((status, index) => ({
         ...pending,
         status,
         digest: String(index + 1).repeat(64),
-        nonce: String(index),
+        position: String(index),
         finalizedHeight: 19,
         finalizationObservedInMs: 10,
         proofObservedInMs: 20,
@@ -114,8 +112,7 @@ test('current stored finalized and rejected rows reserve nonces and require fres
         assert.equal(transaction.proofObservedInMs, 20);
         assert.equal(shouldReconcileTransaction(transaction, account), true);
     }
-    const reserved = reserveNonces(emptyNonceState(), history.map((transaction) => BigInt(transaction.nonce)));
-    assert.equal(nextAvailableNonce(reserved), 3n);
+    assert.deepEqual(history.map((tx) => tx.position), ['0', '1', '2']);
 });
 
 test('legacy verified rows are downgraded before the migrated history is persisted', () => {
@@ -138,7 +135,7 @@ test('legacy verified rows are downgraded before the migrated history is persist
 test('storage reads do not downgrade fresh in-memory verification during another submission', () => {
     const live = markTransactionFinalized(verified, 20, [pending]);
     const storage = memoryStorage([[key, JSON.stringify(live)]]);
-    const next = { ...pending, digest: 'ee'.repeat(32), nonce: '1' };
+    const next = { ...pending, digest: 'ee'.repeat(32), position: '1' };
 
     storage.setItem(key, JSON.stringify(prependTransaction(next, readStoredHistory(key, storage))));
     const updatedLive = prependTransaction(next, live);
@@ -176,7 +173,7 @@ test('wallet observation timing survives repeated storage reloads and proof veri
 });
 
 test('a verified digest cannot finalize forged siblings restored from current history', () => {
-    const forged = { ...pending, value: '999', nonce: '1', status: 'finalized' };
+    const forged = { ...pending, value: '999', position: '1', status: 'finalized' };
     const storage = memoryStorage([[key, JSON.stringify([forged, pending])]]);
     const restored = readStoredHistory(key, storage);
     assert.equal(restored.length, 2);
@@ -191,7 +188,6 @@ test('a verified digest cannot finalize forged siblings restored from current hi
     assert.equal(rejectedEvidence.finalizedHeight, null);
     assert.equal(rejectedEvidence.finalizationObservedInMs, null);
     assert.equal(rejectedEvidence.proofObservedInMs, null);
-    assert.equal(rejectedEvidence.nonce, '1');
-    const reserved = reserveNonces(emptyNonceState(), [rejectedEvidence, finalized].map((tx) => BigInt(tx.nonce)));
-    assert.equal(nextAvailableNonce(reserved), 2n);
+    assert.equal(rejectedEvidence.position, '1');
+    assert.equal(finalized.position, '0');
 });

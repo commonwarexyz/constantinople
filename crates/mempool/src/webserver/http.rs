@@ -18,7 +18,7 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use constantinople_primitives::{
-    Account, Nonce, SignedTransaction, TransactionPublicKey, TransactionSignature,
+    Account, SLOT_COUNT, SignedTransaction, TransactionPublicKey, TransactionSignature,
     VerifiedTransaction, verify_transactions,
 };
 use std::{
@@ -126,8 +126,8 @@ const fn max_request_bytes(max_batch_bytes: usize) -> usize {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    constantinople_primitives::Transaction::<commonware_cryptography::blake3::Digest>::SIZE
-        + TransactionSignature::MIN_SIZE
+    constantinople_primitives::Transaction::<commonware_cryptography::blake3::Digest>::MIN_SIZE
+        + TransactionSignature::SIZE
 }
 
 fn max_transaction_count(body_len: usize) -> Option<usize> {
@@ -432,29 +432,16 @@ pub async fn fetch_account(
 #[derive(serde::Serialize)]
 struct AccountResponse {
     balance: u64,
-    nonce: NonceResponse,
-}
-
-#[derive(serde::Serialize)]
-struct NonceResponse {
-    base: u64,
-    bitmap: u64,
+    generation: u64,
+    steps: [u32; SLOT_COUNT],
 }
 
 impl From<Account> for AccountResponse {
     fn from(account: Account) -> Self {
         Self {
             balance: account.balance,
-            nonce: NonceResponse::from(account.nonce),
-        }
-    }
-}
-
-impl From<Nonce> for NonceResponse {
-    fn from(nonce: Nonce) -> Self {
-        Self {
-            base: nonce.base,
-            bitmap: nonce.bitmap,
+            generation: account.signing.generation,
+            steps: account.signing.slots.map(|head| head.step),
         }
     }
 }
@@ -529,7 +516,6 @@ mod tests {
             signer.public_key(),
             recipient,
             NonZeroU64::new(1).expect("non-zero"),
-            0,
         )
         .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut Blake3::default())
         .unwrap();

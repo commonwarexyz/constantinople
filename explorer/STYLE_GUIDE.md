@@ -69,7 +69,7 @@ Identifiers keep their authored case and are never transformed by styling.
 | Section heading | A label with a 1px rule below (0.5ch padding and margin) | Page title rows, transaction subheads (`h3`), submitted transactions (`h3`) |
 | Value | `--text-md`, text color | Grid values and row data |
 | Statistic | `--text-lg`, one line with ellipsis | Homepage statistics |
-| Metadata | `--text-md`, dim | Row secondary lines, clock times, inline from/to/value/nonce labels |
+| Metadata | `--text-md`, dim | Row secondary lines, clock times, inline from/to/value/slot labels |
 | Hint | `--text-sm`, dim | Keyboard shortcuts and field hints; field placeholders at ≤760px |
 | Status | `--text-sm`, dim | Search progress, page loading, not-found message, and page errors |
 
@@ -116,7 +116,7 @@ page. Opening a page or the wallet closes the menu.
 **Datum grid.** Cells separated by 1px border-colored gaps inside a 1px border, `--pad-cell`
 padding, a label above a value. Homepage statistics use 5 equal columns, then 2 at ≤760px (an odd last
 cell spans the row) and 1 at ≤360px. The wallet shows a full, copyable address above its two-column grid.
-Balance and local nonce come first. Certificate and account proof follow once verified.
+Balance and ready slots come first. Certificate and account proof follow once verified.
 The wallet cells stack at ≤760px. Account, block, and transaction summaries show the data row first, with certificates
 and inclusion proofs grouped in a second row; the wallet's full-width evidence row is the same
 two-cell group. Each row has equal-width
@@ -124,7 +124,7 @@ cells. The account's three proof cells stack when the summary is narrower than 6
 stack below 44ch and in the wallet at ≤760px. Grouping stays the same while evidence loads.
 
 A cell may carry one secondary line: a label-sized dim line that never wraps, such as the
-wallet balance's `nonce <n> / <n> txs`. The line keeps its height while empty, so the grid does
+wallet balance's `generation <n> / <n> txs`. The line keeps its height while empty, so the grid does
 not move when the value it describes arrives.
 
 **Certified age.** Every CERTIFICATE cell shows height, epoch, view and age together,
@@ -150,7 +150,7 @@ Below 24ch, summary values use `--text-sm` to keep shortened hashes on one line.
 
 **Transaction rows.** One row design everywhere: a primary line (the accent digest link, dim
 from/to labels, address links; the page's own address is a plain copy target) and a dim metadata
-line (value, nonce, then account index and location on account pages). The wallet's submitted
+line (value, generation, slot and step, then account index and location on account pages). The wallet's submitted
 transactions use the same rows under SUBMITTED TRANSACTIONS. Keep `view account` and
 `clear settled` with that heading. Show the latter only when a row can be removed safely.
 The metadata line adds the local submission clock time and ends with a right-aligned
@@ -174,10 +174,10 @@ wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
   code only during creation. Keep it selectable and wrap the entire code on narrow screens.
 - **Open wallet.** Put `lock` and `refresh` in accent text beside the filled `close` button.
   The `address` label and full address form one copy target. Wrap the address on phones.
-  Label LOCAL NONCE as the next payment. Keep signing mechanics out of the balance grid.
+  Show the count of ready slots beside the balance.
 - **Balance.** Use a dim dash while loading. A missing update on first lookup shows the
   demo default with `new account · demo balance` and no proof styling. Keep any verified
-  balance during refresh. Show the proven nonce and transaction count below it, or a spinner
+  balance during refresh. Show the proven generation and transaction count below it, or a spinner
   and `updating` while a verified transfer is newer. Use the account page’s CERTIFICATE and
   ACCOUNT PROOF cells, including certified age, only after verifying the update.
 - **Signing slots.** Keep slots 0 through 7 in a single row between the balance and transfer form.
@@ -188,7 +188,7 @@ wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
   Show input errors beneath the form until the user edits it. At a verified zero balance,
   replace the form with instructions for receiving funds and refreshing the balance.
   Offer to resend saved pending payments without signing again. Label maintenance transactions
-  as wallet key resets wherever a payment would show its amount and nonce.
+  as wallet key resets wherever a payment would show its amount and signing position.
 
 **Header search.** A single field and accent search button sit between the title and wallet
 actions. The field has an accessible address-or-transaction-hash label. Progress or an error

@@ -1325,10 +1325,9 @@ fn account_rows<D: Digest>(
                 .try_into()
                 .expect("account key has fixed width"),
             balance: account_u64(&account, 0),
-            nonce_base: account_u64(&account, 8),
-            nonce_bitmap: account_u64(&account, 16),
+            generation: account_u64(&account, 16),
             qmdb_location: location,
-            tx_count: account_u64(&account, 24),
+            tx_count: account_u64(&account, 8),
             write_height,
         }));
     }
@@ -2802,12 +2801,7 @@ mod tests {
                 state_fixtures(vec![vec![(key, Some(Account::default()))]]).remove(0);
             let signer = wallet(7);
             let public_key = signer.public_key();
-            let transaction = constantinople_primitives::Transaction::new(
-                public_key.clone(),
-                public_key,
-                std::num::NonZeroU64::MIN,
-                0,
-            )
+            let transaction = constantinople_primitives::Transaction::new(public_key.clone(), public_key, std::num::NonZeroU64::MIN)
             .seal_and_sign(&signer, b"metadata-proof-test", &mut Blake3::default())
             .unwrap();
             let transaction_operations = encode_operations(&[
@@ -2891,17 +2885,15 @@ mod tests {
     #[test]
     fn account_metadata_preserves_counts_and_records_floor_copy_height() {
         use crate::sql_schema::ACCOUNT_META_TABLE;
-        use constantinople_primitives::Nonce;
         use exoware_sql::CellValue;
 
         let key = AccountKey::from_public_key(&wallet(7).public_key());
         let account = Account {
-            signing: Default::default(),
-            balance: 91,
-            nonce: Nonce {
-                base: 13,
-                bitmap: 17,
+            signing: constantinople_primitives::SigningState {
+                generation: 13,
+                ..Default::default()
             },
+            balance: 91,
             tx_count: 29,
         };
         let states = state_fixtures(vec![vec![(key, Some(account))], Vec::new()]);
@@ -2935,14 +2927,7 @@ mod tests {
             assert!(
                 matches!(row.values.first(), Some(CellValue::FixedSizeBinary(value)) if value.as_slice() == key.as_ref())
             );
-            for (position, expected) in [
-                (1, 91),
-                (2, 13),
-                (3, 17),
-                (4, last_write),
-                (5, 29),
-                (6, height),
-            ] {
+            for (position, expected) in [(1, 91), (2, 13), (3, last_write), (4, 29), (5, height)] {
                 assert!(
                     matches!(row.values.get(position), Some(CellValue::UInt64(value)) if *value == expected)
                 );
@@ -2962,14 +2947,13 @@ mod tests {
             let native_state = empty_states(1).remove(0);
             let signer = wallet(7);
             let key = signer.public_key();
-            let transaction =
-                Transaction::<Blake3Digest>::new(key.clone(), key, NonZeroU64::MIN, 0)
-                    .seal_and_sign(
-                        &signer,
-                        constantinople_primitives::TRANSACTION_NAMESPACE,
-                        &mut Blake3::default(),
-                    )
-                    .unwrap();
+            let transaction = Transaction::<Blake3Digest>::new(key.clone(), key, NonZeroU64::MIN)
+                .seal_and_sign(
+                    &signer,
+                    constantinople_primitives::TRANSACTION_NAMESPACE,
+                    &mut Blake3::default(),
+                )
+                .unwrap();
             let digest = *transaction.message_digest();
             let append = || {
                 TransactionOperation::<Blake3>::Append(TransactionHistoryEntry {
@@ -3077,7 +3061,7 @@ mod tests {
     #[test]
     #[ignore = "builds and uploads a deployment-sized block"]
     fn large_block_data_uploads_with_bounded_requests() {
-        use constantinople_primitives::{Nonce, Transaction};
+        use constantinople_primitives::Transaction;
         use std::num::NonZeroU64;
 
         commonware_runtime::tokio::Runner::default().start(|context| async move {
@@ -3101,7 +3085,6 @@ mod tests {
                     sender_key.clone(),
                     receiver_key.clone(),
                     NonZeroU64::new(1).unwrap(),
-                    0,
                 )
                 .seal_and_sign(&sender, b"request-size-test", &mut Blake3::default())
                 .unwrap();
@@ -3109,15 +3092,11 @@ mod tests {
                     break;
                 }
                 body_bytes += transaction.encode_size();
-                for (key, balance, nonce) in [(&sender_key, 99, 1), (&receiver_key, 101, 0)] {
+                for (key, balance) in [(&sender_key, 99), (&receiver_key, 101)] {
                     let account = Account {
                         signing: Default::default(),
                         balance,
                         tx_count: 1,
-                        nonce: Nonce {
-                            base: nonce,
-                            bitmap: 0,
-                        },
                     };
                     state_writes.push((AccountKey::from_public_key(key), Some(account)));
                 }
@@ -3188,7 +3167,7 @@ mod tests {
 
     #[test]
     fn queued_uploads_publish_certified_roots_and_transaction_locations() {
-        use constantinople_primitives::{Nonce, Transaction};
+        use constantinople_primitives::Transaction;
         use std::num::NonZeroU64;
 
         commonware_runtime::tokio::Runner::default().start(|context| async move {
@@ -3215,8 +3194,8 @@ mod tests {
 
             let signer = wallet(7);
             let key = signer.public_key();
-            let transaction = |nonce| {
-                Transaction::<Blake3Digest>::new(key.clone(), key.clone(), NonZeroU64::MIN, nonce)
+            let transaction = || {
+                Transaction::<Blake3Digest>::new(key.clone(), key.clone(), NonZeroU64::MIN)
                     .seal_and_sign(
                         &signer,
                         constantinople_primitives::TRANSACTION_NAMESPACE,
@@ -3224,13 +3203,12 @@ mod tests {
                     )
                     .unwrap()
             };
-            let first_transaction = transaction(0);
-            let second_transaction = transaction(1);
+            let first_transaction = transaction();
+            let second_transaction = transaction();
             let account = |balance, tx_count| Account {
                 signing: Default::default(),
                 balance,
                 tx_count,
-                nonce: Nonce::default(),
             };
             let account_key = AccountKey::from_public_key(&key);
             let mut states = state_fixtures(vec![

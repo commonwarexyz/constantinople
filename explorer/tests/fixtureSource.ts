@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { ACCOUNT_VALUE_BYTES } from '../src/qmdb.ts';
 
 type FixtureName = 'proofBundle' | 'transactionActivityProof' | 'blockFeed';
 type RecordValue = Record<string, unknown>;
@@ -25,7 +26,7 @@ export function nativeProofFixtureIssue(value: unknown): string | undefined {
         if (bundle.account !== null) {
             const account = record(bundle.account);
             if (!account || !decimal(account.writeHeight)) return `${name} lacks account writeHeight`;
-            if (typeof account.encodedOperation !== 'string') return `${name} lacks a current account update operation`;
+            if (typeof account.encodedOperation !== 'string' || account.encodedOperation.length !== 2 * (1 + 32 + ACCOUNT_VALUE_BYTES)) return `${name} lacks a current account update operation`;
         }
         for (const value of bundle.transactions) {
             const row = record(value);
@@ -64,11 +65,11 @@ export async function readFixture<T>(name: FixtureName): Promise<T> {
             : name === 'transactionActivityProof' ? nativeActivityFixtureIssue(value)
                 : ['afterZero', 'bootstrap', 'resumed', 'first', 'emptyFirst', 'conflictingFirst']
                     .find((key) => !record(record(value)?.[key]));
-        if (issue) throw new Error(`EXPLORER_FIXTURE_DIR ${name}.json is not a native account32/history48 fixture: ${issue}`);
+        if (issue) throw new Error(`EXPLORER_FIXTURE_DIR ${name}.json is not a native account and transaction history fixture: ${issue}`);
     }
     return value as T;
 }
 
 export function nativeFixtureSkip(issue: string | undefined): string | false {
-    return issue === undefined ? false : `Native account32/history48 fixture required: ${issue}. Set EXPLORER_FIXTURE_DIR to freshly exported fixtures.`;
+    return issue === undefined ? false : `Native account and transaction history fixture required: ${issue}. Set EXPLORER_FIXTURE_DIR to freshly exported fixtures.`;
 }

@@ -23,8 +23,8 @@ pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
         .checked_sub(maximum_header_size())?
         .checked_sub(StateSyncProof::<blake3::Digest>::max_encode_size())?;
 
-    // Counting minimum-size transactions reserves enough two-byte prefixes for any signature mix.
-    let minimum_transaction = Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE;
+    // The shortest payment needs the most two-byte prefixes per block.
+    let minimum_transaction = Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE;
     let max_transaction_count = body_bytes / minimum_transaction;
     let framing = max_transaction_count.encode_size()
         + max_transaction_count * minimum_transaction.encode_size();
@@ -85,27 +85,25 @@ mod tests {
         }
     }
 
-    fn signature_size_extremes() -> [SignedTransaction<Blake3>; 2] {
-        let wallet = crate::Wallet::new([1; 32], 0).unwrap();
+    fn transaction_size_extremes() -> [SignedTransaction<Blake3>; 2] {
+        let wallet = crate::Wallet::new([1; 32]);
         let minimum = wallet
             .sign_reserved(
                 crate::SLOT_COUNT as u64,
                 crate::AccountKey::from([1; 32]),
                 NonZeroU64::MIN,
-                1,
             )
             .unwrap();
-        let maximum = crate::Wallet::new([7; 32], 3)
-            .unwrap()
-            .sign_reserved(0, crate::AccountKey::from([1; 32]), NonZeroU64::MIN, 0)
+        let maximum = crate::Wallet::new([7; 32])
+            .sign_reserved(0, crate::AccountKey::from([1; 32]), NonZeroU64::MIN)
             .unwrap();
         assert_eq!(
             minimum.encode_size(),
-            Transaction::<blake3::Digest>::SIZE + TransactionSignature::MIN_SIZE
+            Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE
         );
         assert_eq!(
             maximum.encode_size(),
-            Transaction::<blake3::Digest>::SIZE + TransactionSignature::MAX_SIZE
+            Transaction::<blake3::Digest>::MAX_SIZE + TransactionSignature::SIZE
         );
         [minimum, maximum]
     }
@@ -131,7 +129,7 @@ mod tests {
 
     #[test]
     fn selection_budget_fits_encoded_blocks() {
-        let transactions = signature_size_extremes();
+        let transactions = transaction_size_extremes();
         let minimum_size = transactions[0].encode_size();
         let maximum_size = transactions[1].encode_size();
         assert_eq!(minimum_size.encode_size(), 2);

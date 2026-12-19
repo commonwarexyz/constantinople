@@ -1,12 +1,11 @@
 import { accountHistoryPage } from './accountPage.ts';
 import type { QmdbProofVerifier } from '@exowarexyz/qmdb';
 import { initAccountProofWasm, verifyCurrentAccount } from './accountProof.ts';
-import { verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
 import { EpochVerifier } from './epochs.ts';
 import { createExplorerClient } from './rpc.ts';
 import { forgetReceipt, readReceipt, saveReceipt } from './receipts.ts';
 import { type ProofBundle, type WatchBlocksResponse } from './gen/constantinople/explorer/v1/explorer_pb.ts';
-import { bytesEqual, fromHex, parseAccountKeyHex, toHex } from './codec.ts';
+import { bytesEqual, fromHex, parseAccountKeyHex, toHex, verifyTransaction } from './codec.ts';
 import {
     ACCOUNT_VALUE_BYTES, authenticatedHeader, decodeAccountValue, type SigningState,
     readU64Be,
@@ -27,11 +26,8 @@ const MAX_HEADERS = MAX_ANCESTRY_HEADERS;
 /** A fixed update encodes a tag, the account key and its authenticated value. */
 const ACCOUNT_OPERATION_BYTES = 1 + 32 + ACCOUNT_VALUE_BYTES;
 
-/**
- * Maximum signed transaction size. Mirrors `Transaction::SIZE + TransactionSignature::MAX_SIZE` in
- * the Rust primitives crate.
- */
-const MAX_TRANSACTION_BYTES = 161 + 272 + 1 + 4 * 32;
+/** The largest message is an initial payment or reset, followed by its WOTS+C signature. */
+const MAX_TRANSACTION_BYTES = 266 + 272;
 
 // The block stream and balance reads need only the account and certificate verifier.
 let historyVerifier: Promise<QmdbProofVerifier> | undefined;
@@ -200,7 +196,8 @@ interface CanonicalTransaction {
     readonly sender: string;
     readonly recipient: string;
     readonly value: bigint;
-    readonly nonce: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
     readonly location: bigint;
 }
 
@@ -587,14 +584,10 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
 }
 
 function decodeTransaction(row: TransactionRow): CanonicalTransaction {
-    // The native decoder verifies the complete signature and wallet path
-    // before any field contributes to the page or its inclusion proof.
-    const body = row.body;
-    const digest = verify_transaction(body);
+    const tx = verifyTransaction(row.body);
     return {
-        digest: toHex(digest), sender: toHex(body.slice(1, 33)), recipient: toHex(body.slice(33, 65)),
-        value: readU64Be(body, 65), nonce: readU64Be(body, 73),
-        location: row.location,
+        digest: toHex(tx.digest), sender: toHex(tx.senderPublicKey.subarray(1)), recipient: toHex(tx.recipient),
+        value: tx.value, generation: tx.generation, position: tx.position, location: row.location,
     };
 }
 

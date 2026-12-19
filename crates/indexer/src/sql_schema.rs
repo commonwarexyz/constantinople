@@ -70,8 +70,10 @@ pub const TX_ACTIVITY_DIGEST: &str = "tx_digest";
 pub const TX_ACTIVITY_COUNTERPARTY: &str = "counterparty";
 /// `tx_activity`: transfer value.
 pub const TX_ACTIVITY_VALUE: &str = "value";
-/// `tx_activity`: sender nonce.
-pub const TX_ACTIVITY_NONCE: &str = "nonce";
+/// Sender wallet generation.
+pub const TX_ACTIVITY_GENERATION: &str = "generation";
+/// Signed slot position, or `u64::MAX` for a reset.
+pub const TX_ACTIVITY_POSITION: &str = "position";
 /// `tx_activity`: transaction-history QMDB operation location, copied from `tx_meta`.
 pub const TX_ACTIVITY_QMDB_LOCATION: &str = "qmdb_location";
 
@@ -84,10 +86,8 @@ pub const TX_ACTIVITY_ACCOUNT_INDEX: &str = "account_index";
 pub const ACCOUNT_META_ACCOUNT: &str = "account";
 /// `account_meta`: indexed account balance.
 pub const ACCOUNT_META_BALANCE: &str = "balance";
-/// `account_meta`: indexed account nonce base.
-pub const ACCOUNT_META_NONCE_BASE: &str = "nonce_base";
-/// `account_meta`: indexed account run-ahead nonce bitmap.
-pub const ACCOUNT_META_NONCE_BITMAP: &str = "nonce_bitmap";
+/// Wallet generation at this account update.
+pub const ACCOUNT_META_GENERATION: &str = "generation";
 /// `account_meta`: account-state QMDB operation location (primary key second column).
 pub const ACCOUNT_META_QMDB_LOCATION: &str = "qmdb_location";
 
@@ -148,7 +148,8 @@ pub fn build_meta_schema(client: PrefixedStoreClient) -> DataFusionResult<KvSche
                     false,
                 ),
                 TableColumnConfig::new(TX_ACTIVITY_VALUE, DataType::UInt64, false),
-                TableColumnConfig::new(TX_ACTIVITY_NONCE, DataType::UInt64, false),
+                TableColumnConfig::new(TX_ACTIVITY_GENERATION, DataType::UInt64, false),
+                TableColumnConfig::new(TX_ACTIVITY_POSITION, DataType::UInt64, false),
                 TableColumnConfig::new(TX_ACTIVITY_QMDB_LOCATION, DataType::UInt64, false),
                 TableColumnConfig::new(TX_ACTIVITY_ACCOUNT_INDEX, DataType::UInt64, false),
             ],
@@ -163,8 +164,7 @@ pub fn build_meta_schema(client: PrefixedStoreClient) -> DataFusionResult<KvSche
             vec![
                 TableColumnConfig::new(ACCOUNT_META_ACCOUNT, DataType::FixedSizeBinary(32), false),
                 TableColumnConfig::new(ACCOUNT_META_BALANCE, DataType::UInt64, false),
-                TableColumnConfig::new(ACCOUNT_META_NONCE_BASE, DataType::UInt64, false),
-                TableColumnConfig::new(ACCOUNT_META_NONCE_BITMAP, DataType::UInt64, false),
+                TableColumnConfig::new(ACCOUNT_META_GENERATION, DataType::UInt64, false),
                 TableColumnConfig::new(ACCOUNT_META_QMDB_LOCATION, DataType::UInt64, false),
                 TableColumnConfig::new(ACCOUNT_META_TX_COUNT, DataType::UInt64, false),
                 TableColumnConfig::new(ACCOUNT_META_WRITE_HEIGHT, DataType::UInt64, false),
@@ -246,12 +246,12 @@ mod tests {
         assert_eq!(TX_ACTIVITY_DIGEST, "tx_digest");
         assert_eq!(TX_ACTIVITY_COUNTERPARTY, "counterparty");
         assert_eq!(TX_ACTIVITY_VALUE, "value");
-        assert_eq!(TX_ACTIVITY_NONCE, "nonce");
+        assert_eq!(TX_ACTIVITY_GENERATION, "generation");
+        assert_eq!(TX_ACTIVITY_POSITION, "position");
         assert_eq!(TX_ACTIVITY_QMDB_LOCATION, "qmdb_location");
         assert_eq!(ACCOUNT_META_ACCOUNT, "account");
         assert_eq!(ACCOUNT_META_BALANCE, "balance");
-        assert_eq!(ACCOUNT_META_NONCE_BASE, "nonce_base");
-        assert_eq!(ACCOUNT_META_NONCE_BITMAP, "nonce_bitmap");
+        assert_eq!(ACCOUNT_META_GENERATION, "generation");
         assert_eq!(ACCOUNT_META_QMDB_LOCATION, "qmdb_location");
     }
 }

@@ -49,8 +49,9 @@ W256Balanced. See [wallet authorization](crates/primitives/README.md#wallet-auth
 for the signed fields and sizes.
 
 Start a new network with fresh keys, empty storage directories and new wallets.
-The W256 key derivation, signed messages, account layout and state journal page
-size are incompatible with the W16 demo. Keep its data separate.
+Wallet scheme `03` uses a 216-byte account and a distinct signing namespace
+and key derivation. Older accounts, wallet codes, transaction bytes and
+indexer tables are incompatible. Keep their storage separate.
 
 ## Packages
 

@@ -13,8 +13,8 @@ they remove real hot-path complexity.
 
 Each accepted transaction consumes one history position for its sender and
 recipient, or one shared position for a self-transfer. Count increments use the
-same Glue account effects as nonce consumption. Exhausting either count rejects
-the entire transfer; proposal selection rolls back all of its effects before
+same Glue account effects as signing slot updates. Exhausting either count rejects
+the entire transfer. Proposal selection rolls back all of its effects before
 trying the next candidate.
 
 After settlement, a reverse pass over the accepted body derives both history

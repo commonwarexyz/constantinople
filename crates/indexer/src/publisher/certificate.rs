@@ -918,7 +918,6 @@ mod tests {
             sender.clone(),
             sender,
             NonZeroU64::new(1).expect("transaction value is non-zero"),
-            0,
         )
         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap();

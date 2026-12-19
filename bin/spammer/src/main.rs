@@ -261,19 +261,11 @@ where
     tokio::task::spawn_blocking(move || {
         let accounts = generate_accounts(accounts_count, &strategy);
         let mut rng = JitterRng::new(account_offset.wrapping_add(1));
-        let mut nonces = vec![0; accounts.len()];
         let mut cursor = 0;
 
         loop {
             let batch_size = jittered_batch_size(accounts.len(), accounts_jitter, &mut rng);
-            let batch = sign_batch(
-                &strategy,
-                &accounts,
-                value,
-                &mut nonces,
-                &mut cursor,
-                batch_size,
-            );
+            let batch = sign_batch(&strategy, &accounts, value, &mut cursor, batch_size);
             if sender.blocking_send(batch).is_err() {
                 return;
             }
@@ -457,9 +449,9 @@ mod tests {
                 let before = payment.value();
                 let after = successor.value();
                 assert_eq!(after.sender(), before.sender());
-                assert_eq!(after.nonce, before.nonce + SLOT_COUNT as u64);
+                assert_eq!(after.key.position, before.key.position + SLOT_COUNT as u64);
                 assert_eq!(after.key.slot(), before.key.slot());
-                assert_eq!(after.key.current, before.key.next);
+                assert_eq!(Some(after.key.current), before.key.successor());
                 assert!(successor.verify_signature(TRANSACTION_NAMESPACE));
             }
         }
@@ -473,7 +465,7 @@ mod tests {
 
         // Take the first batch while the producer signs the next ones.
         let first = batches.recv().await.expect("first batch should be signed");
-        assert_eq!(batch_nonces(&first), vec![0, 0, 0]);
+        assert_eq!(batch_positions(&first), vec![0, 0, 0]);
 
         // Check the capacity directly, independent of how long signing takes.
         assert_eq!(batches.max_capacity(), presigned_batches);
@@ -487,13 +479,13 @@ mod tests {
         assert_eq!(batches.len(), presigned_batches);
 
         let second = batches.try_recv().expect("second batch should be ready");
-        assert_eq!(batch_nonces(&second), vec![1, 1, 1]);
+        assert_eq!(batch_positions(&second), vec![1, 1, 1]);
     }
 
-    fn batch_nonces(batch: &[super::Tx]) -> Vec<u64> {
+    fn batch_positions(batch: &[super::Tx]) -> Vec<u64> {
         batch
             .iter()
-            .map(|transaction| transaction.value().nonce)
+            .map(|transaction| transaction.value().key.position)
             .collect()
     }
 }

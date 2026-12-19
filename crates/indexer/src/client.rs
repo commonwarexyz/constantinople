@@ -30,7 +30,7 @@ use commonware_cryptography::{
     certificate::{ScopeCfg, Verifier},
 };
 use constantinople_engine::types::{EngineBlock, EngineCommitment, EngineHeader};
-use constantinople_primitives::{BlockCfg, SignedTransaction, Transaction};
+use constantinople_primitives::{BlockCfg, SignedTransaction, TransactionSignature};
 use datafusion::arrow::{
     array::{Array, BinaryArray, FixedSizeBinaryArray, UInt64Array},
     record_batch::RecordBatch,
@@ -535,14 +535,15 @@ fn verify_signed_transaction_digest<H>(bytes: &[u8], digest: &H::Digest) -> Resu
 where
     H: Hasher,
 {
-    let body_len = Transaction::<H::Digest>::SIZE;
-    if bytes.len() < body_len {
+    // Every operation ends in the same fixed-width signature. Only the message is hashed.
+    if !(SignedTransaction::<H>::MIN_SIZE..=SignedTransaction::<H>::MAX_SIZE).contains(&bytes.len())
+    {
         return Err(ReadError::SqlRow(format!(
-            "tx_meta.body_hex signed transaction is {} bytes, shorter than {body_len}-byte transaction body",
+            "invalid tx_meta.body length {}",
             bytes.len()
         )));
     }
-
+    let body_len = bytes.len() - TransactionSignature::SIZE;
     let actual = H::hash(&[&bytes[..body_len]]);
     if actual.as_ref() != digest.as_ref() {
         return Err(ReadError::SqlRow(
@@ -569,7 +570,7 @@ mod tests {
             let schema =
                 build_meta_schema(sql_meta_client(&store).expect("SQL metadata namespace"))
                     .expect("build SQL metadata schema");
-            let body = vec![7u8; Transaction::<blake3::Digest>::SIZE + 1];
+            let body = vec![7u8; SignedTransaction::<Blake3>::MAX_SIZE];
             let digest = digest_transaction_body(&body);
             let block_digest = Blake3::hash(&[b"containing block"]);
             let mut writer = schema.batch_writer();
@@ -653,7 +654,7 @@ mod tests {
 
     #[test]
     fn verifies_signed_transaction_bytes_against_digest() {
-        let mut bytes = vec![7u8; Transaction::<blake3::Digest>::SIZE + 1];
+        let mut bytes = vec![7u8; SignedTransaction::<Blake3>::MAX_SIZE];
         let digest = digest_transaction_body(&bytes);
 
         verify_signed_transaction_digest::<Blake3>(&bytes, &digest).expect("digest matches");
@@ -666,16 +667,16 @@ mod tests {
 
     #[test]
     fn rejects_signed_transaction_bytes_without_full_body() {
-        let bytes = vec![0u8; Transaction::<blake3::Digest>::SIZE - 1];
+        let bytes = vec![0u8; SignedTransaction::<Blake3>::MIN_SIZE - 1];
         let digest = digest_transaction_body(&bytes);
 
         let error = verify_signed_transaction_digest::<Blake3>(&bytes, &digest)
             .expect_err("truncated body should be rejected");
-        assert!(matches!(error, ReadError::SqlRow(message) if message.contains("shorter")));
+        assert!(matches!(error, ReadError::SqlRow(message) if message.contains("length")));
     }
 
     fn digest_transaction_body(bytes: &[u8]) -> blake3::Digest {
-        let body_len = Transaction::<blake3::Digest>::SIZE.min(bytes.len());
+        let body_len = bytes.len() - TransactionSignature::SIZE;
         Blake3::hash(&[&bytes[..body_len]])
     }
 }

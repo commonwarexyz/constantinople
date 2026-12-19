@@ -244,7 +244,8 @@ async fn activity_cursor_seeks_read_only_the_remaining_page() {
             digest: [0; 32],
             counterparty: [9; 32],
             value: 1,
-            nonce: u64::from(index),
+            generation: 0,
+            position: u64::from(index),
             qmdb_location: height + u64::from(index),
         });
         writer.insert(row.table, row.values).unwrap();

@@ -642,7 +642,7 @@ mod tests {
         // Frame two minimum-size transactions of filler bytes that never
         // decode, so the block holds only deferred wire bytes.
         let payload_size =
-            crate::Transaction::<blake3::Digest>::SIZE + crate::TransactionSignature::MIN_SIZE;
+            crate::Transaction::<blake3::Digest>::MIN_SIZE + crate::TransactionSignature::SIZE;
         let mut encoded = test_header().encode().to_vec();
         StateSyncProof::initial::<Blake3>().write(&mut encoded);
         2usize.write(&mut encoded);
@@ -674,20 +674,16 @@ mod tests {
     #[test]
     fn constructed_block_clones_share_materialized_transactions() {
         // Build a block from one signed transaction.
-        let signer = crate::Wallet::new([31; 32], 0).unwrap();
+        let signer = crate::Wallet::new([31; 32]);
         let key = signer.public_key();
-        let transaction = crate::Transaction::<blake3::Digest>::new(
-            key.clone(),
-            key,
-            core::num::NonZeroU64::MIN,
-            0,
-        )
-        .seal_and_sign(
-            &signer,
-            crate::TRANSACTION_NAMESPACE,
-            &mut Blake3::default(),
-        )
-        .unwrap();
+        let transaction =
+            crate::Transaction::<blake3::Digest>::new(key.clone(), key, core::num::NonZeroU64::MIN)
+                .seal_and_sign(
+                    &signer,
+                    crate::TRANSACTION_NAMESPACE,
+                    &mut Blake3::default(),
+                )
+                .unwrap();
         let block = Block::new(
             test_header(),
             vec![transaction],
@@ -708,24 +704,15 @@ mod tests {
     fn packed_block_encodes_like_a_block_built_from_values() {
         type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
-        // Sign transfers with different authentication path lengths.
-        let transactions = [0, 1, 3]
-            .map(|height| {
-                let signer = crate::Wallet::new([height; 32], height).unwrap();
-                crate::Transaction::new(
-                    signer.public_key(),
-                    signer.public_key(),
-                    core::num::NonZeroU64::MIN,
-                    height.into(),
-                )
-                .seal_and_sign(
-                    &signer,
-                    crate::TRANSACTION_NAMESPACE,
-                    &mut Blake3::default(),
-                )
+        // Mix an opening, its successor and a reset in one packed block.
+        let wallet = crate::Wallet::new([3; 32]);
+        let to = crate::AccountKey::from_public_key(&wallet.public_key());
+        let pay = |position| {
+            wallet
+                .sign_reserved(position, to, core::num::NonZeroU64::MIN)
                 .unwrap()
-            })
-            .to_vec();
+        };
+        let transactions = vec![pay(0), pay(8), wallet.reset().unwrap()];
         let expected = TestBlock::new(
             test_header(),
             transactions.clone(),
@@ -800,12 +787,11 @@ mod tests {
 
     #[test]
     fn block_decode_consumes_wallet_proof_bytes() {
-        let signer = crate::Wallet::new([9; 32], 2).unwrap();
+        let signer = crate::Wallet::new([9; 32]);
         let signed = crate::Transaction::new(
             signer.public_key(),
             signer.public_key(),
             core::num::NonZeroU64::MIN,
-            0,
         )
         .seal_and_sign(
             &signer,

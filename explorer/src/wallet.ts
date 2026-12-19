@@ -1,10 +1,9 @@
-import { bytesConcat, bytesEqual, encodeTransactionBatch, fromHex, toHex } from './codec.ts';
-import { blake3, SigningWallet, verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
-import { nextAvailableNonce, reserveNonces, type NonceState } from './nonce.ts';
+import { bytesConcat, bytesEqual, encodeTransactionBatch, fromHex, toHex, verifyTransaction } from './codec.ts';
+import { blake3, SigningWallet } from './gen/account_wasm/constantinople_account_proof.js';
 import { submitTransactions } from './mempool.ts';
 import { loadAccountBundle, loadTransactionBundle, type VerifiedAccountBundle } from './proofBundle.ts';
 import { accountLookupFailure, isRetryableProofError, waitForRetry } from './proofRetry.ts';
-import { SLOT_COUNT, type SigningState } from './qmdb.ts';
+import { EXHAUSTED_STEP, SLOT_COUNT, type SigningState } from './qmdb.ts';
 import { Vault, type Journal } from './vault.ts';
 import { initAccountProofWasm } from './wasm.ts';
 
@@ -34,9 +33,9 @@ export interface ActiveWallet {
     readonly subscribe: (listener: () => void) => () => void;
     readonly observe: (state: SigningState | null) => void;
     readonly takeRecoveryProof: () => VerifiedAccountBundle | undefined;
-    readonly reserve: (nonces: NonceState) => Promise<{
-        nonce: bigint;
-        sign: (recipient: Uint8Array, amount: bigint, nonce: bigint) => Promise<Uint8Array>;
+    readonly reserve: () => Promise<{
+        position: bigint;
+        sign: (recipient: Uint8Array, amount: bigint) => Promise<Uint8Array>;
     }>;
     readonly resend: () => Promise<void>;
     readonly lock: () => void;
@@ -48,7 +47,7 @@ const CONFLICT = 'Signing state differs from this device. Stop using other copie
 
 function derive(code: string, network: string) {
     if (!/^[0-9a-f]{88}$/.test(network)) throw new Error('Missing network checkpoint.');
-    const input = new TextEncoder().encode('constantinople/wallet/network/v1');
+    const input = new TextEncoder().encode('constantinople/wallet/network/v2');
     return blake3(bytesConcat(input, fromHex(network), fromHex(code)));
 }
 
@@ -67,10 +66,11 @@ function parseCode(input: string, network: string) {
 }
 
 function freshSlots(): Journal['slots'] {
-    return Array.from({ length: SLOT_COUNT }, () => ({ step: '0', nonce: null, payment: null }));
+    return Array.from({ length: SLOT_COUNT }, () => ({ step: '0', order: 0, payment: null }));
 }
 
 function signerFor(seed: string, network: string, generation: bigint) {
+    if (generation < 0n || generation > MAX_U64) throw new Error(CONFLICT);
     const master = derive(seed, network);
     try {
         return new SigningWallet(master, generation);
@@ -84,7 +84,7 @@ function signerFor(seed: string, network: string, generation: bigint) {
 function marker() {
     const signer = new SigningWallet(crypto.getRandomValues(new Uint8Array(32)), 0n);
     try {
-        return signer.sign(0n, signer.public_key().slice(1), 1n, 0n);
+        return signer.sign(0n, signer.public_key().slice(1), 1n);
     } finally {
         signer.free();
     }
@@ -114,6 +114,26 @@ async function published<T>(read: () => Promise<T | null>, signal: AbortSignal):
     throw new Error('Recovery is waiting for proof. Sign in again to resume.');
 }
 
+// A recipient can have a funded account before it has ever signed. A reset installs
+// all eight heads, including those whose first payment is still outstanding.
+function checkAuthority(signer: SigningWallet, generation: bigint, state: SigningState | null): boolean {
+    if (generation !== (state?.generation ?? 0n)) throw new Error(CONFLICT);
+    if (!state || (generation === 0n && state.slots.every((head) => head.step === 0n))) return false;
+    if (!bytesEqual(state.label, signer.label()) || !bytesEqual(state.recovery, signer.recovery_key())) {
+        throw new Error(CONFLICT);
+    }
+    return true;
+}
+
+function confirmedSteps(signer: SigningWallet, generation: bigint, state: SigningState | null) {
+    if (!checkAuthority(signer, generation, state)) return Array<bigint>(SLOT_COUNT).fill(0n);
+    return state!.slots.map((head, i) => {
+        const position = head.step * STRIDE + BigInt(i);
+        if (!bytesEqual(head.commitment, signer.commitment(position))) throw new Error(CONFLICT);
+        return head.step;
+    });
+}
+
 async function resumeRecovery(
     network: WalletNetwork, id: string, vault: Vault, state: Journal, signal: AbortSignal, resume: boolean,
 ) {
@@ -132,7 +152,7 @@ async function resumeRecovery(
 
     // Bind both exact transactions to their owning blocks before trusting a successor.
     const [markerProof, resetProof] = await Promise.all([witness, reset].map((bytes) =>
-        published(() => loadTransactionBundle({ ...network, digest: toHex(verify_transaction(bytes)), signal }), signal),
+        published(() => loadTransactionBundle({ ...network, digest: toHex(verifyTransaction(bytes).digest), signal }), signal),
     ));
     if (resetProof.height < markerProof.height) throw new Error(CONFLICT);
     const recovered = await published(async () => {
@@ -140,8 +160,13 @@ async function resumeRecovery(
         return result && result.target.height >= resetProof.height ? result : null;
     }, signal);
     const after = recovered.account;
-    if (after.generation !== generation + 1n || !bytesEqual(after.root, reset.slice(129, 161))
-        || after.slots.some((slot) => slot.step !== 0n)) throw new Error(CONFLICT);
+    const successor = signerFor(state.seed, network.simplexVerificationMaterial, generation + 1n);
+    try {
+        const steps = confirmedSteps(successor, generation + 1n, after);
+        if (steps.some((step) => step !== 0n)) throw new Error(CONFLICT);
+    } finally {
+        successor.free();
+    }
 
     // Replacing the recovery journal is the only point that enables new payments.
     await vault.update((record) => {
@@ -177,7 +202,7 @@ export async function openWallet(network: WalletNetwork, action: WalletAction, s
             const generation = snapshot?.account.generation ?? 0n;
             const signer = signerFor(seed, genesis, generation);
             try {
-                if (generation && !bytesEqual(signer.root(), snapshot!.account.root)) throw new Error(CONFLICT);
+                checkAuthority(signer, generation, snapshot?.account ?? null);
                 state.generation = generation.toString();
                 state.recovery = { reset: toHex(signer.reset()), marker: toHex(marker()) };
             } finally {
@@ -205,13 +230,12 @@ export function slotStatuses(slots: Journal['slots'], confirmed?: bigint[]): Slo
     if (slots.some((slot, i) => BigInt(slot.step) < confirmed[i])) return slots.map(() => 'blocked');
     return slots.map((slot, i) => {
         if (BigInt(slot.step) > confirmed[i]) return slot.payment ? 'pending' : 'reserved';
-        const position = confirmed[i] * STRIDE + BigInt(i);
-        return position < MAX_U64 - STRIDE ? 'ready' : 'exhausted';
+        return confirmed[i] < EXHAUSTED_STEP ? 'ready' : 'exhausted';
     });
 }
 
-/** Reserve a random ready position and its nonce in the same encrypted record. */
-export function reservePosition(slots: Journal['slots'], confirmed: bigint[], nonces: NonceState) {
+/** Reserve a random ready position in the encrypted journal. */
+export function reservePosition(slots: Journal['slots'], confirmed: bigint[]) {
     const status = slotStatuses(slots, confirmed);
     if (status.includes('blocked')) throw new Error(CONFLICT);
     const ready = status.flatMap((phase, i) => phase === 'ready' ? [i] : []);
@@ -223,13 +247,11 @@ export function reservePosition(slots: Journal['slots'], confirmed: bigint[], no
     do { crypto.getRandomValues(sample); } while (sample[0] >= limit);
     const index = ready[sample[0] % ready.length];
 
-    // Other tabs can hold nonces that the latest account proof still shows as free.
-    const held = slots.flatMap((slot) => slot.nonce === null ? [] : [BigInt(slot.nonce)]);
-    const nonce = nextAvailableNonce(reserveNonces(nonces, held));
-    if (nonce >= MAX_U64) throw new Error('Account nonce exhausted.');
+    // Order is local display information. Only a slot's step authorizes its next payment.
+    const order = 1 + Math.max(...slots.map((slot) => slot.order));
     const position = confirmed[index] * STRIDE + BigInt(index);
-    slots[index] = { step: (confirmed[index] + 1n).toString(), nonce: nonce.toString(), payment: null };
-    return { position, nonce };
+    slots[index] = { step: (confirmed[index] + 1n).toString(), order, payment: null };
+    return { position };
 }
 
 function activeWallet(
@@ -262,12 +284,11 @@ function activeWallet(
     });
 
     function describe(): SigningSlot[] {
-        const nonces = slots.map((slot) => slot.nonce === null ? -1n : BigInt(slot.nonce));
-        const latest = nonces.reduce((max, nonce) => nonce > max ? nonce : max);
+        const latest = Math.max(...slots.map((slot) => slot.order));
         return slotStatuses(slots, steps).map((status, i) => ({
             status: status === 'reserved' && signing.has(i) ? 'signing' : status,
             confirmed: steps?.[i] ?? 0n,
-            last: latest >= 0n && nonces[i] === latest,
+            last: latest > 0 && slots[i].order === latest,
         }));
     }
 
@@ -298,44 +319,35 @@ function activeWallet(
             if (locked) return;
             steps = undefined;
             try {
-                if (generation !== (state?.generation ?? 0n) ||
-                    (generation !== 0n && !bytesEqual(state!.root, signer.root()))) throw new Error(CONFLICT);
-                steps = Array.from({ length: SLOT_COUNT }, (_, i) => {
-                    const head = state?.slots[i];
-                    if (!head || head.step === 0n) return 0n;
-                    const position = head.step * STRIDE + BigInt(i);
-                    if (position >= MAX_U64 || !bytesEqual(head.commitment, signer.commitment(position))) throw new Error(CONFLICT);
-                    return head.step;
-                });
+                steps = confirmedSteps(signer, generation, state);
             } finally {
                 publish();
             }
         },
-        async reserve(nonces) {
+        async reserve() {
             // A crash after strict commit strands one position until recovery.
             const reservation = await vault.update((state) => ({
-                ...reservePosition(state.slots, check(state), nonces),
+                ...reservePosition(state.slots, check(state)),
                 slots: state.slots,
             }));
-            const { position, nonce } = reservation;
+            const { position } = reservation;
             const index = Number(position % STRIDE);
             remember(reservation.slots);
             publish();
             return {
-                nonce,
-                async sign(recipient, amount, requested) {
-                    if (locked || requested !== nonce || signing.has(index)) throw new Error(CONFLICT);
+                position,
+                async sign(recipient, amount) {
+                    if (locked || signing.has(index)) throw new Error(CONFLICT);
                     signing.add(index);
                     publish();
                     try {
-                        const bytes = signer.sign(position, recipient, amount, nonce);
+                        const bytes = signer.sign(position, recipient, amount);
 
                         // Save the exact bytes for a retry before a caller can submit them.
                         const saved = await vault.update((state) => {
                             check(state);
                             const slot = state.slots[index];
-                            if (BigInt(slot.step) !== position / STRIDE + 1n || slot.payment
-                                || slot.nonce !== nonce.toString()) throw new Error(CONFLICT);
+                            if (BigInt(slot.step) !== position / STRIDE + 1n || slot.payment) throw new Error(CONFLICT);
                             slot.payment = toHex(bytes);
                             return state.slots;
                         });

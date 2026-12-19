@@ -41,8 +41,8 @@ pub(super) fn tx_counts(slots: &[Slot<Account>]) -> Vec<Option<u64>> {
 /// Every accepted participant has a `Put` slot because its count increased.
 /// Walking backward consumes exactly those increments, independent of staged
 /// key order or proposal candidates that were dropped.
-pub(super) fn entries<D: Digest>(
-    accepted: impl DoubleEndedIterator<Item = (PreparedTransfer, D)> + ExactSizeIterator,
+pub(super) fn entries<'a, D: Digest>(
+    accepted: impl DoubleEndedIterator<Item = (&'a PreparedTransfer, D)> + ExactSizeIterator,
     keys: &[AccountKey],
     counts: &[Option<u64>],
 ) -> Vec<TransactionHistoryEntry<D>> {
@@ -133,13 +133,12 @@ mod tests {
         AccountKey::from([index; AccountKey::SIZE])
     }
 
-    fn transfer(sender: u8, recipient: u8, nonce: u64) -> PreparedTransfer {
+    fn transfer(sender: u8, recipient: u8, position: u64) -> PreparedTransfer {
         PreparedTransfer {
-            key: constantinople_primitives::fixtures::key_use(nonce),
+            key: constantinople_primitives::fixtures::key_use(position),
             sender: key(sender),
             recipient: key(recipient),
             value: 1,
-            nonce,
         }
     }
 
@@ -174,7 +173,7 @@ mod tests {
                     sender_index,
                     recipient_index,
                 });
-                accepted.push((*transfer, digest));
+                accepted.push((transfer, digest));
             }
         }
         let mut keys = selection.keys().to_vec();
@@ -196,7 +195,10 @@ mod tests {
             expected
         );
 
-        let body: Vec<_> = accepted.iter().map(|(transfer, _)| *transfer).collect();
+        let body: Vec<_> = accepted
+            .iter()
+            .map(|(transfer, _)| (*transfer).clone())
+            .collect();
         for seed in [0, 1, 2] {
             let plan = Plan::with_seed(&body, seed, &Sequential).unwrap();
             let reads = plan

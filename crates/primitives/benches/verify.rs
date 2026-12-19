@@ -17,7 +17,7 @@ const NAMESPACE: &[u8] = b"verify-bench";
 
 fn encoded_body(count: usize, senders: usize) -> Bytes {
     // Each sender advances its slots in round-robin order.
-    let height = count.div_ceil(senders).next_power_of_two().ilog2() as u8;
+
     let wallets: Vec<_> = (0..senders)
         .map(|i| {
             let seed = Blake3::hash(&[
@@ -25,7 +25,7 @@ fn encoded_body(count: usize, senders: usize) -> Bytes {
                 &senders.to_be_bytes(),
                 &i.to_be_bytes(),
             ]);
-            Wallet::new(seed.0, height.min(3)).unwrap()
+            Wallet::new(seed.0)
         })
         .collect();
 
@@ -34,12 +34,7 @@ fn encoded_body(count: usize, senders: usize) -> Bytes {
         .map(|i| {
             let sender = &wallets[i % senders];
             let recipient = wallets[(i + 1) % senders].public_key();
-            let tx = Transaction::new(
-                sender.public_key(),
-                recipient,
-                NonZeroU64::MIN,
-                (i / senders) as u64,
-            );
+            let tx = Transaction::new(sender.public_key(), recipient, NonZeroU64::MIN);
             LazySignedTransaction::new(
                 tx.seal_and_sign(sender, NAMESPACE, &mut Blake3::default())
                     .unwrap(),

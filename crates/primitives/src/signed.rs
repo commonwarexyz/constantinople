@@ -7,9 +7,7 @@
 //! - [`Signable`]: A convenience trait for types that are [`Sealable`],
 //!   providing a one-step `seal_and_sign` method.
 
-use crate::{
-    Sealable, Sealed, SignedTransaction, Transaction, TransactionSignature, auth::verify_signatures,
-};
+use crate::{Sealable, Sealed, SignedTransaction, auth::verify_signatures};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, DecodeExt, Encode, EncodeSize, Error, FixedSize, RangeCfg, Read, ReadExt, Viewing, Write,
@@ -236,7 +234,7 @@ impl<H> LazySignedTransaction<H>
 where
     H: Hasher,
 {
-    const MAX_ENCODED_SIZE: usize = Transaction::<H::Digest>::SIZE + TransactionSignature::MAX_SIZE;
+    const MAX_ENCODED_SIZE: usize = SignedTransaction::<H>::MAX_SIZE;
 
     /// Creates a lazy transaction from an already decoded value.
     pub fn new(value: SignedTransaction<H>) -> Self {
@@ -339,7 +337,7 @@ where
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
         let len = usize::read_cfg(buf, &RangeCfg::new(0..=Self::MAX_ENCODED_SIZE))?;
-        if len < Transaction::<H::Digest>::SIZE + TransactionSignature::MIN_SIZE {
+        if len < SignedTransaction::<H>::MIN_SIZE {
             return Err(Error::EndOfBuffer);
         }
         if buf.remaining() < len {
@@ -457,7 +455,7 @@ where
     transaction.value().sender().is_some()
 }
 
-/// Checks the WOTS+C signature and wallet path of every transaction on the worker pool.
+/// Checks the WOTS+C signature and opening of every transaction on the worker pool.
 pub fn verify_transaction_batch<H: Hasher, St: Strategy>(
     namespace: &[u8],
     transactions: &[LazySignedTransaction<H>],
@@ -565,7 +563,7 @@ mod test {
             LazySignedTransaction::new(other),
         ];
         assert!(super::verify_transaction_batch(
-            NAMESPACE,
+            crate::TRANSACTION_NAMESPACE,
             &lazy,
             &Sequential
         ));
@@ -579,13 +577,12 @@ mod test {
     #[test]
     fn preload_transaction_chunks_forces_nested_signature_inputs() {
         let hasher = &mut Blake3::default();
-        let private_key = Wallet::new([42; 32], 0).unwrap();
+        let private_key = Wallet::new([42; 32]);
         let public_key = private_key.public_key();
         let signed = Transaction::new(
             public_key.clone(),
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
-            0,
         )
         .seal_and_sign(&private_key, NAMESPACE, hasher)
         .unwrap();
@@ -614,13 +611,12 @@ mod test {
     #[test]
     fn lazy_signed_transaction_exposes_pending_bytes_without_materializing() {
         let hasher = &mut Blake3::default();
-        let private_key = Wallet::new([42; 32], 0).unwrap();
+        let private_key = Wallet::new([42; 32]);
         let public_key = private_key.public_key();
         let signed = Transaction::new(
             public_key.clone(),
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
-            0,
         )
         .seal_and_sign(&private_key, NAMESPACE, hasher)
         .unwrap();
@@ -648,12 +644,18 @@ mod test {
     }
 
     fn lazy_signed_view_fixtures() -> [SignedTransaction<Blake3>; 2] {
-        [0, 2].map(|height| {
-            let wallet = Wallet::new([height; 32], height).unwrap();
-            Transaction::new(wallet.public_key(), wallet.public_key(), NonZeroU64::MIN, 0)
-                .seal_and_sign(&wallet, NAMESPACE, &mut Blake3::default())
+        let wallet = Wallet::new([7; 32]);
+        [0, crate::SLOT_COUNT as u64].map(|position| {
+            wallet
+                .sign_reserved(position, crate::AccountKey::from([1; 32]), NonZeroU64::MIN)
                 .unwrap()
         })
+    }
+
+    // An empty payment keeps the frame length valid while failing the inner decoder.
+    fn clear_payment_value(payload: &mut [u8]) {
+        let end = payload.len() - crate::TransactionSignature::SIZE;
+        payload[end - u64::SIZE..end].fill(0);
     }
 
     /// Reads a lazy transaction from `payload` behind its length prefix,
@@ -730,12 +732,18 @@ mod test {
                 SignedTransaction::<Blake3>::decode(Bytes::copy_from_slice(&trailing)),
                 Err(commonware_codec::Error::ExtraData(1))
             ));
-            assert!(lazy_signed_view_read(&trailing).unwrap().get().is_none());
+            if trailing.len() > SignedTransaction::<Blake3>::MAX_SIZE {
+                assert!(matches!(
+                    lazy_signed_view_read(&trailing),
+                    Err(commonware_codec::Error::InvalidLength(_))
+                ));
+            } else {
+                assert!(lazy_signed_view_read(&trailing).unwrap().get().is_none());
+            }
 
             // A zero transfer value fails both decoders.
             let mut zero_value = payload.to_vec();
-            let value_start = TransactionPublicKey::SIZE + crate::AccountKey::SIZE;
-            zero_value[value_start..value_start + u64::SIZE].fill(0);
+            clear_payment_value(&mut zero_value);
             assert!(
                 SignedTransaction::<Blake3>::decode(Bytes::copy_from_slice(&zero_value)).is_err()
             );
@@ -747,10 +755,9 @@ mod test {
     fn lazy_signed_view_shares_success_and_failure_cache() {
         for transaction in lazy_signed_view_fixtures() {
             for valid in [true, false] {
-                // A trailing byte makes the payload undecodable.
                 let mut payload = transaction.encode().to_vec();
                 if !valid {
-                    payload.push(0);
+                    clear_payment_value(&mut payload);
                 }
 
                 // A clone shares the undecoded cache slot with the original.
@@ -804,7 +811,7 @@ mod test {
     fn decoded_transactions_encode_to_the_bytes_they_were_read_from() {
         for transaction in lazy_signed_view_fixtures() {
             // Replace each byte of the payload with every other value. This reaches the scheme
-            // byte, the transfer value, the signing slot and the wallet path length.
+            // byte, the transfer value, the signing slot and the initial payment keys.
             let payload = transaction.encode();
             let mut accepted = 0;
             for position in 0..payload.len() {
@@ -830,13 +837,12 @@ mod test {
 
     #[test]
     fn packed_transactions_encode_from_one_buffer_without_changing_a_byte() {
-        // Collect transactions with different proof lengths that hold only a value, only deferred
-        // bytes, and deferred bytes that do not decode.
+        // Pack short and long payments as decoded values, valid bytes and malformed bytes.
         let mut transactions = Vec::new();
         for transaction in lazy_signed_view_fixtures() {
             let payload = transaction.encode();
             let mut undecodable = payload.to_vec();
-            undecodable.push(0);
+            clear_payment_value(&mut undecodable);
             transactions.push(LazySignedTransaction::new(transaction));
             transactions.push(lazy_signed_view_read(&payload).unwrap());
             transactions.push(lazy_signed_view_read(&undecodable).unwrap());

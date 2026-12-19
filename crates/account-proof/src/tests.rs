@@ -12,7 +12,6 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize};
-use constantinople_primitives::Nonce;
 
 type TestDb = Db<
     mmr::Family,
@@ -35,7 +34,6 @@ const fn account(value: u64) -> Account {
     Account {
         signing: constantinople_primitives::SigningState::INITIAL,
         balance: value,
-        nonce: Nonce::new(value + 1, value + 2),
         tx_count: value + 3,
     }
 }
@@ -116,7 +114,7 @@ fn inclusion_rejects_wrong_context_and_malformed_encodings() {
         let mut lookup = inclusion(&db, key(10)).await;
         let verified = lookup.verify().unwrap();
         assert_eq!((verified.key, verified.account), (key(10), account(7)));
-        assert_eq!(lookup.operation.len(), 313);
+        assert_eq!(lookup.operation.len(), 1 + AccountKey::SIZE + Account::SIZE);
         for end in 0..lookup.proof.len() {
             assert!(lookup.verify_bytes(&lookup.proof[..end]).is_err());
         }

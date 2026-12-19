@@ -950,14 +950,13 @@ mod unit_tests {
 
     #[test]
     fn shard_limit_accepts_maximum_proposals() {
-        // A slot's second payment carries no Merkle path. It maximizes the prefix count.
-        let signer = constantinople_primitives::Wallet::new([13; 32], 0).unwrap();
+        // A payment without an opening maximizes the prefix count.
+        let signer = constantinople_primitives::Wallet::new([13; 32]);
         let transaction = signer
             .sign_reserved(
                 constantinople_primitives::SLOT_COUNT as u64,
                 constantinople_primitives::AccountKey::from_public_key(&signer.public_key()),
                 NonZeroU64::MIN,
-                1,
             )
             .unwrap();
         let proposal_bytes = max_transaction_bytes(MAXIMUM_BLOCK_SIZE).unwrap();

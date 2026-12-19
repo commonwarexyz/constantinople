@@ -30,7 +30,7 @@ use constantinople_application::consensus::{
 };
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, AccountKey, Block, Header, Nonce, Sealable, StateSyncProof,
+    Account, AccountKey, Block, Header, Sealable, StateSyncProof,
     epoch::{Identity, PrivateKey},
 };
 use std::sync::{Arc, Mutex};
@@ -107,7 +107,6 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
             Some(Account {
                 signing: Default::default(),
                 balance: 1,
-                nonce: Nonce::default(),
                 tx_count: 0,
             }),
         )

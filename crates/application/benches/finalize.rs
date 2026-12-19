@@ -32,7 +32,7 @@ use constantinople_application::{
     consensus::{self, Databases},
     executor::PreparedTransfer,
 };
-use constantinople_primitives::{Account, AccountKey, Nonce};
+use constantinople_primitives::{Account, AccountKey};
 use core::num::NonZeroUsize;
 use std::{
     sync::Arc,
@@ -105,7 +105,6 @@ fn transfers() -> Vec<PreparedTransfer> {
             sender: key(i as u64),
             recipient: key(TXS as u64 + i as u64),
             value: 1,
-            nonce: 0,
         })
         .collect()
 }
@@ -141,7 +140,6 @@ fn main() {
                     Some(Account {
                         signing: Default::default(),
                         balance: 1_000_000,
-                        nonce: Nonce::default(),
                         tx_count: 0,
                     }),
                 );

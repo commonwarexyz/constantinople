@@ -41,18 +41,11 @@ import {
 import {
     type AccountTransactionRow,
     DEFAULT_ACCOUNT_BALANCE,
+    SLOT_COUNT,
     type LatestProofTarget,
     type VerifiedAccountProof,
     type VerifiedTransactionProof,
 } from './qmdb';
-import {
-    consumeNonce,
-    emptyNonceState,
-    mergeNonceStates,
-    nextAvailableNonce,
-    reserveNonces,
-    type NonceState,
-} from './nonce';
 import {
     accountLookupFailure,
     accountRetryReason,
@@ -129,7 +122,8 @@ interface WalletAccountIdentity {
 type WalletAccountView = WalletAccountIdentity & {
     readonly status: 'verified';
     readonly balance: bigint;
-    readonly nonce: { readonly base: bigint; readonly bitmap: bigint };
+    readonly generation: bigint;
+    readonly steps: bigint[];
     readonly location: bigint;
     readonly txCount: bigint;
     readonly writeHeight: bigint;
@@ -230,7 +224,7 @@ export default function App() {
     const [isAccountBehind, setIsAccountBehind] = useState(false);
     const [toKey, setToKey] = useState('');
     const [value, setValue] = useState('1');
-    const [nonce, setNonce] = useState('0');
+    const [forming, setForming] = useState(false);
     const [submitMessage, setSubmitMessage] = useState('');
     const [pendingSubmissionCount, setPendingSubmissionCount] = useState(0);
     const [history, setHistory] = useState<SubmittedTransaction[]>([]);
@@ -267,10 +261,7 @@ export default function App() {
     const [accountCursorStack, setAccountCursorStack] = useState<(Uint8Array | null)[]>([null]);
     const [copyToast, setCopyToast] = useState('');
     const [storageError, setStorageError] = useState('');
-    const nextNonceRef = useRef<NonceState>(emptyNonceState());
-    const committedNonceRef = useRef<NonceState>(emptyNonceState());
-    const reservedNoncesRef = useRef(new Set<bigint>());
-    const submissionInProgressRef = useRef(false);
+    const formingRef = useRef(false);
     const copyToastTimeoutRef = useRef<number | null>(null);
     const isSubmitting = pendingSubmissionCount > 0;
     const isWalletBusy =
@@ -319,22 +310,6 @@ export default function App() {
     const walletAccount = account?.wallet === wallet && account.accountKey === walletAccountKey ? account : null;
     const currentBlockOffset = blockOffsets[blockOffsets.length - 1] ?? 0n;
 
-    const setLocalNonceState = (nextNonce: NonceState) => {
-        nextNonceRef.current = nextNonce;
-        setNonce(nextAvailableNonce(nextNonce).toString());
-    };
-
-    const applyLocalNonceReservations = () => {
-        setLocalNonceState(
-            reserveNonces(committedNonceRef.current, reservedNoncesRef.current),
-        );
-    };
-
-    const setCommittedNonceState = (nextNonce: NonceState) => {
-        committedNonceRef.current = mergeNonceStates(committedNonceRef.current, nextNonce);
-        applyLocalNonceReservations();
-    };
-
     useEffect(() => () => {
         openingWallet.current?.abort();
         activeWalletRef.current?.lock();
@@ -376,16 +351,6 @@ export default function App() {
             setLoadedHistoryKey(null);
             return;
         }
-        reservedNoncesRef.current = new Set(
-            restored
-                .filter(
-                    (transaction) =>
-                        transaction.sender === signedInAccountKey &&
-                        transaction.status !== 'rejected',
-                )
-                .map((transaction) => BigInt(transaction.nonce)),
-        );
-        applyLocalNonceReservations();
         setHistory(restored);
         setLoadedHistoryKey(historyKey);
     }, [historyKey]);
@@ -753,7 +718,8 @@ export default function App() {
                     const nextAccount: WalletAccountView = {
                         status: 'verified',
                         balance: bundle.account.balance,
-                        nonce: { base: bundle.account.nonce, bitmap: bundle.account.nonceBitmap },
+                        generation: bundle.account.generation,
+                        steps: bundle.account.slots.map((head) => head.step),
                         wallet, accountKey: walletAccountKey, snapshot, location: bundle.account.location,
                         txCount: bundle.account.txCount, writeHeight: bundle.account.writeHeight,
                         timestampMs: bundle.account.timestampMs,
@@ -764,7 +730,6 @@ export default function App() {
                         wallet.observe(bundle.account);
                         accountHeightRef.current = snapshot.height;
                         setAccount(nextAccount);
-                        setCommittedNonceState(accountNonceState(nextAccount));
                         setAccountMessage('');
                     } else {
                         setAccountMessage(stale ? '' : 'received an older account proof');
@@ -804,11 +769,7 @@ export default function App() {
         accountFloorRef.current = 0n;
         accountHeightRef.current = 0n;
         setIsAccountBehind(false);
-        committedNonceRef.current = emptyNonceState();
-        applyLocalNonceReservations();
         if (!wallet) {
-            reservedNoncesRef.current.clear();
-            applyLocalNonceReservations();
             setAccountMessage('account metadata unavailable');
         } else if (walletAccountKey) {
             void refreshAccount();
@@ -983,11 +944,14 @@ export default function App() {
         setAccountCursorStack((current) => current.length <= 1 ? current : current.slice(0, -1));
     };
 
-    // Preserve reservations until committed account state reflects finalization.
-    const canClearSubmittedTransaction = (transaction: SubmittedTransaction) =>
-        transaction.status === 'rejected' ||
-        (transaction.status === 'finalized' &&
-            consumeNonce(committedNonceRef.current, BigInt(transaction.nonce)) === null);
+    // A different slot can advance while this payment is still in flight.
+    const canClearSubmittedTransaction = (transaction: SubmittedTransaction) => {
+        if (transaction.status === 'rejected') return true;
+        if (transaction.status !== 'finalized' || walletAccount?.status !== 'verified') return false;
+        const position = BigInt(transaction.position);
+        return walletAccount.generation === BigInt(transaction.generation) &&
+            walletAccount.steps[Number(position % BigInt(SLOT_COUNT))] > position / BigInt(SLOT_COUNT);
+    };
 
     const clearSubmittedTransactionHistory = () => {
         const retained = history.filter((transaction) => {
@@ -1026,7 +990,7 @@ export default function App() {
 
     const submitTransfer = async () => {
         if (!wallet) return;
-        if (submissionInProgressRef.current) return;
+        if (formingRef.current) return;
         if (!walletAccountKey) {
             setSubmitMessage('loading account address');
             return;
@@ -1037,10 +1001,10 @@ export default function App() {
             return;
         }
 
-        submissionInProgressRef.current = true;
+        formingRef.current = true;
         setPendingSubmissionCount((count) => count + 1);
         setSubmitMessage('forming transaction');
-        let reservedNonce: bigint | null = null;
+        setForming(true);
         let submitted: { digest: string; historyKey: string } | null = null;
         try {
             // Invalid drafts must not spend a one-time signing key.
@@ -1051,18 +1015,14 @@ export default function App() {
             if (parsedValue === 0n) throw new Error('Enter an amount greater than zero.');
             const balance = walletAccount?.status === 'verified' ? walletAccount.balance : DEFAULT_ACCOUNT_BALANCE;
             if (parsedValue > balance) throw new Error('Amount exceeds the displayed balance.');
-            const reservation = await wallet.reserve(nextNonceRef.current);
-            const parsedNonce = reservation.nonce;
-            reservedNoncesRef.current.add(parsedNonce);
-            applyLocalNonceReservations();
-            reservedNonce = parsedNonce;
-
+            const reservation = await wallet.reserve();
             const encoded = await encodeSignedTransaction(
                 {
                     senderPublicKey: wallet.publicKey,
                     toAccountKey: parsedToKey,
                     value: parsedValue,
-                    nonce: parsedNonce,
+                    generation: wallet.generation,
+                    position: reservation.position,
                 },
                 reservation.sign,
             );
@@ -1072,7 +1032,8 @@ export default function App() {
                 digest: encoded.digestHex,
                 to: toHex(parsedToKey),
                 value: parsedValue.toString(),
-                nonce: parsedNonce.toString(),
+                generation: wallet.generation.toString(),
+                position: reservation.position.toString(),
                 submittedAt: Date.now(),
                 reportedInMs: null,
                 reportedHeight: null,
@@ -1091,7 +1052,12 @@ export default function App() {
                 (current) => prependTransaction(pending, current),
             );
             submitted = { digest: encoded.digestHex, historyKey: originHistoryKey };
-            setSubmitMessage('submitting');
+            // The journal now owns this key and its exact signed bytes. The form can
+            // accept another payment while this one waits for a receipt.
+            formingRef.current = false;
+            setForming(false);
+            setValue('');
+            setSubmitMessage('');
 
             // Compile the history verifier while waiting for the signed receipt.
             prewarmTransactionProof();
@@ -1109,7 +1075,6 @@ export default function App() {
                             current,
                         ),
                 );
-                setSubmitMessage('');
                 return;
             }
             const outcome = singleTransactionOutcome(status);
@@ -1128,7 +1093,6 @@ export default function App() {
                         current,
                     ),
             );
-            setSubmitMessage('');
 
             // Evidence delivered with the report passes the same verification as a fetched
             // bundle. A row without verified evidence waits for the indexer's bundle.
@@ -1173,18 +1137,12 @@ export default function App() {
                 );
             }
 
-            if (
-                (currentSubmission === null || rejected) &&
-                reservedNonce !== null &&
-                activeHistoryKeyRef.current === originHistoryKey
-            ) {
-                reservedNoncesRef.current.delete(reservedNonce);
-                applyLocalNonceReservations();
-            }
-            // Once submitted, the transaction row owns the delivery and verification status.
-            setSubmitMessage(currentSubmission ? '' : errorMessage(error));
+            if (!currentSubmission) setSubmitMessage(errorMessage(error));
         } finally {
-            submissionInProgressRef.current = false;
+            if (!submitted) {
+                formingRef.current = false;
+                setForming(false);
+            }
             if (submitted !== null) {
                 foregroundSubmissionsRef.current.delete(submitted.digest);
             }
@@ -1310,7 +1268,7 @@ export default function App() {
                                 isAccountBehind={isAccountBehind}
                                 toKey={toKey}
                                 value={value}
-                                nonce={nonce}
+                                forming={forming}
                                 submitMessage={submitMessage}
                                 isSubmitting={isSubmitting}
                                 spinner={spinner}
@@ -1409,7 +1367,7 @@ function AccountPage({
                         pending={proof.status !== 'verified'}
                         value={
                             proof.status === 'verified'
-                                ? `${proof.balance.toString()} / nonce ${proof.nonce.toString()} / ${proof.txCount} txs`
+                                ? `${proof.balance.toString()} / generation ${proof.generation.toString()} / ${proof.txCount} txs`
                                 : '—'
                         }
                     />
@@ -1478,7 +1436,7 @@ function AccountPage({
                             </span>
                         </div>
                         <div className="account-tx-row__meta">
-                            <PaymentDetails value={row.value} nonce={row.nonce} />
+                            <PaymentDetails value={row.value} generation={row.generation} position={row.position} />
                             <span>account index {row.accountIndex.toString()}</span>
                             <span>loc {row.location.toString()}</span>
                         </div>
@@ -1557,7 +1515,7 @@ function BlockPage({
                             </span>
                         </div>
                         <div className="account-tx-row__meta">
-                            <PaymentDetails value={transaction.value} nonce={transaction.nonce} />
+                            <PaymentDetails value={transaction.value} generation={transaction.generation} position={transaction.position} />
                             <span>loc {transaction.location.toString()}</span>
                         </div>
                     </div>
@@ -1601,15 +1559,20 @@ function TransactionPage({ digest, bundle, message, loading, onCopy, onOpenAddre
                     <span className="tx-party"><span className="account-tx-row__label">from</span><AddressValue value={transaction.sender} onOpenAddress={onOpenAddress} /></span>
                     <span className="tx-party"><span className="account-tx-row__label">to</span><AddressValue value={transaction.recipient} onOpenAddress={onOpenAddress} /></span>
                 </div>
-                <div className="account-tx-row__meta"><PaymentDetails value={transaction.value} nonce={transaction.nonce} /></div>
+                <div className="account-tx-row__meta"><PaymentDetails value={transaction.value} generation={transaction.generation} position={transaction.position} /></div>
             </div>}
         </section>
     );
 }
 
-function PaymentDetails({ value, nonce }: { value: bigint; nonce: bigint }) {
+function paymentPosition(generation: bigint, position: bigint) {
+    const width = BigInt(SLOT_COUNT);
+    return `gen ${generation} / slot ${position % width} / step ${position / width}`;
+}
+
+function PaymentDetails({ value, generation, position }: { value: bigint; generation: bigint; position: bigint }) {
     return value === 0n ? <span>wallet key reset</span>
-        : <><span>value {value.toString()}</span><span>nonce {nonce.toString()}</span></>;
+        : <><span>value {value.toString()}</span><span>{paymentPosition(generation, position)}</span></>;
 }
 
 function VerifiedEvidence({ children }: { children: React.ReactNode }) {
@@ -1676,7 +1639,7 @@ function PendingTransactionRow({ includeDigest = false }: { includeDigest?: bool
                 <span className="tx-party"><span className="account-tx-row__label">from</span><span className="page-pending__address">—</span></span>
                 <span className="tx-party"><span className="account-tx-row__label">to</span><span className="page-pending__address">—</span></span>
             </div>
-            <div className="account-tx-row__meta"><span>value —</span><span>nonce —</span></div>
+            <div className="account-tx-row__meta"><span>value —</span><span>slot —</span></div>
         </div>
     );
 }
@@ -1849,7 +1812,7 @@ function SigningSlots({ slots, ready }: { slots: readonly SigningSlot[]; ready: 
 
 function WalletPanel({
     wallet, walletAccountKey, account, accountMessage, isAccountBehind,
-    toKey, value, nonce, submitMessage, isSubmitting, spinner,
+    toKey, value, forming, submitMessage, isSubmitting, spinner,
     onCopy, onToKeyChange, onValueChange, onSubmit, onRetry,
 }: {
     wallet: ActiveWallet;
@@ -1859,7 +1822,7 @@ function WalletPanel({
     isAccountBehind: boolean;
     toKey: string;
     value: string;
-    nonce: string;
+    forming: boolean;
     submitMessage: string;
     isSubmitting: boolean;
     spinner: string;
@@ -1893,13 +1856,13 @@ function WalletPanel({
                     <small>
                         {isAccountBehind
                             ? <SpinnerText active spinner={spinner}>updating</SpinnerText>
-                            : verified ? `nonce ${verified.nonce.base.toString()} / ${verified.txCount.toString()} txs` : isNew ? 'new account · demo balance' : '\u00a0'}
+                            : verified ? `generation ${verified.generation.toString()} / ${verified.txCount.toString()} txs` : isNew ? 'new account · demo balance' : '\u00a0'}
                     </small>
                 </div>
                 <div className="wallet__cell">
-                    <span>local nonce</span>
-                    <strong>{nonce}</strong>
-                    <small>next payment</small>
+                    <span>ready slots</span>
+                    <strong>{ready} / {SLOT_COUNT}</strong>
+                    <small>independent payments</small>
                 </div>
                 {verified && (
                     <div className="wallet__evidence account-proof-grid__evidence">
@@ -1930,15 +1893,15 @@ function WalletPanel({
                     <label>
                         <span>to</span>
                         <input value={toKey} onChange={(event) => onToKeyChange(event.target.value)}
-                            placeholder="recipient address" spellCheck={false} autoComplete="off" disabled={isSubmitting} />
+                            placeholder="recipient address" spellCheck={false} autoComplete="off" disabled={forming} />
                     </label>
                     <label>
                         <span>amount</span>
                         <input value={value} onChange={(event) => onValueChange(event.target.value)}
-                            inputMode="numeric" disabled={isSubmitting} />
+                            inputMode="numeric" disabled={forming} />
                     </label>
                     <button className="transfer__submit" type="submit"
-                        disabled={!account || !ready || !toKey.trim() || !value.trim() || isSubmitting}>send</button>
+                        disabled={!account || !ready || !toKey.trim() || !value.trim() || forming}>send</button>
                 </form>
             )}
             {submitMessage && (
@@ -2157,7 +2120,7 @@ function TransactionRecord({
             </div>
             <div className="account-tx-row__meta">
                 <span>value {tx.value}</span>
-                <span>nonce {tx.nonce}</span>
+                <span>{paymentPosition(BigInt(tx.generation), BigInt(tx.position))}</span>
                 <span>{formatClock(tx.submittedAt)}</span>
                 {reason && <span className="tx-record__detail verification-error">{reason}</span>}
                 <ol className="timeline" aria-label="submission progress">
@@ -2200,17 +2163,6 @@ function normalizeAccountInput(value: string): string | null {
         return normalized;
     }
     return null;
-}
-
-function accountNonceState(account: WalletAccountView | null): NonceState {
-    if (!account) {
-        return emptyNonceState();
-    }
-
-    return {
-        base: BigInt(account.nonce.base),
-        bitmap: BigInt(account.nonce.bitmap),
-    };
 }
 
 function accountFromLocation(): string {

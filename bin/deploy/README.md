@@ -210,7 +210,7 @@ When `--spammer` is set, the generated spammer command uses `--relayer-url`,
 Each relayed submitter pins an exact primary validator target and uses its
 background queue. Each stream waits for a terminal result before submitting its
 next batch. Transient failures retry the same encoded batch with backoff, so a
-lost response does not advance the stream's nonces prematurely.
+lost response never causes a second signature for the same position.
 Pinned requests have a connection timeout but no finalization deadline. A stream
 waits while its leader is stalled or foreground traffic keeps its batch queued.
 Size the spammer below the background queue's drain rate. Capacity drops advance
@@ -403,8 +403,8 @@ of the next two views.
 When `--spammer` is used, `spammer.yaml` includes `relayer_url` pointing at
 the relayer secondary and `relayer_submitters: <validators>`. Each relayed
 submitter pins an exact primary validator target and requests single-leader
-routing, so concurrent streams feed different primaries without creating stale
-duplicate nonce copies.
+routing, so concurrent streams feed different primaries without forwarding
+the same batch to several leaders.
 
 Build the deployable binaries before creating the deployment. The aggregate
 targets are the usual deploy path and include the validator, spammer, and

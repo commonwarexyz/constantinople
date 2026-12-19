@@ -7,7 +7,7 @@ export function readStoredHistory(key: string, storage: Storage): SubmittedTrans
         if (version !== 'constantinople.submitted-transactions.v4' || !committee || !wallet || extra.length) return [];
 
         // Committee and wallet bind old reservations to this chain identity. Retired service
-        // addresses do not change which pending transactions may have consumed its nonces.
+        // addresses do not change which payments belong to the wallet.
         const transactions = new Map<string, SubmittedTransaction>();
         for (let index = 0; index < storage.length; index++) {
             const legacy = storage.key(index);

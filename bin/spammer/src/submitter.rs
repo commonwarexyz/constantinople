@@ -426,9 +426,8 @@ mod tests {
     fn test_batch() -> Vec<Tx> {
         let accounts = generate_accounts(4, &commonware_parallel::Sequential);
         let value = NonZeroU64::new(1).expect("test value is non-zero");
-        let mut nonces = vec![0; accounts.len()];
         let mut cursor = 0;
-        sign_batch(&Sequential, &accounts, value, &mut nonces, &mut cursor, 4)
+        sign_batch(&Sequential, &accounts, value, &mut cursor, 4)
     }
 
     async fn spawn_response_server(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {

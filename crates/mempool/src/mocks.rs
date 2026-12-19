@@ -134,14 +134,13 @@ mod tests {
 
     const NAMESPACE: &[u8] = b"mempool-test";
 
-    fn sign_tx(key: &constantinople_primitives::Wallet, nonce: u64) -> VerifiedTransaction<Blake3> {
+    fn sign_tx(key: &constantinople_primitives::Wallet) -> VerifiedTransaction<Blake3> {
         let hasher = &mut Blake3::default();
         let public_key = key.public_key();
         Transaction::new(
             public_key.clone(),
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
-            nonce,
         )
         .seal_and_sign(key, NAMESPACE, hasher)
         .unwrap()
@@ -160,8 +159,8 @@ mod tests {
     #[test]
     fn static_source_drains_batches_in_order() {
         let key = constantinople_primitives::fixtures::wallet(9);
-        let tx1 = sign_tx(&key, 0);
-        let tx2 = sign_tx(&key, 1);
+        let tx1 = sign_tx(&key);
+        let tx2 = sign_tx(&key);
         let mut source = StaticTransactionSource::<blake3::Digest, Identity, Blake3>::new(vec![
             vec![tx1.clone()],
             vec![tx2],
@@ -186,7 +185,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].get(), Some(&tx1));
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].get().map(|tx| tx.value().nonce), Some(1));
+        assert_eq!(second[0].get().map(|tx| tx.value().key.position), Some(1));
         assert!(third.is_empty());
     }
 }

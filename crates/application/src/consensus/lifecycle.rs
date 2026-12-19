@@ -88,7 +88,7 @@ where
 
         // Select from the mempool, then execute the selection best effort
         // against the parent's state: anything inapplicable there fails its
-        // nonce or balance check and is dropped, and the block tops up from
+        // position or balance check and is dropped, and the block tops up from
         // the live mempool toward the proposal budget.
         let seed = input
             .propose(&parent.header, context.round, 0)

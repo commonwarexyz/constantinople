@@ -21,7 +21,6 @@
         "src/gen/account_wasm/*.js",
         "src/codec.ts",
         "src/historyKey.ts",
-        "src/nonce.ts",
         "src/proofRetry.ts"
     ]
 }

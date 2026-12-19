@@ -28,6 +28,15 @@ export class SigningWallet {
         return v1;
     }
     /**
+     * @returns {Uint8Array}
+     */
+    label() {
+        const ret = wasm.signingwallet_label(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
      * @param {Uint8Array} seed
      * @param {bigint} generation
      */
@@ -54,6 +63,15 @@ export class SigningWallet {
     /**
      * @returns {Uint8Array}
      */
+    recovery_key() {
+        const ret = wasm.signingwallet_recovery_key(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * @returns {Uint8Array}
+     */
     reset() {
         const ret = wasm.signingwallet_reset(this.__wbg_ptr);
         if (ret[3]) {
@@ -64,25 +82,15 @@ export class SigningWallet {
         return v1;
     }
     /**
-     * @returns {Uint8Array}
-     */
-    root() {
-        const ret = wasm.signingwallet_root(this.__wbg_ptr);
-        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-        return v1;
-    }
-    /**
      * @param {bigint} position
      * @param {Uint8Array} recipient
      * @param {bigint} amount
-     * @param {bigint} nonce
      * @returns {Uint8Array}
      */
-    sign(position, recipient, amount, nonce) {
+    sign(position, recipient, amount) {
         const ptr0 = passArray8ToWasm0(recipient, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.signingwallet_sign(this.__wbg_ptr, position, ptr0, len0, amount, nonce);
+        const ret = wasm.signingwallet_sign(this.__wbg_ptr, position, ptr0, len0, amount);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
@@ -196,18 +204,16 @@ export function verify_finalization(checkpoint, bytes) {
 
 /**
  * @param {Uint8Array} bytes
- * @returns {Uint8Array}
+ * @returns {any}
  */
 export function verify_transaction(bytes) {
     const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.verify_transaction(ptr0, len0);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
     }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
+    return takeFromExternrefTable0(ret[0]);
 }
 function __wbg_get_imports() {
     const import0 = {
@@ -215,9 +221,6 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_344f42d3211c4765: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_getRandomValues_3f44b700395062e5: function() { return handleError(function (arg0, arg1) {
-            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
-        }, arguments); },
         __wbg_new_b667d279fd5aa943: function(arg0, arg1) {
             const ret = new Error(getStringFromWasm0(arg0, arg1));
             return ret;

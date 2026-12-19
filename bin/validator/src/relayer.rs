@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use commonware_actor::Feedback;
-use commonware_codec::{Decode, EncodeSize, FixedSize, RangeCfg};
+use commonware_codec::{Decode, EncodeSize, RangeCfg};
 use commonware_consensus::{
     Epochable, Reporter, Viewable,
     types::{Epoch, Round, TermLength, View},
@@ -550,11 +550,7 @@ fn max_transaction_count(body_len: usize) -> Option<usize> {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    constantinople_primitives::TransactionPublicKey::SIZE
-        + constantinople_primitives::TransactionPublicKey::SIZE
-        + 1
-        + 1
-        + constantinople_primitives::TransactionSignature::MIN_SIZE
+    SignedTransaction::<Blake3>::MIN_SIZE
 }
 
 fn requested_target_leader(headers: &HeaderMap) -> Option<String> {
@@ -669,19 +665,13 @@ mod tests {
             .collect()
     }
 
-    fn signed_transfer(seed: u64, nonce: u64) -> SignedTransaction<Blake3> {
-        use constantinople_primitives::Transaction;
-
+    fn signed_transfer(seed: u64, position: u64) -> SignedTransaction<Blake3> {
         let sender = wallet(seed);
-        let recipient = wallet(seed + 1).public_key();
-        Transaction::new(
-            sender.public_key(),
-            recipient,
-            core::num::NonZeroU64::new(1).expect("non-zero"),
-            nonce,
-        )
-        .seal_and_sign(&sender, b"relayer-test", &mut Blake3::default())
-        .unwrap()
+        let recipient =
+            constantinople_primitives::AccountKey::from_public_key(&wallet(seed + 1).public_key());
+        sender
+            .sign_reserved(position, recipient, core::num::NonZeroU64::MIN)
+            .unwrap()
     }
 
     async fn spawn_mock_leader(mock: Router) -> String {
@@ -1573,7 +1563,7 @@ mod tests {
                 Duration::from_millis(400),
             );
             let body = (0..4)
-                .map(|nonce| signed_transfer(1, nonce))
+                .map(|position| signed_transfer(1, position))
                 .collect::<Vec<_>>()
                 .encode();
 

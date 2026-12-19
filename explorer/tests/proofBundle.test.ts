@@ -135,7 +135,7 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
         { ...empty(), headers: Array(4097).fill('00') },
         { ...empty(), headers: ['00'.repeat(513)] },
         { ...empty(), transactions: Array(51).fill(rows[0]) },
-        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(563) }] },
+        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(539) }] },
         { ...empty(), transactions: [{ ...rows[0], location: 1 }] },
         ...['-1', '01', '18446744073709551616'].flatMap((value) => [
             { ...empty(), transactions: [{ ...rows[0], senderIndex: value }] },
@@ -156,7 +156,7 @@ test('typed proof inputs enforce bounds before certificate verification', () => 
         (bundle) => { bundle.headers = [new Uint8Array(513)]; },
         (bundle) => { bundle.sequenceNumber = 1n << 64n; },
         (bundle) => { bundle.transactions = Array(51).fill(bundle.transactions[0]); },
-        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(563); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(539); },
         (bundle) => { bundle.transactions[0]!.body = new Uint8Array(); },
         (bundle) => { bundle.transactions[0]!.index = 0x100000000; },
         (bundle) => { bundle.transactions[0]!.location = -1n; },
@@ -386,7 +386,7 @@ nativeTest('transaction details expose authenticated fields and exact owning blo
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     const wire = structuredClone(fixture.transactionBundle);
-    Object.assign(wire.transactions[0]!, { sender: 'ff'.repeat(32), recipient: 'ff'.repeat(32), value: '999', nonce: '999' });
+    Object.assign(wire.transactions[0]!, { sender: 'ff'.repeat(32), recipient: 'ff'.repeat(32), value: '999', position: '999' });
     const details = await verifyTransactionBundle({ ...opts, digest: fixture.transactionDigest }, wire);
     const page = await verifyBlockBundle({ ...opts, height: details.height, offset: 50n }, fixture.descendantLastPage);
     const expected = page.transactions.at(-1)!;
@@ -394,7 +394,8 @@ nativeTest('transaction details expose authenticated fields and exact owning blo
     assert.equal(details.transaction.sender, expected.sender);
     assert.equal(details.transaction.recipient, expected.recipient);
     assert.equal(details.transaction.value, expected.value);
-    assert.equal(details.transaction.nonce, expected.nonce);
+    assert.equal(details.transaction.generation, expected.generation);
+    assert.equal(details.transaction.position, expected.position);
     assert.equal(details.transaction.location, expected.location);
     assert.deepEqual(details.blockDigest, page.block.blockDigest);
     assert.equal(details.target.height, page.target.height);
@@ -492,7 +493,7 @@ nativeTest('a real transaction proof does not authenticate altered saved submiss
     }, fixture.transactionBundle);
     const saved = {
         ...proof.transaction, to: proof.transaction.recipient,
-        value: proof.transaction.value.toString(), nonce: proof.transaction.nonce.toString(),
+        value: proof.transaction.value.toString(), generation: proof.transaction.generation.toString(), position: proof.transaction.position.toString(),
         submittedAt: 1, status: 'finalized',
         certificate: { status: 'verified' }, proof: { status: 'verified' },
     };
@@ -501,7 +502,8 @@ nativeTest('a real transaction proof does not authenticate altered saved submiss
     assert.doesNotThrow(() => assertSubmittedTransactionMatches(restored, proof.transaction));
     for (const changed of [
         { to: 'ff'.repeat(32) }, { value: (proof.transaction.value + 1n).toString() },
-        { nonce: (proof.transaction.nonce + 1n).toString() },
+        { generation: (proof.transaction.generation + 1n).toString() },
+        { position: (proof.transaction.position + 1n).toString() },
     ]) {
         const altered = restoreSubmittedTransaction({ ...saved, ...changed })!;
         assert.ok(altered);
@@ -661,7 +663,7 @@ nativeTest('a first-use slot opening verifies alone and in its block', async () 
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     const wire = fixture.walletBundle;
-    assert.equal(wire.transactions[0]!.body.length / 2, 530);
+    assert.equal(wire.transactions[0]!.body.length / 2, 538);
     const proof = await verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, wire);
     assert.equal(proof.height, 4n);
     const block = await verifyBlockBundle({ ...opts, height: 4n }, fixture.walletBlock);
@@ -670,9 +672,9 @@ nativeTest('a first-use slot opening verifies alone and in its block', async () 
     assert.equal(transaction.sender, transaction.recipient);
     assert.equal(transaction.location, proof.location);
 
-    // The largest initial opening has three payment siblings and the maintenance commitment.
+    // An initial payment fills the signed transaction budget exactly.
     const malformed = structuredClone(wire);
-    malformed.transactions[0]!.body = '00'.repeat(563);
+    malformed.transactions[0]!.body = '00'.repeat(539);
     await assert.rejects(verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, malformed), /oversized signed transaction/);
 });
 
@@ -752,7 +754,7 @@ nativeTest('a self-transfer appears once and untrusted display hints cannot chan
     assert.equal(self.counterparty, fixture.account);
     assert.equal(self.direction, 'sent');
     const hints = structuredClone(fixture.accountBundle);
-    Object.assign(hints.transactions[0]!, { value: '999999', nonce: '999999', sender: 'ff'.repeat(32), recipient: 'ee'.repeat(32), digest: 'dd'.repeat(32), height: '999', index: 999 });
+    Object.assign(hints.transactions[0]!, { value: '999999', position: '999999', sender: 'ff'.repeat(32), recipient: 'ee'.repeat(32), digest: 'dd'.repeat(32), height: '999', index: 999 });
     assert.deepEqual(await verifyAccountBundle(opts, hints), verified);
     const duplicate = structuredClone(fixture.accountBundle);
     duplicate.transactions[1] = { ...duplicate.transactions[0]! };

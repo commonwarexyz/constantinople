@@ -112,10 +112,8 @@ pub fn verify_finalization(checkpoint: Checkpoint, bytes: &[u8]) -> Option<Verif
     })
 }
 
-/// Check the wallet opening and signature before exposing the payment digest.
-pub fn verify_transaction(bytes: &[u8]) -> Option<Digest> {
+/// Authenticate the full signed message before exposing its fields.
+pub fn verify_transaction(bytes: &[u8]) -> Option<SignedTransaction<Blake3>> {
     let tx = SignedTransaction::<Blake3>::decode(Copying(bytes)).ok()?;
-    let digest = tx.message_digest();
-    tx.verify_signature(TRANSACTION_NAMESPACE)
-        .then_some(*digest)
+    tx.verify_signature(TRANSACTION_NAMESPACE).then_some(tx)
 }

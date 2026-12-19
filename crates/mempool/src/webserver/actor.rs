@@ -1305,7 +1305,6 @@ mod tests {
             signer.public_key(),
             recipient,
             NonZeroU64::new(1).expect("non-zero"),
-            0,
         )
         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap();
@@ -1539,12 +1538,11 @@ mod tests {
         let signer = constantinople_primitives::fixtures::wallet(seed);
         let recipient = constantinople_primitives::fixtures::wallet(seed + 100).public_key();
         (0..txs as u64)
-            .map(|nonce| {
+            .map(|_| {
                 Transaction::new(
                     signer.public_key(),
                     recipient.clone(),
                     NonZeroU64::new(1).expect("non-zero"),
-                    nonce,
                 )
                 .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
                 .unwrap()

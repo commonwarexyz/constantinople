@@ -12,10 +12,7 @@ pub use signed::{
 };
 
 mod account;
-pub use account::{
-    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce, SigningState,
-    SlotHead,
-};
+pub use account::{Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, SigningState, SlotHead};
 
 mod history;
 pub use history::TransactionHistoryEntry;
@@ -37,7 +34,7 @@ mod transaction;
 pub use transaction::{SignedTransaction, Transaction, VerifiedTransaction};
 
 /// Signing namespace for transaction signatures.
-pub const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-tx";
+pub const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-tx/v3";
 
 // Finalization consumes the hasher and returns it reset for the next caller.
 fn finalize_in_place<H: commonware_cryptography::Hasher>(hasher: &mut H) -> H::Digest {

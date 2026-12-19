@@ -14,8 +14,8 @@
 //! loaded accounts all or nothing.
 //!
 //! The plan holds each account the body touches once, with its debit and credit
-//! sums and its nonce and history-count effects in block order. Each account is
-//! loaded once, settled once, and written once. If any nonce is refused, any debit
+//! sums and its position and history-count effects in block order. Each account is
+//! loaded once, settled once, and written once. If any position is refused, any debit
 //! exceeds its account's starting balance, or any final balance or history count
 //! overflows, the whole block body is invalid and no partial state is applied.
 //! A proposer instead selects its body one candidate at a time, dropping each

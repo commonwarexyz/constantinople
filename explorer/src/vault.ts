@@ -1,7 +1,7 @@
 import { bytesEqual, fromHex, toArrayBuffer, toHex } from './codec.ts';
 
 const STORE = 'wallets';
-const VERSION = 'constantinople.wallet.v2';
+const VERSION = 'constantinople.wallet.v3';
 const utf8 = new TextEncoder();
 
 interface Binding {
@@ -18,7 +18,7 @@ interface Encrypted extends Binding {
 export interface Journal {
     readonly seed: string;
     generation: string;
-    slots: { step: string; nonce: string | null; payment: string | null }[];
+    slots: { step: string; order: number; payment: string | null }[];
     recovery: { reset: string; marker: string } | null;
 }
 
@@ -136,7 +136,7 @@ async function transact<T>(
 
 export async function listWallets(network: string): Promise<string[]> {
     const keys = await transact(network, 'readonly', (store) => store.getAllKeys());
-    return keys.filter((key): key is string => typeof key === 'string' && /^02[0-9a-f]{64}$/.test(key));
+    return keys.filter((key): key is string => typeof key === 'string' && /^03[0-9a-f]{64}$/.test(key));
 }
 
 async function read(network: string, id: string): Promise<Encrypted | undefined> {

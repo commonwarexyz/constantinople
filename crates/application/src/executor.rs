@@ -6,14 +6,14 @@
 //! [`Selection`](transfers::Selection). `consensus::execution` drives both against the state
 //! database.
 //!
-//! A block settles against the accounts it starts from. Each sender consumes its payments'
-//! nonces in block order through [`Nonce::consume`](constantinople_primitives::Nonce::consume).
+//! Each sender advances its signing slots in block order through
+//! [`SigningState::apply`](constantinople_primitives::SigningState::apply).
 //! Every transfer debits its sender and credits its recipient by its value, even when they are the
 //! same account. A sender's debits must fit the balance it held at the start of the block, so a
 //! credit received in the block, including a self-transfer's, cannot fund a debit in the same
 //! block. Every final balance must fit in a `u64`.
 //!
-//! A maintenance signature resets all signing slots without touching balance or payment nonce.
+//! A maintenance signature resets all signing slots without moving funds.
 //! Every accepted transaction increments the history count of each distinct participant once.
 //! Counts cannot wrap: an exhausted sender or recipient rejects the transfer. An absent key reads
 //! as [`Account::default`]. Every accepted participant differs from its starting account and the
@@ -25,7 +25,7 @@ use commonware_storage::qmdb::any::batch::Slot;
 use constantinople_primitives::{Account, AccountKey, KeyUse, SignedTransaction};
 
 /// The account-level view of one transaction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PreparedTransfer {
     /// Sender account key.
     pub sender: AccountKey,
@@ -33,8 +33,6 @@ pub struct PreparedTransfer {
     pub recipient: AccountKey,
     /// Amount transferred.
     pub value: u64,
-    /// Sender nonce required by the transaction.
-    pub nonce: u64,
     /// The signed key change, applied in block order.
     pub key: KeyUse,
 }
@@ -49,8 +47,7 @@ where
         sender: AccountKey::from_public_key(transfer.sender_lazy().get()?),
         recipient: transfer.recipient(),
         value: transfer.value,
-        key: transfer.key,
-        nonce: transfer.nonce,
+        key: transfer.key.clone(),
     })
 }
 
@@ -66,7 +63,7 @@ pub struct TransferAccount(pub Account);
 impl transfers::Account for TransferAccount {
     /// Only the sender changes signing state. A recipient just advances its history count.
     type Amount = u64;
-    type Effect = Option<(KeyUse, Option<u64>)>;
+    type Effect = Option<KeyUse>;
 
     fn balance(&self) -> u64 {
         self.0.balance
@@ -80,7 +77,7 @@ impl transfers::Account for TransferAccount {
         let Some(tx_count) = self.0.tx_count.checked_add(1) else {
             return false;
         };
-        if effect.is_some_and(|(key, nonce)| !self.0.signing.apply(key, &mut self.0.nonce, nonce)) {
+        if effect.is_some_and(|key| !self.0.signing.apply(&key)) {
             return false;
         }
         self.0.tx_count = tx_count;
@@ -92,7 +89,7 @@ impl Transfer for PreparedTransfer {
     type Key = AccountKey;
     type Account = TransferAccount;
 
-    /// A wallet reset has one participant and changes neither balance nor payment nonce.
+    /// A wallet reset has one participant and leaves its balance unchanged.
     /// A self-transfer credits its sender without applying a second effect.
     fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<TransferAccount>)> {
         let credit = Change::credit(self.value);
@@ -104,8 +101,7 @@ impl Transfer for PreparedTransfer {
         [
             (
                 &self.sender,
-                Change::debit(self.value)
-                    .with_effect(Some((self.key, (self.value != 0).then_some(self.nonce)))),
+                Change::debit(self.value).with_effect(Some(self.key.clone())),
             ),
             (&self.recipient, credit),
         ]

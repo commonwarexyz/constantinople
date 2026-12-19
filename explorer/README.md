@@ -52,8 +52,8 @@ verified slot 3 at step 0
    -> verify step 1 before signing with key 11
 ```
 
-The wallet picks uniformly at random among eight independent slots that
-are ready to sign. Amber marks a slot in use. A green check marks the last
+The wallet picks uniformly at random among the ready slots. It can send
+up to eight payments before receiving any confirmations. Amber marks a slot in use. A green check marks the last
 slot once the browser verifies its new key. A dropped payment can be
 resent byte for byte. Losing a reservation before its signed bytes are
 saved leaves that slot unavailable until recovery. Locking or reloading
@@ -66,7 +66,7 @@ Already settled transfers remain in the account history.
 
 The recovery batch includes a one-unit self-transfer from a fresh disposable
 wallet. The browser verifies that the reset landed no earlier than this marker,
-then checks the new account root and all eight unused positions. An old proof
+then checks the new label, recovery key and all eight unused payment keys. An old proof
 of a previously used generation cannot authorize signing. Interrupted recovery
 resumes with the saved batch on the next sign-in.
 
@@ -101,16 +101,14 @@ finality. A report may carry transaction evidence in the shape `GetTransaction`
 serves. The explorer verifies it with the same certificate and proof checks, so
 the row can show finality before the indexer has published the block. Evidence
 that is absent or fails verification leaves the row waiting for the indexer.
-An unresolved reply or an ambiguous delivery failure keeps the nonce
-reserved while the explorer reconciles the transaction by digest. Submission history survives reloads so
-those reservations and proof retries can continue. Submission records are scoped to the network, wallet and signing generation.
-The explorer does not yet identify transactions replaced by another digest.
-Account nonce advancement and missing indexed metadata do not prove rejection, so
-unresolved submissions keep their reservations. Reload retries proof errors after
-backend or verifier repairs.
+The encrypted journal keeps the slot reserved while the explorer reconciles
+an ambiguous delivery by digest. Only a verified successor makes that slot
+available again. Submission history survives reloads and is scoped to the
+network, wallet and generation. A missing index entry or activity in another
+slot cannot prove rejection.
 
 The wallet keeps verified receipt bytes up to 64 KiB each in tab storage,
-separate from signing keys and nonce reservations. On reload it verifies
+separate from signing keys and slot reservations. On reload it verifies
 each receipt again, fetching missing or invalid proofs by digest. Settled
 transactions covered by the current balance need no extra balance request.
 Clearing settled rows removes their cached receipts.
@@ -120,7 +118,7 @@ A page with activity includes signed transaction bodies and one multiproof.
 The browser starts the transaction verifier while loading a page or submitting
 a transfer. The block feed and balance-only reads skip that download.
 The browser verifies the certificate and proofs locally, recomputes transaction digests,
-and derives sender, recipient, value, and nonce from their authenticated bodies.
+and derives sender, recipient, value, generation and position from their authenticated bodies.
 Each transaction proof authenticates its body digest and both participants'
 history indices. Account rows show the requested account's authenticated index;
 indexer-reported block positions are not displayed. Block and single-transaction
@@ -156,8 +154,7 @@ balance. At zero, copy the address to receive funds, then refresh to see the
 new proof and send again. The certificate cell's age counts up from the certified
 timestamp: red after 60 seconds, amber for a browser clock mismatch. A recent timestamp
 provides an as-of observation, not a guarantee of the globally newest head.
-The transaction nonce remains a local draft. Persisted proof status is reverified
-after a reload.
+The wallet rechecks saved proofs after each reload.
 
 Clicking a homepage block opens its transactions in pages of 50. A block can be
 covered by a later finalization certificate. The response carries the intervening
@@ -178,7 +175,7 @@ terminal error.
 The header search field accepts an account address or transaction hash. A match
 opens its page directly. Search is a navigation hint: the destination verifies
 its certificate and proofs before showing authenticated details. Transaction
-pages display the sender, recipient, value, nonce, and exact block position from
+pages display the sender, recipient, value, signing position and exact block position from
 the verified transaction body and inclusion proof.
 
 ## Configuration
@@ -248,7 +245,7 @@ EXPLORER_FIXTURE_DIR=/tmp/explorer-fixtures just explorer-test
 
 `just explorer-fixtures` exports `proofBundle.json`, `blockFeed.json`, and
 `transactionActivityProof.json` from the indexer tests of this checkout. CI runs
-the same commands on every pull request and push to `main`. The fixtures use 280-byte account values and 48-byte transaction-history values.
+the same commands on every pull request and push to `main`. The fixtures use 216-byte account values and 48-byte transaction-history values.
 The tests identify incompatible older fixtures and report the affected crypto
 checks as skipped; an explicitly supplied directory must use the matching format.
 

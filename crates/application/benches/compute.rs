@@ -44,7 +44,7 @@ use constantinople_application::{
     consensus::{StateBatch, StateDatabase},
     executor::{PreparedTransfer, TransferAccount, account_slots, starting_accounts},
 };
-use constantinople_primitives::{Account, AccountKey, Nonce};
+use constantinople_primitives::{Account, AccountKey};
 use core::num::NonZeroUsize;
 use std::{
     sync::Arc,
@@ -123,13 +123,12 @@ fn key(index: u64) -> AccountKey {
     AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
-const fn transfer(sender: AccountKey, recipient: AccountKey, nonce: u64) -> PreparedTransfer {
+fn transfer(sender: AccountKey, recipient: AccountKey, position: u64) -> PreparedTransfer {
     PreparedTransfer {
-        key: constantinople_primitives::fixtures::key_use(nonce),
+        key: constantinople_primitives::fixtures::key_use(position),
         sender,
         recipient,
         value: 1,
-        nonce,
     }
 }
 
@@ -308,7 +307,7 @@ fn config(strategy: Rayon, cache: CacheRef) -> FixedConfig<EightCap, Rayon> {
     }
 }
 
-/// `n` transfers between accounts, each sender consuming its nonces in order.
+/// `n` transfers between accounts, each sender consuming its positions in order.
 fn transfers(fixture: Fixture, n: usize) -> Vec<PreparedTransfer> {
     let pairs: Vec<(u64, u64)> = match fixture {
         Fixture::Ring => (0..n as u64).map(|i| (i, (i + 1) % ACCOUNTS)).collect(),
@@ -337,14 +336,14 @@ fn transfers(fixture: Fixture, n: usize) -> Vec<PreparedTransfer> {
             .collect(),
     };
 
-    // Every seeded account starts at nonce 0, so sequential nonces let every transfer apply.
-    let mut nonces = vec![0u64; ACCOUNTS as usize];
+    // Every seeded account starts at position 0, so sequential positions let every transfer apply.
+    let mut positions = vec![0u64; ACCOUNTS as usize];
     pairs
         .into_iter()
         .map(|(sender, recipient)| {
-            let nonce = nonces[sender as usize];
-            nonces[sender as usize] += 1;
-            transfer(key(sender), key(recipient), nonce)
+            let position = positions[sender as usize];
+            positions[sender as usize] += 1;
+            transfer(key(sender), key(recipient), position)
         })
         .collect()
 }
@@ -479,7 +478,6 @@ fn main() {
                     Some(Account {
                         signing: Default::default(),
                         balance: 1_000_000,
-                        nonce: Nonce::default(),
                         tx_count: 0,
                     }),
                 );

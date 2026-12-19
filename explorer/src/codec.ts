@@ -1,16 +1,32 @@
 import { verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
+import { EXHAUSTED_STEP, SLOT_COUNT } from './qmdb.ts';
 import { initAccountProofWasm } from './wasm.ts';
 
 const PUBLIC_KEY_BYTES = 33;
 const ACCOUNT_KEY_BYTES = 32;
-const WOTS_C_SCHEME = 2;
+const WOTS_C_SCHEME = 3;
 const MAX_U64 = (1n << 64n) - 1n;
 
 export interface TransactionDraft {
     readonly senderPublicKey: Uint8Array;
     readonly toAccountKey: Uint8Array;
     readonly value: bigint;
-    readonly nonce: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
+}
+
+interface VerifiedTransaction {
+    readonly senderPublicKey: Uint8Array;
+    readonly recipient: Uint8Array;
+    readonly value: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
+    readonly digest: Uint8Array;
+}
+
+/** The native decoder returns fields only after authenticating the exact message. */
+export function verifyTransaction(bytes: Uint8Array): VerifiedTransaction {
+    return verify_transaction(bytes);
 }
 
 export interface EncodedTransaction {
@@ -40,25 +56,27 @@ export function parseU64(value: string, field: string): bigint {
 
 export async function encodeSignedTransaction(
     draft: TransactionDraft,
-    sign: (recipient: Uint8Array, amount: bigint, nonce: bigint) => Promise<Uint8Array>,
+    sign: (recipient: Uint8Array, amount: bigint) => Promise<Uint8Array>,
 ): Promise<EncodedTransaction> {
-    // Check every field before reserving a one-time key. WASM integers wrap at 64 bits.
+    // Check every field before signing. WASM integers wrap at 64 bits.
     await accountKeyFromPublicKey(draft.senderPublicKey);
     assertByteLength(draft.toAccountKey, ACCOUNT_KEY_BYTES, 'recipient account key');
     if (draft.value <= 0n || draft.value > MAX_U64) throw new Error('invalid payment amount');
-    if (draft.nonce < 0n || draft.nonce >= MAX_U64) throw new Error('invalid payment nonce');
+    if (draft.generation < 0n || draft.generation > MAX_U64) throw new Error('invalid wallet generation');
+    if (draft.position < 0n || draft.position >= EXHAUSTED_STEP * BigInt(SLOT_COUNT)) {
+        throw new Error('invalid payment position');
+    }
 
-    // The signer fills in the reserved position and both key commitments before sealing.
+    // A signer must return the payment authorized by this reservation.
     await initAccountProofWasm();
-    const bytes = await sign(draft.toAccountKey, draft.value, draft.nonce);
-    const digestHex = toHex(verify_transaction(bytes));
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (!bytesEqual(bytes.subarray(0, 33), draft.senderPublicKey)
-        || !bytesEqual(bytes.subarray(33, 65), draft.toAccountKey)
-        || view.getBigUint64(65) !== draft.value || view.getBigUint64(73) !== draft.nonce) {
+    const bytes = await sign(draft.toAccountKey, draft.value);
+    const tx = verifyTransaction(bytes);
+    if (!bytesEqual(tx.senderPublicKey, draft.senderPublicKey)
+        || !bytesEqual(tx.recipient, draft.toAccountKey) || tx.value !== draft.value
+        || tx.generation !== draft.generation || tx.position !== draft.position) {
         throw new Error('signed payment does not match draft');
     }
-    return { digestHex, bytes };
+    return { digestHex: toHex(tx.digest), bytes };
 }
 
 export function encodeTransactionBatch(transactions: Uint8Array[]): Uint8Array {

@@ -34,7 +34,7 @@ use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_application::consensus::TransactionHistoryOperation;
 use constantinople_engine::types::{EngineBlock, EngineCodedBlock};
 use constantinople_primitives::{
-    Block, Header as BlockHeader, Nonce, Sealable, StateSyncProof, TRANSACTION_NAMESPACE,
+    Block, Header as BlockHeader, Sealable, StateSyncProof, TRANSACTION_NAMESPACE, Transaction,
     TransactionHistoryEntry,
     epoch::{Identity, PrivateKey},
     fixtures::Committee,
@@ -223,9 +223,9 @@ fn state_boundaries(
             .await
             .unwrap();
         let mut boundaries = Vec::with_capacity(counts.len());
-        let mut nonce = 0;
+        let mut history_index = 0;
         for count in counts {
-            nonce += count;
+            history_index += count;
             let mut batch = db.new_batch();
             if count > 0 {
                 batch = batch.write(
@@ -233,8 +233,7 @@ fn state_boundaries(
                     Some(Account {
                         signing: Default::default(),
                         balance: 100,
-                        nonce: Nonce::new(nonce, 0),
-                        tx_count: nonce,
+                        tx_count: history_index,
                     }),
                 );
             }
@@ -263,7 +262,7 @@ impl Chain {
         let last_epoch = (counts.len() as u64 + 1) / EPOCH_LENGTH;
         let committees = (0..=last_epoch).map(Committee::new).collect::<Vec<_>>();
         let coding = coding_config_for_participants(committees[0].signers.len() as u16);
-        let signer = constantinople_primitives::Wallet::new([7; 32], 3).unwrap();
+        let signer = constantinople_primitives::Wallet::new([7; 32]);
         let sender = signer.public_key();
         let account = AccountKey::from_public_key(&sender);
         let leader = PrivateKey::from_seed(9).public_key();
@@ -285,7 +284,7 @@ impl Chain {
         );
         let mut transaction_end = 1;
         let mut parent_transaction_start = 0;
-        let mut nonce = 0;
+        let mut history_index = 0;
         let mut headers: Vec<Header> = Vec::new();
         let mut commitments = Vec::new();
         let mut parent = Digest::EMPTY;
@@ -303,25 +302,22 @@ impl Chain {
             parent_transaction_start = transaction_end;
             let body = (0..count)
                 .map(|_| {
-                    let transaction = Transaction::<Digest>::new(
-                        sender.clone(),
-                        sender.clone(),
-                        NonZeroU64::MIN,
-                        nonce,
-                    )
-                    .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
-                    .unwrap();
-                    nonce += 1;
+                    let transaction =
+                        Transaction::<Digest>::new(sender.clone(), sender.clone(), NonZeroU64::MIN)
+                            .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+                            .unwrap();
                     transaction
                 })
                 .collect::<Vec<_>>();
             let mut operations = body
                 .iter()
                 .map(|transaction| {
+                    let index = history_index;
+                    history_index += 1;
                     TransactionHistoryOperation::<Blake3>::Append(TransactionHistoryEntry {
                         digest: *transaction.message_digest(),
-                        sender_index: transaction.value().nonce,
-                        recipient_index: transaction.value().nonce,
+                        sender_index: index,
+                        recipient_index: index,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1023,8 +1019,7 @@ async fn generated_search_returns_one_match_and_validates_byte_width() {
         encode_account_meta_row(AccountMetaRow {
             account: [0xab; 32],
             balance: 1,
-            nonce_base: 0,
-            nonce_bitmap: 0,
+            generation: 0,
             qmdb_location: 1,
             tx_count: 0,
             write_height: 1,

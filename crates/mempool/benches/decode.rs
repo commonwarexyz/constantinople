@@ -30,7 +30,7 @@ const SIGNERS: usize = 1024;
 /// wire format relayers post to the ingress endpoints.
 fn encoded_batch(n: usize) -> bytes::Bytes {
     let signers: Vec<Wallet> = (0..SIGNERS as u64)
-        .map(|i| Wallet::new(TestHasher::hash(&[&i.to_be_bytes()]).0, 3).unwrap())
+        .map(|i| Wallet::new(TestHasher::hash(&[&i.to_be_bytes()]).0))
         .collect();
     (0..n)
         .map(|i| {
@@ -40,7 +40,6 @@ fn encoded_batch(n: usize) -> bytes::Bytes {
                 sender.public_key(),
                 recipient,
                 NonZeroU64::new(1).expect("bench value must be non-zero"),
-                i as u64,
             )
             .seal_and_sign(sender, NAMESPACE, &mut TestHasher::default())
             .unwrap()

@@ -52,7 +52,7 @@ test('a finalization report delivers its evidence unverified and only for a fina
     );
 });
 
-test('unsigned admission rejection reports cannot release a nonce reservation', async (t) => {
+test('unsigned admission rejection reports cannot release a signing reservation', async (t) => {
     for (const status of [400, 413, 500, 502, 503, 504]) {
         const response = completed(status, { case: 'rejected', value: {} });
         const fetch = t.mock.method(globalThis, 'fetch', explorerFetch({ submitTransaction() { return response; } }));

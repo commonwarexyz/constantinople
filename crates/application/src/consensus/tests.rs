@@ -34,7 +34,7 @@ use commonware_storage::{
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, AccountKey, Block, Header, LazySignedTransaction, Nonce, Sealable, SealedBlock,
+    Account, AccountKey, Block, Header, LazySignedTransaction, Sealable, SealedBlock,
     SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
     epoch::{Identity, PrivateKey},
     fixtures::{key_use, sized_block_body, wallet},
@@ -147,7 +147,6 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
             Some(Account {
                 signing: Default::default(),
                 balance: 1_000_000,
-                nonce: Nonce::default(),
                 tx_count: 0,
             }),
         );
@@ -227,7 +226,6 @@ fn transfer(sender: &Wallet, recipient: &Wallet, value: u64) -> SignedTransactio
         sender.public_key(),
         recipient.public_key(),
         NonZeroU64::new(value).expect("test value should be non-zero"),
-        0,
     )
     .seal_and_sign(sender, TEST_TX_NS, &mut Blake3::default())
     .unwrap()
@@ -337,16 +335,12 @@ fn propose_rejects_oversized_transaction_source_output() {
         // The application trusts its transaction source. Supply consecutive
         // affordable debits with unchecked signatures to isolate the size guard.
         let sample = transfer(&sender, &recipient, 1);
-        let count = MAXIMUM_BLOCK_SIZE / sample.encode_size() + 1;
+        let count = MAXIMUM_BLOCK_SIZE / SignedTransaction::<Blake3>::MIN_SIZE + 1;
         let transactions = (0..count)
-            .map(|nonce| {
-                let mut payment = Transaction::new(
-                    sender.public_key(),
-                    recipient.public_key(),
-                    NonZeroU64::MIN,
-                    nonce as u64,
-                );
-                payment.key = key_use(payment.nonce);
+            .map(|position| {
+                let mut payment =
+                    Transaction::new(sender.public_key(), recipient.public_key(), NonZeroU64::MIN);
+                payment.key = key_use(position as u64);
                 let unsigned = payment.seal(&mut Blake3::default());
                 SignedTransaction::new_unchecked(unsigned, sample.signature().clone())
             })
@@ -560,12 +554,10 @@ fn verify_rejects_invalid_body() {
             parent: (View::zero(), *parent.seal()),
         };
         let header = unexecuted_child_header(&parent, &consensus_context);
+        let payment = transfer(&sender, &recipient, 1);
         let block = Block::<blake3::Digest, _, Blake3>::new(
             header,
-            vec![
-                transfer(&sender, &recipient, 1),
-                transfer(&sender, &recipient, 2),
-            ],
+            vec![payment.clone(), payment],
             parent.state_sync.clone(),
         )
         .seal(&mut Blake3::default());
@@ -603,14 +595,12 @@ fn replay_rejects_invalid_body() {
             parent: (View::zero(), *parent.seal()),
         };
 
-        // Both transfers spend the sender's nonce 0, so the body cannot settle.
+        // Both transfers spend the sender's position 0, so the body cannot settle.
         let header = unexecuted_child_header(&parent, &consensus_context);
+        let payment = transfer(&sender, &recipient, 1);
         let block = Block::<blake3::Digest, _, Blake3>::new(
             header,
-            vec![
-                transfer(&sender, &recipient, 1),
-                transfer(&sender, &recipient, 2),
-            ],
+            vec![payment.clone(), payment],
             parent.state_sync.clone(),
         )
         .seal(&mut Blake3::default());
@@ -737,12 +727,12 @@ fn propose_drops_inapplicable_and_refills() {
             parent: (View::zero(), *parent.seal()),
         };
 
-        // Both selected transfers consume the same nonce: proposing keeps the
+        // Both candidates spend the same position. The proposer keeps the
         // first, drops the duplicate, and tops the block up from the mempool
         // toward the proposal budget. The proposed block is the applicable
         // subset plus the top-up.
         let keep = transfer(&sender, &recipient, 1);
-        let duplicate = transfer(&sender, &recipient, 2);
+        let duplicate = keep.clone();
         let refill = transfer(&alt_sender, &recipient, 3);
         let mut input =
             StaticTransactionSource::new(vec![vec![keep.clone(), duplicate], vec![refill.clone()]]);
@@ -843,10 +833,10 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
             ..
         } = Box::pin(verify_harness(&context)).await;
         let keep = transfer(&sender, &recipient, 1);
-        let duplicate = transfer(&sender, &recipient, 2);
+        let duplicate = keep.clone();
         let other = transfer(&alt_sender, &recipient, 3);
 
-        // The duplicate consumes the nonce of the transfer before it, so selection drops it.
+        // The duplicate consumes the position of the transfer before it, so selection drops it.
         for (candidates, kept) in [
             (vec![keep.clone(), other.clone()], vec![0, 1]),
             (vec![keep, duplicate, other], vec![0, 2]),
@@ -992,18 +982,19 @@ fn prepare_restages_on_a_replacement_parent() {
         };
 
         // Both parents are children of genesis at view 1. P1 consumes the
-        // sender's nonce 0 and P2 does not.
+        // sender's position 0 and P2 does not.
         let parent_context = SimplexContext {
             round: Round::new(Epoch::zero(), View::new(1)),
             leader: leader.public_key(),
             parent: (View::zero(), genesis.digest()),
         };
+        let transaction = transfer(&sender, &recipient, 1);
         let p1 = app
             .propose_child(
                 (context.child("propose_p1"), parent_context.clone()),
                 Arc::new(genesis.clone()),
                 batches(&dbs).await,
-                &mut TestSource::new(vec![vec![transfer(&sender, &recipient, 1)]]),
+                &mut TestSource::new(vec![vec![transaction.clone()]]),
             )
             .await
             .expect("execution must complete")
@@ -1035,8 +1026,7 @@ fn prepare_restages_on_a_replacement_parent() {
         .seal(&mut Blake3::default());
         let p2_state = p2.merkleized;
 
-        // Each request for view 2 offers the sender's nonce-0 transfer.
-        let transaction = transfer(&sender, &recipient, 2);
+        // Each request for view 2 offers the payment already in P1.
         let child_context = |parent: &TestBlock| SimplexContext {
             round: Round::new(Epoch::zero(), View::new(2)),
             leader: leader.public_key(),
@@ -1074,7 +1064,7 @@ fn prepare_restages_on_a_replacement_parent() {
             panic!("prepare must stage a block on the replacement P2");
         };
 
-        // Each body follows its parent's nonce, so only P2's child carries
+        // Each body follows its parent's position, so only P2's child carries
         // the transfer.
         assert!(body_digests(&on_p1.block).is_empty());
         assert_eq!(
@@ -1128,7 +1118,7 @@ fn prepare_restages_on_a_replacement_parent() {
             )
         );
 
-        // P1 already consumed the nonce, so the block fails on P1's state.
+        // P1 already consumed the position, so the block fails on P1's state.
         let rejected = app
             .verify_child(
                 (context.child("verify_p1"), header.context),
@@ -1443,12 +1433,11 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
     let parent = Block::<blake3::Digest, _, Blake3>::new(
         header,
         (0..3)
-            .map(|nonce| {
+            .map(|position| {
                 Transaction::new(
                     payer.public_key(),
                     to.clone(),
-                    NonZeroU64::new(nonce + 1).expect("test value should be non-zero"),
-                    nonce,
+                    NonZeroU64::new(position + 1).expect("test value should be non-zero"),
                 )
                 .seal_and_sign(
                     &payer,
@@ -1587,7 +1576,7 @@ fn build_timeout_bounds_refill_rounds() {
     deterministic::Runner::default().start(|context| async move {
         let harness = Box::pin(verify_harness(&context)).await;
         let seed_keep = transfer(&harness.sender, &harness.recipient, 1);
-        let seed_dup = transfer(&harness.sender, &harness.recipient, 2);
+        let seed_dup = seed_keep.clone();
         let refill_one = transfer(&harness.alt_sender, &harness.recipient, 3);
         let never_pulled = transfer(&harness.recipient, &harness.sender, 4);
 
@@ -1672,7 +1661,7 @@ fn skip_final_refill_ends_after_a_round_without_drops() {
             parent: (View::zero(), *parent.seal()),
         };
         let keep = transfer(&sender, &recipient, 1);
-        let duplicate = transfer(&sender, &recipient, 2);
+        let duplicate = keep.clone();
         let refill = transfer(&alt_sender, &recipient, 3);
         let unrequested = transfer(&recipient, &sender, 4);
 

@@ -13,7 +13,7 @@ use commonware_codec::{Copying, DecodeExt, FixedSize};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use constantinople_engine::types::EngineBlock;
 use constantinople_primitives::{
-    AccountKey, LazySignedTransaction, Transaction, TransactionHistoryEntry,
+    AccountKey, LazySignedTransaction, Transaction, TransactionHistoryEntry, TransactionSignature,
 };
 use std::collections::BTreeMap;
 use tracing::info_span;
@@ -24,7 +24,8 @@ struct IndexedTransaction<D: Digest> {
     sender: AccountKey,
     to: [u8; AccountKey::SIZE],
     value: u64,
-    nonce: u64,
+    generation: u64,
+    position: u64,
 }
 
 fn block_meta_row<H, P>(
@@ -158,7 +159,8 @@ where
             digest,
             counterparty: receiver,
             value: tx.value,
-            nonce: tx.nonce,
+            generation: tx.generation,
+            position: tx.position,
             qmdb_location,
             account_index: appended.sender_index,
         }));
@@ -171,7 +173,8 @@ where
                 digest,
                 counterparty: sender,
                 value: tx.value,
-                nonce: tx.nonce,
+                generation: tx.generation,
+                position: tx.position,
                 qmdb_location,
                 account_index: appended.recipient_index,
             }));
@@ -195,12 +198,9 @@ where
         reason,
     };
     let signed_bytes = transaction.encoded_signed_transaction();
-    let transaction_size = Transaction::<H::Digest>::SIZE;
-    if signed_bytes.len() < transaction_size {
-        return Err(invalid("signed payload is shorter than a transaction"));
-    }
-
-    let transaction_bytes = &signed_bytes[..transaction_size];
+    let (transaction_bytes, _) = signed_bytes
+        .split_last_chunk::<{ TransactionSignature::SIZE }>()
+        .ok_or_else(|| invalid("signed payload is shorter than a signature"))?;
     // Decode only the signed message. A wallet reset belongs to the sender alone.
     let tx = Transaction::<H::Digest>::decode(Copying(transaction_bytes))
         .map_err(|_| invalid("invalid payment or wallet reset"))?;
@@ -220,7 +220,8 @@ where
         sender,
         to,
         value: tx.value,
-        nonce: tx.nonce,
+        generation: tx.key.generation,
+        position: tx.key.position,
     })
 }
 
@@ -259,7 +260,6 @@ mod tests {
             sender,
             recipient,
             NonZeroU64::new(1).expect("test value should be non-zero"),
-            0,
         )
         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap();
@@ -334,7 +334,7 @@ mod tests {
             let Some(CellValue::FixedSizeBinary(digest)) = row.values.get(4) else {
                 panic!("tx_activity digest should be fixed binary");
             };
-            let Some(CellValue::UInt64(location)) = row.values.get(8) else {
+            let Some(CellValue::UInt64(location)) = row.values.get(9) else {
                 panic!("tx_activity location should be u64");
             };
             assert!(locations.contains(&(digest.clone(), *location)));
@@ -455,24 +455,30 @@ mod tests {
             .filter(|row| row.table == TX_ACTIVITY_TABLE)
             .collect();
         let expected = [
-            (account(1), 0, 40, 8),
-            (account(2), 1, 5, 8),
-            (account(2), 0, 6, 9),
-            (account(3), 1, 20, 9),
-            (account(2), 0, 7, 10),
-            (account(1), 0, 41, 11),
-            (account(2), 1, 8, 11),
+            (account(1), 0, 40, 8, 0),
+            (account(2), 1, 5, 8, 0),
+            (account(2), 0, 6, 9, 0),
+            (account(3), 1, 20, 9, 0),
+            (account(2), 0, 7, 10, 1),
+            (account(1), 0, 41, 11, 1),
+            (account(2), 1, 8, 11, 1),
         ];
         assert_eq!(activity.len(), expected.len());
-        for (row, (account, role, index, location)) in activity.iter().zip(expected) {
+        for (row, (account, role, index, location, position)) in activity.iter().zip(expected) {
             assert!(
                 matches!(row.values.first(), Some(CellValue::FixedSizeBinary(value)) if value.as_slice() == account.as_ref())
             );
             assert!(matches!(row.values.get(3), Some(CellValue::UInt64(value)) if *value == role));
+            assert!(matches!(row.values.get(7), Some(CellValue::UInt64(0))));
             assert!(
-                matches!(row.values.get(8), Some(CellValue::UInt64(value)) if *value == location)
+                matches!(row.values.get(8), Some(CellValue::UInt64(value)) if *value == position)
             );
-            assert!(matches!(row.values.get(9), Some(CellValue::UInt64(value)) if *value == index));
+            assert!(
+                matches!(row.values.get(9), Some(CellValue::UInt64(value)) if *value == location)
+            );
+            assert!(
+                matches!(row.values.get(10), Some(CellValue::UInt64(value)) if *value == index)
+            );
         }
 
         for (position, sender, recipient, reason) in [
@@ -529,7 +535,7 @@ mod tests {
         let mut encoded = Vec::with_capacity(valid.encode_size());
         valid.write(&mut encoded);
 
-        let value_start = TransactionPublicKey::SIZE + AccountKey::SIZE;
+        let value_start = encoded.len() - TransactionSignature::SIZE - u64::SIZE;
         let mut zero_value = encoded.clone();
         zero_value[value_start..value_start + u64::SIZE].fill(0);
         let mut unknown_scheme = encoded;
@@ -582,7 +588,6 @@ mod tests {
             sender,
             recipient,
             NonZeroU64::new(1).expect("test value should be non-zero"),
-            0,
         )
         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap();
@@ -596,7 +601,8 @@ mod tests {
         let lazy = lazy_from_bytes(&transaction);
 
         // The append digest covers the unsigned transaction bytes.
-        let digest = Blake3::hash(&[&transaction[..Transaction::<blake3::Digest>::SIZE]]);
+        let digest =
+            Blake3::hash(&[&transaction[..transaction.len() - TransactionSignature::SIZE]]);
         let block = EngineBlock::from(Sealed::new_unchecked(
             Block {
                 header: test_header(consensus_key.public_key(), non_empty_range!(0u64, 2u64)),
@@ -628,11 +634,15 @@ mod tests {
         transfer_to(seed, seed + 1, 0)
     }
 
-    fn transfer_to(seed: u64, recipient: u64, nonce: u64) -> SignedTransaction<Blake3> {
+    fn transfer_to(seed: u64, recipient: u64, position: u64) -> SignedTransaction<Blake3> {
         let signer = constantinople_primitives::fixtures::wallet(seed);
         let recipient = constantinople_primitives::fixtures::wallet(recipient).public_key();
-        Transaction::<blake3::Digest>::new(signer.public_key(), recipient, NonZeroU64::MIN, nonce)
-            .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+        signer
+            .sign_reserved(
+                position,
+                AccountKey::from_public_key(&recipient),
+                NonZeroU64::MIN,
+            )
             .unwrap()
     }
 

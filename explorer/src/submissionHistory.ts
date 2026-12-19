@@ -33,7 +33,8 @@ export interface SubmittedTransaction {
     readonly digest: string;
     readonly to: string;
     readonly value: string;
-    readonly nonce: string;
+    readonly generation: string;
+    readonly position: string;
     readonly submittedAt: number;
     /** Local time from submission until the relayer reported finalization; not authenticated. */
     readonly reportedInMs: number | null;
@@ -50,11 +51,11 @@ export interface SubmittedTransaction {
 // Saved submission fields must match the body authenticated by the digest lookup.
 export function assertSubmittedTransactionMatches(
     local: SubmittedTransaction,
-    verified: { readonly digest: string; readonly sender: string; readonly recipient: string; readonly value: bigint; readonly nonce: bigint },
+    verified: { readonly digest: string; readonly sender: string; readonly recipient: string; readonly value: bigint; readonly generation: bigint; readonly position: bigint },
 ): void {
     if (local.digest !== verified.digest || local.sender !== verified.sender ||
         local.to !== verified.recipient || BigInt(local.value) !== verified.value ||
-        BigInt(local.nonce) !== verified.nonce) {
+        BigInt(local.generation) !== verified.generation || BigInt(local.position) !== verified.position) {
         throw new Error('saved submission fields do not match the verified transaction');
     }
 }
@@ -311,8 +312,8 @@ export function restoreSubmittedTransaction(value: unknown): SubmittedTransactio
         !isAccountKeyHex(transaction.to) ||
         typeof transaction.value !== 'string' ||
         !isU64Decimal(transaction.value) ||
-        typeof transaction.nonce !== 'string' ||
-        !isU64Decimal(transaction.nonce) ||
+        typeof transaction.generation !== 'string' || !isU64Decimal(transaction.generation) ||
+        typeof transaction.position !== 'string' || !isU64Decimal(transaction.position) ||
         typeof transaction.submittedAt !== 'number' ||
         !Number.isFinite(transaction.submittedAt) ||
         transaction.submittedAt < 0
@@ -326,7 +327,8 @@ export function restoreSubmittedTransaction(value: unknown): SubmittedTransactio
         digest: transaction.digest,
         to: transaction.to,
         value: transaction.value,
-        nonce: transaction.nonce,
+        generation: transaction.generation,
+        position: transaction.position,
         submittedAt: transaction.submittedAt,
         status: 'reconciling',
         detail: 'saved submission',

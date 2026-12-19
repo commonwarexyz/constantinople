@@ -157,7 +157,7 @@ mod tests {
         translator::EightCap,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize};
-    use constantinople_primitives::{Account, AccountKey, Nonce};
+    use constantinople_primitives::{Account, AccountKey};
     use std::sync::Arc;
 
     type Db = StateDatabase<deterministic::Context, Blake3, EightCap, Sequential>;
@@ -193,7 +193,6 @@ mod tests {
         Account {
             signing: Default::default(),
             balance,
-            nonce: Nonce::default(),
             tx_count: 0,
         }
     }
@@ -287,13 +286,12 @@ mod tests {
             // A ring over held and absent accounts, with every sender
             // contended and a self-transfer from every third.
             let mut body = Vec::new();
-            for nonce in 0..3 {
+            for position in 0..3 {
                 body.extend((0..keys.len()).map(|index| PreparedTransfer {
-                    key: constantinople_primitives::fixtures::key_use(nonce),
+                    key: constantinople_primitives::fixtures::key_use(position),
                     sender: keys[index],
                     recipient: keys[(index + 1) % keys.len()],
                     value: 1 + index as u64 % 7,
-                    nonce,
                 }));
             }
             body.extend((0..keys.len()).step_by(3).map(|index| PreparedTransfer {
@@ -301,7 +299,6 @@ mod tests {
                 sender: keys[index],
                 recipient: keys[index],
                 value: 50,
-                nonce: 3,
             }));
 
             // Each plan's key order is the staged read order and the slot

@@ -8,7 +8,7 @@ use rand::{Rng, RngExt};
 pub fn generate_accounts(count: usize, strategy: &impl Strategy) -> Vec<Wallet> {
     let indices: Vec<_> = (0..count).collect();
     strategy.map_collect_vec(indices, |_| {
-        Wallet::new(commonware_utils::sys_rng().random(), 3).expect("valid wallet height")
+        Wallet::new(commonware_utils::sys_rng().random())
     })
 }
 

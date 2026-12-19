@@ -2,14 +2,15 @@ import { authenticated_header } from './gen/account_wasm/constantinople_account_
 import { initAccountProofWasm } from './wasm.ts';
 
 export const SLOT_COUNT = 8;
-const LABEL_BYTES = 16;
-const SLOT_BYTES = 8 + 16;
-const SLOTS_START = 32 + 8 + 32 + LABEL_BYTES;
+export const EXHAUSTED_STEP = (1n << 32n) - 1n;
+const SLOT_BYTES = 4 + 16;
+const SLOTS_START = 3 * 8 + 2 * 16;
 export const ACCOUNT_VALUE_BYTES = SLOTS_START + SLOT_COUNT * SLOT_BYTES;
 
 export interface SigningState {
     readonly generation: bigint;
-    readonly root: Uint8Array;
+    readonly label: Uint8Array;
+    readonly recovery: Uint8Array;
     readonly slots: SlotHead[];
 }
 
@@ -62,7 +63,8 @@ export interface AccountTransactionRow {
     readonly direction: 'sent' | 'received';
     readonly counterparty: string;
     readonly value: bigint;
-    readonly nonce: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
     readonly accountIndex: bigint;
     readonly senderIndex: bigint;
     readonly recipientIndex: bigint;
@@ -76,8 +78,7 @@ export interface AccountTransactionPage {
 
 export interface VerifiedAccountProof {
     readonly balance: bigint;
-    readonly nonce: bigint;
-    readonly nonceBitmap: bigint;
+    readonly generation: bigint;
     readonly txCount: bigint;
     readonly writeHeight: bigint;
     readonly timestampMs: bigint;
@@ -125,26 +126,23 @@ export const DEFAULT_ACCOUNT_BALANCE = 100n;
 
 export function decodeAccountValue(
     value: Uint8Array,
-): Pick<VerifiedAccountProof, 'balance' | 'nonce' | 'nonceBitmap' | 'txCount'> & SigningState {
+): Pick<VerifiedAccountProof, 'balance' | 'txCount'> & SigningState {
     if (value.length !== ACCOUNT_VALUE_BYTES) {
         throw new Error('malformed account proof value');
     }
+    const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
     return {
-        balance: readU64Be(value, 0),
-        nonce: readU64Be(value, 8),
-        nonceBitmap: readU64Be(value, 16),
-        txCount: readU64Be(value, 24),
-        generation: readU64Be(value, 32),
-        root: value.slice(40, 72),
+        balance: view.getBigUint64(0),
+        txCount: view.getBigUint64(8),
+        generation: view.getBigUint64(16),
+        label: value.slice(24, 40),
+        recovery: value.slice(40, 56),
         slots: Array.from({ length: SLOT_COUNT }, (_, i) => {
             const offset = SLOTS_START + SLOT_BYTES * i;
-            const step = readU64Be(value, offset);
-            const commitment = new Uint8Array(32);
-            if (step !== 0n) {
-                commitment.set(value.subarray(SLOTS_START - LABEL_BYTES, SLOTS_START));
-                commitment.set(value.subarray(offset + 8, offset + SLOT_BYTES), LABEL_BYTES);
-            }
-            return { step, commitment };
+            return {
+                step: BigInt(view.getUint32(offset)),
+                commitment: value.slice(offset + 4, offset + SLOT_BYTES),
+            };
         }),
     };
 }

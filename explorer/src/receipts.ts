@@ -2,7 +2,7 @@ import { fromBinary, toBinary } from '@bufbuild/protobuf';
 import { base64Decode, base64Encode } from '@bufbuild/protobuf/wire';
 import { ProofBundleSchema, type ProofBundle } from './gen/constantinople/explorer/v1/explorer_pb.ts';
 
-// Keep optional receipts in the tab, separate from durable nonce reservations.
+// Keep optional receipts in the tab, separate from durable signing reservations.
 // Bound synchronous reads and writes. Larger proofs can be fetched again.
 const MAX_RECEIPT_BYTES = 64 * 1024;
 

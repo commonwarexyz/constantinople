@@ -5,10 +5,9 @@
 //! [`commonware_glue::transfers`], appends transaction-history entries, and returns the merkleized
 //! commitments that consensus proposes, verifies, or applies.
 //!
-//! A body settles against block-start state. Nonces and spends are sender-local, and credits from
-//! the block cannot fund its spends, so which accounts a body changes, and how, follows from its
-//! transfers before any account is read. Verification therefore plans the body, reads every
-//! account it touches once, and settles the whole body or rejects it.
+//! A sender spends only its starting balance and advances its own signing slots.
+//! The transfers identify every affected account before any read. Verification plans the
+//! body, reads each account once, then settles the entire body or rejects it.
 //!
 //! After settlement, a reverse walk of the accepted body assigns each transaction its sender
 //! and recipient indices from the final account counts. History append and state merkleization
@@ -20,8 +19,8 @@
 //! body. The staged merkleize resolves each slot to its key, so the state root depends only on each
 //! key's final value and not on that order.
 //!
-//! A body that cannot settle (a refused nonce, a debit beyond a starting balance, or a final
-//! balance or history count past `u64::MAX`) is rejected whole, with no partial state to reconcile.
+//! A stale position, an unaffordable debit or an overflowing balance or history count
+//! rejects the whole body.
 //! Different plans may report a different offending account and reason, so a rejection only
 //! marks the body invalid. Transaction-history entries append in block order, so their commitment
 //! reflects that order.
@@ -258,7 +257,7 @@ const BUILD_TIMEOUT: Duration = Duration::from_millis(50);
 /// candidate (the supplied selection first, then mempool refills) applies
 /// against block-start account state in block order, and a transaction that
 /// does not apply is dropped without dooming the proposal. A transaction fails
-/// to apply on a malformed encoding, a stale nonce (typically one that already
+/// to apply on a malformed encoding, a stale position (typically one that already
 /// landed in an ancestor block), an unaffordable value, or a credit overflow.
 /// The surviving body settles under all-or-nothing verification to the same
 /// slots.
@@ -411,7 +410,7 @@ where
                             let mut framed = 0usize;
                             let mut dropped = 0usize;
                             let mut candidates = candidates.into_iter();
-                            for (prepared, &kept) in prepared.iter().zip(&applied) {
+                            for (prepared, &kept) in prepared.into_iter().zip(&applied) {
                                 let transaction =
                                     candidates.next().expect("one candidate per transaction");
                                 let Candidate(Some((transfer, digest, size))) = prepared else {
@@ -420,7 +419,7 @@ where
                                 if kept {
                                     included += size;
                                     framed += size.encode_size() + size;
-                                    accepted.push((*transfer, *digest));
+                                    accepted.push((transfer, digest));
                                     body.push(transaction);
                                 } else {
                                     dropped += size;
@@ -486,7 +485,11 @@ where
     let counts = history::tx_counts(&slots);
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
         apply_span.in_scope(|| {
-            let entries = history::entries(accepted.into_iter(), &keys, &counts);
+            let entries = history::entries(
+                accepted.iter().map(|(tx, digest)| (tx, *digest)),
+                &keys,
+                &counts,
+            );
             apply_transaction_entries(transaction_batch, &entries)
         })
     });
@@ -564,7 +567,7 @@ where
     let counts = history::tx_counts(&slots);
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
         apply_span.in_scope(|| {
-            let entries = history::entries(accepted.iter().copied().zip(digests), &keys, &counts);
+            let entries = history::entries(accepted.iter().zip(digests), &keys, &counts);
             apply_transaction_entries(transaction_batch, &entries)
         })
     });
@@ -605,7 +608,7 @@ where
     let counts = history::tx_counts(&slots);
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
         apply_span.in_scope(|| {
-            let entries = history::entries(accepted.iter().copied().zip(digests), &keys, &counts);
+            let entries = history::entries(accepted.iter().zip(digests), &keys, &counts);
             apply_transaction_entries(transaction_batch, &entries)
                 .with_inactivity_floor(transaction_floor)
         })

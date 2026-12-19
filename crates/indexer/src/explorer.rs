@@ -40,8 +40,7 @@ use commonware_utils::sequence::FixedBytes;
 use connectrpc::{ConnectError, ErrorCode};
 use constantinople_engine::types::{EngineCommitment, EngineHeader};
 use constantinople_primitives::{
-    Account, AccountKey, SignedTransaction, Transaction, TransactionHistoryEntry,
-    TransactionSignature,
+    Account, AccountKey, SignedTransaction, TransactionHistoryEntry,
     epoch::{
         EPOCH_LENGTH, Identity, LightVerifier, MAX_PARTICIPANTS, boundary_height, is_boundary,
     },
@@ -100,7 +99,7 @@ const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
 const MAX_PROOF_BYTES: usize = 1024 * 1024;
 
 /// Largest signed transaction encoding the public codec accepts.
-const MAX_TRANSACTION_BYTES: usize = Transaction::<Digest>::SIZE + TransactionSignature::MAX_SIZE;
+const MAX_TRANSACTION_BYTES: usize = SignedTransaction::<Blake3>::MAX_SIZE;
 
 /// Maximum encoded size of one protobuf response.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;

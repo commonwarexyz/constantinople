@@ -75,9 +75,11 @@ signed transaction bodies with a batch of digest-keyed `tx_meta` lookups.
 
 Transaction-history appends contain the message digest followed by two
 big-endian `u64` indices. With BLAKE3 this is a 48-byte value. Account values
-contain balance, nonce base, nonce bitmap, and transaction count, each encoded
-as a big-endian `u64`, for 32 bytes. The publisher indexes the captured values;
-it does not reconstruct authenticated indices from SQL.
+take [216 bytes](../primitives/README.md#account-state). The first three
+big-endian `u64` fields supply the balance, transaction count and wallet
+generation in `account_meta`. Activity rows identify the sender's generation
+and signing position. The publisher reads the history indices from the
+captured appends.
 
 Account pages bind a retained account update to its inclusion block through
 parent headers and the block's state append interval. The account proof's

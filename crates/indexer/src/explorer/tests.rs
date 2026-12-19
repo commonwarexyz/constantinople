@@ -52,7 +52,7 @@ use constantinople_application::consensus::{
 };
 use constantinople_engine::types::{EngineBlock, EngineCodedBlock, LightFinalization};
 use constantinople_primitives::{
-    Block, DEFAULT_ACCOUNT_BALANCE, Header as BlockHeader, Nonce, Sealable, StateSyncProof,
+    Block, DEFAULT_ACCOUNT_BALANCE, Header as BlockHeader, Sealable, StateSyncProof,
     TRANSACTION_NAMESPACE, Transaction, TransactionHistoryEntry,
     epoch::{Identity, LightVerifier, PrivateKey, VoteTree},
     fixtures::{Committee, wallet},
@@ -613,8 +613,8 @@ fn captured_range<Op: Clone + Encode>(
 
 /// A second wallet has a different path length than the other senders.
 fn wallet_transaction() -> SignedTransaction<Blake3> {
-    let signer = constantinople_primitives::Wallet::new([3; 32], 2).unwrap();
-    Transaction::new(signer.public_key(), signer.public_key(), NonZeroU64::MIN, 0)
+    let signer = constantinople_primitives::Wallet::new([3; 32]);
+    Transaction::new(signer.public_key(), signer.public_key(), NonZeroU64::MIN)
         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap()
 }
@@ -630,7 +630,7 @@ async fn fixture_with_counts(
 ) -> Fixture {
     // Derive deterministic consensus, transaction, and leader keys.
     let committee = Committee::new(0);
-    let signer = constantinople_primitives::Wallet::new([7; 32], 3).unwrap();
+    let signer = constantinople_primitives::Wallet::new([7; 32]);
     let sender = signer.public_key();
     let receiver = wallet(8).public_key();
     let account = AccountKey::from_public_key(&sender);
@@ -677,7 +677,7 @@ async fn fixture_with_counts(
         Digest::EMPTY,
         coding_config,
     ));
-    let mut nonce = 0;
+    let mut signing = constantinople_primitives::SigningState::INITIAL;
     let mut balance = 100;
     let mut sender_count = 0;
     let mut recipient_count = 0;
@@ -715,11 +715,10 @@ async fn fixture_with_counts(
                 if to != sender {
                     balance -= 1;
                 }
-                let transaction =
-                    Transaction::<Digest>::new(sender.clone(), to, NonZeroU64::MIN, nonce)
-                        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
-                        .unwrap();
-                nonce += 1;
+                let transaction = Transaction::<Digest>::new(sender.clone(), to, NonZeroU64::MIN)
+                    .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+                    .unwrap();
+                assert!(signing.apply(&transaction.value().key));
                 let entry = TransactionHistoryEntry {
                     digest: *transaction.message_digest(),
                     sender_index: sender_count,
@@ -747,9 +746,8 @@ async fn fixture_with_counts(
             batch = batch.write(
                 account,
                 Some(Account {
-                    signing: constantinople_primitives::SigningState::INITIAL,
+                    signing,
                     balance,
-                    nonce: Nonce::new(nonce, 0),
                     tx_count: sender_count,
                 }),
             );
@@ -758,18 +756,18 @@ async fn fixture_with_counts(
                 Some(Account {
                     signing: constantinople_primitives::SigningState::INITIAL,
                     balance: recipient_count,
-                    nonce: Nonce::default(),
                     tx_count: recipient_count,
                 }),
             );
         }
         if height == 4 {
+            let mut signing = constantinople_primitives::SigningState::INITIAL;
+            assert!(signing.apply(&transactions[1].value().key));
             batch = batch.write(
                 AccountKey::from_public_key(transactions[1].value().sender().unwrap()),
                 Some(Account {
-                    signing: constantinople_primitives::SigningState::INITIAL,
+                    signing,
                     balance: 100,
-                    nonce: Nonce::new(1, 0),
                     tx_count: 1,
                 }),
             );
@@ -1164,7 +1162,7 @@ fn assert_lookup_context_rejected(bundle: &Value, key: AccountKey, block: &Fixtu
     let account = &bundle["account"];
     let proof = hex_bytes_dynamic(account["proof"].as_str().unwrap());
     let operation = hex_bytes_dynamic(account["encodedOperation"].as_str().unwrap());
-    assert_eq!(operation.len(), 313);
+    assert_eq!(operation.len(), 1 + AccountKey::SIZE + Account::SIZE);
     let root = block.block.header.state_root.as_ref();
     let tip = block.block.header.state_range.end() - 1;
     let check = |bytes: &[u8], root: &[u8], key: &[u8], tip, operation: &[u8]| {
@@ -1234,7 +1232,8 @@ fn activity_hint(fixture: &Fixture, transaction_index: usize) -> TxActivityRow {
             .unwrap(),
         counterparty: transaction.recipient().as_ref().try_into().unwrap(),
         value: transaction.value,
-        nonce: transaction.nonce,
+        generation: transaction.key.generation,
+        position: transaction.key.position,
         qmdb_location: block.first_transaction + transaction_index as u64,
     }
 }
@@ -1369,8 +1368,7 @@ fn account_pages_reject_untrusted_sql_hints() {
             let row = encode_account_meta_row(AccountMetaRow {
                 account: fixture.account.as_ref().try_into().unwrap(),
                 balance: 44,
-                nonce_base: 58,
-                nonce_bitmap: 0,
+                generation: 0,
                 qmdb_location: location,
                 tx_count: count,
                 write_height: height,

@@ -126,10 +126,30 @@ fn header_object(header: &finality::ExecutionHeader) -> Result<Object, JsValue> 
 }
 
 #[wasm_bindgen]
-pub fn verify_transaction(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    finality::verify_transaction(bytes)
-        .map(|digest| digest.0.to_vec())
-        .ok_or_else(|| invalid("invalid transaction signature or wallet proof"))
+pub fn verify_transaction(bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let tx = finality::verify_transaction(bytes)
+        .ok_or_else(|| invalid("invalid transaction signature or wallet proof"))?;
+    let value = tx.value();
+    let sender = value.sender().ok_or_else(|| invalid("invalid sender"))?;
+    let recipient = value.recipient();
+
+    // Use the same decoder for draft checks, history and proof verification.
+    let result = Object::new();
+    for (name, bytes) in [
+        ("digest", tx.message_digest().as_ref()),
+        ("senderPublicKey", sender.as_ref()),
+        ("recipient", recipient.as_ref()),
+    ] {
+        Reflect::set(&result, &name.into(), &Uint8Array::from(bytes).into())?;
+    }
+    for (name, number) in [
+        ("value", value.value),
+        ("generation", value.key.generation),
+        ("position", value.key.position),
+    ] {
+        Reflect::set(&result, &name.into(), &BigInt::from(number).into())?;
+    }
+    Ok(result.into())
 }
 
 /// The database commits each slot reservation before calling `sign`.
@@ -143,38 +163,34 @@ impl SigningWallet {
         let seed = seed
             .try_into()
             .map_err(|_| invalid("invalid wallet seed"))?;
-        Wallet::restore(seed, generation)
-            .map(Self)
-            .ok_or_else(|| invalid("invalid wallet"))
+        Ok(Self(Wallet::restore(seed, generation)))
     }
 
     pub fn public_key(&self) -> Vec<u8> {
         self.0.public_key().as_ref().to_vec()
     }
 
-    pub fn root(&self) -> Vec<u8> {
-        self.0.root().0.to_vec()
+    pub fn label(&self) -> Vec<u8> {
+        self.0.label().to_vec()
+    }
+
+    pub fn recovery_key(&self) -> Vec<u8> {
+        self.0.recovery_key().to_vec()
     }
 
     pub fn commitment(&self, position: u64) -> Result<Vec<u8>, JsValue> {
         self.0
             .commitment(position)
-            .map(|root| root.to_vec())
+            .map(|key| key.to_vec())
             .ok_or_else(|| invalid("invalid slot position"))
     }
 
-    pub fn sign(
-        &self,
-        position: u64,
-        recipient: &[u8],
-        amount: u64,
-        nonce: u64,
-    ) -> Result<Vec<u8>, JsValue> {
+    pub fn sign(&self, position: u64, recipient: &[u8], amount: u64) -> Result<Vec<u8>, JsValue> {
         let recipient =
             AccountKey::decode(Copying(recipient)).map_err(|_| invalid("invalid recipient"))?;
         let amount = core::num::NonZeroU64::new(amount).ok_or_else(|| invalid("empty payment"))?;
         self.0
-            .sign_reserved(position, recipient, amount, nonce)
+            .sign_reserved(position, recipient, amount)
             .map(|tx| tx.encode().to_vec())
             .ok_or_else(|| invalid("wallet signing position is spent or unavailable"))
     }
