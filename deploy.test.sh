@@ -76,9 +76,10 @@ assert_pair --rayon-threads 13 "${GENERATE_ARGS[@]}"
 assert_pair --indexer-worker-threads 8 "${GENERATE_ARGS[@]}"
 assert_pair --indexer-rayon-threads 12 "${GENERATE_ARGS[@]}"
 assert_pair --indexer-publisher-rayon-threads 4 "${GENERATE_ARGS[@]}"
+assert_pair --epochs 64 "${GENERATE_ARGS[@]}"
 assert_pair --leader-term-length 1 "${GENERATE_ARGS[@]}"
 assert_pair --spammer-submitters 500 "${GENERATE_ARGS[@]}"
-assert_pair --spammer-accounts 12700 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-accounts 3300 "${GENERATE_ARGS[@]}"
 assert_pair --max-propose-bytes 16777216 "${GENERATE_ARGS[@]}"
 assert_excludes --leader-optimistic-views "${GENERATE_ARGS[@]}"
 assert_excludes --mempool-propose-priority "${GENERATE_ARGS[@]}"
@@ -87,18 +88,19 @@ assert_excludes --max-pool-bytes "${GENERATE_ARGS[@]}"
 assert_pair --spammer-presigned-batches 2 "${GENERATE_ARGS[@]}"
 assert_pair --bandwidth-weighting vpc-1 "${REMOTE_ARGS[@]}"
 
-prepare_case --leader stable
+prepare_case --leader stable --epochs 100
+assert_pair --epochs 100 "${GENERATE_ARGS[@]}"
 assert_pair --leader-term-length 1000000 "${GENERATE_ARGS[@]}"
 assert_pair --leader-optimistic-views 16 "${GENERATE_ARGS[@]}"
 assert_contains --mempool-propose-priority "${GENERATE_ARGS[@]}"
 assert_contains --propose-skip-final-refill "${GENERATE_ARGS[@]}"
 assert_pair --spammer-submitters 200 "${GENERATE_ARGS[@]}"
-assert_pair --spammer-accounts 6300 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-accounts 1600 "${GENERATE_ARGS[@]}"
 assert_pair --max-propose-bytes 8388608 "${GENERATE_ARGS[@]}"
 
 prepare_case --leader stable --max-propose-bytes 16777216
 assert_pair --max-propose-bytes 16777216 "${GENERATE_ARGS[@]}"
-assert_pair --spammer-accounts 12700 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-accounts 3300 "${GENERATE_ARGS[@]}"
 assert_pair --max-pool-bytes 536870912 "${GENERATE_ARGS[@]}"
 
 prepare_case --leader stable --max-pool-bytes 1073741824
@@ -112,12 +114,18 @@ for leader in rotating stable; do
     assert_pair --spammer-accounts 2048 "${GENERATE_ARGS[@]}"
 done
 
-for mapping in "1048576 700" "2097152 1500" "4194304 3100" "8388608 6300" "16777216 12700"; do
+for mapping in "168000 33" "1048576 200" "2097152 400" "4194304 800" "8388608 1600" "16777216 3300" "32505856 6500"; do
     read -r cap accounts <<< "$mapping"
     prepare_case --max-propose-bytes "$cap"
     assert_pair --max-propose-bytes "$cap" "${GENERATE_ARGS[@]}"
     assert_pair --spammer-accounts "$accounts" "${GENERATE_ARGS[@]}"
+    (( 8 * (accounts + accounts / 10) * 562 + 2 * (cap / 434) + 512 <= cap )) ||
+        fail "eight full batches exceed $cap bytes"
 done
+
+# A ring needs two accounts even when fewer than eight batches fit.
+prepare_case --max-propose-bytes 8192
+assert_pair --spammer-accounts 2 "${GENERATE_ARGS[@]}"
 
 prepare_case --max-propose-bytes 4194304 --spammer-accounts 9000
 assert_pair --spammer-accounts 9000 "${GENERATE_ARGS[@]}"
@@ -194,6 +202,7 @@ for option in \
     --indexer-url \
     --store-api-key \
     --adapter-store-api-key \
+    --epochs \
     --validators \
     --regions \
     --leader \
@@ -217,6 +226,7 @@ for mapping in \
     "--indexer-url INDEXER_URL" \
     "--store-api-key STORE_API_KEY" \
     "--adapter-store-api-key ADAPTER_STORE_API_KEY" \
+    "--epochs EPOCHS" \
     "--validators VALIDATORS" \
     "--regions REGIONS" \
     "--leader LEADER" \

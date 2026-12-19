@@ -19,6 +19,9 @@ pub(super) struct AdapterArgs {
     /// URL of the exoware Store to read from.
     #[arg(long)]
     store_url: Option<String>,
+    /// Fetch each page with one transaction multiproof and one body query.
+    #[arg(long)]
+    batch_page_reads: bool,
     /// Base URL of the relayer accepting transaction submissions.
     #[arg(long)]
     relayer_url: Option<String>,
@@ -46,6 +49,8 @@ struct DeployerConfig {
     metrics_port: Option<u16>,
     store_url: String,
     #[serde(default)]
+    batch_page_reads: bool,
+    #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]
     relayer_url: Option<String>,
@@ -53,6 +58,7 @@ struct DeployerConfig {
 
 pub(super) struct Settings {
     pub(super) store_url: String,
+    pub(super) batch_page_reads: bool,
     pub(super) host: IpAddr,
     pub(super) port: u16,
     pub(super) metrics_port: Option<u16>,
@@ -175,7 +181,9 @@ pub(super) fn load_settings(
         _ => return Err(SettingsError::IncompleteDeployerMode),
     };
 
-    // A YAML credential belongs to its configured destination.
+    // The credential and page read policy belong to the configured Store.
+    let batch_page_reads = args.batch_page_reads
+        || (args.store_url.is_none() && deployer.as_ref().is_some_and(|cfg| cfg.batch_page_reads));
     let api_key = deployer
         .as_mut()
         .filter(|_| args.store_url.is_none())
@@ -208,6 +216,7 @@ pub(super) fn load_settings(
 
     Ok(Settings {
         store_url: resolve_named_http_url(&store_url, &hosts_by_name),
+        batch_page_reads,
         host: args.host,
         port,
         metrics_port,
@@ -264,7 +273,7 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "port: {}\nmetrics_port: 9090\nstore_url: http://chain-indexer:8090\nrelayer_url: http://relayer:8080/base\n{key}",
+                "port: {}\nmetrics_port: 9090\nstore_url: http://chain-indexer:8090\nbatch_page_reads: true\nrelayer_url: http://relayer:8080/base\n{key}",
                 profile.default_port + 10_000
             ),
         )
@@ -376,6 +385,7 @@ mod tests {
             .expect("settings should load");
 
             assert_eq!(settings.store_url, "http://cli:8090");
+            assert!(!settings.batch_page_reads);
             assert_eq!(settings.port, profile.default_port + 11_000);
             assert_eq!(settings.metrics_port, Some(9099));
             assert!(settings.api_key.is_none());
@@ -413,6 +423,7 @@ mod tests {
             .expect("settings should load");
 
             assert_eq!(settings.store_url, "http://203.0.113.9:8090/");
+            assert!(settings.batch_page_reads);
             assert_eq!(
                 settings.relayer_url.as_deref(),
                 Some("http://203.0.113.10:8080/base")

@@ -20,8 +20,9 @@ use commonware_storage::{
     mmr,
     qmdb::{
         self,
-        any::{self, unordered::Update, value::FixedEncoding},
+        any::{self, unordered::Update},
         current::proof::OpsRootWitness,
+        value::FixedEncoding,
     },
 };
 use commonware_utils::{bitmap::Prunable, range::NonEmptyRange};
@@ -49,6 +50,8 @@ where
     pub state_range: NonEmptyRange<u64>,
     /// A root of all transactions in the history, including those within this block.
     pub transactions_root: D,
+    /// The next committee's trust anchor, posted only on the last block of an epoch.
+    pub next_epoch: Option<crate::epoch::Checkpoint>,
     /// The active range of the transactions database.
     pub transactions_range: NonEmptyRange<u64>,
 }
@@ -98,6 +101,7 @@ where
             + self.state_range.encode_size()
             + self.transactions_root.encode_size()
             + self.transactions_range.encode_size()
+            + self.next_epoch.encode_size()
     }
 }
 
@@ -116,6 +120,7 @@ where
         self.state_range.write(buf);
         self.transactions_root.write(buf);
         self.transactions_range.write(buf);
+        self.next_epoch.write(buf);
     }
 }
 
@@ -137,6 +142,7 @@ where
             state_range: NonEmptyRange::read(buf)?,
             transactions_root: D::read(buf)?,
             transactions_range: NonEmptyRange::read(buf)?,
+            next_epoch: Option::read(buf)?,
         })
     }
 }
@@ -158,6 +164,7 @@ where
             state_range: u.arbitrary()?,
             transactions_root: u.arbitrary()?,
             transactions_range: u.arbitrary()?,
+            next_epoch: u.arbitrary()?,
         })
     }
 }
@@ -506,36 +513,38 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::epoch::{Identity, PrivateKey};
     use commonware_codec::{Decode, FixedSize};
     use commonware_consensus::{
         simplex::types::Context,
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::{Signer, secp256r1::standard as secp256r1, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::{Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_utils::non_empty_range;
     use rand::{SeedableRng, rngs::StdRng};
 
-    fn test_context() -> Context<sha256::Digest, ed25519::VerifyingKey> {
+    fn test_context() -> Context<blake3::Digest, Identity> {
         let mut rng = StdRng::from_seed([7u8; 32]);
-        let leader = ed25519::SigningKey::random(&mut rng).public_key();
+        let leader = PrivateKey::random(&mut rng).public_key();
         Context {
             round: Round::new(Epoch::zero(), View::zero()),
             leader,
-            parent: (View::zero(), sha256::Digest::EMPTY),
+            parent: (View::zero(), blake3::Digest::EMPTY),
         }
     }
 
-    fn test_header() -> Header<sha256::Digest, sha256::Digest, ed25519::VerifyingKey> {
+    fn test_header() -> Header<blake3::Digest, blake3::Digest, Identity> {
         Header {
             context: test_context(),
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: 42,
             timestamp: 1000,
-            state_root: StateSyncProof::initial::<sha256::Sha256>().root::<sha256::Sha256>(),
+            state_root: StateSyncProof::initial::<Blake3>().root::<Blake3>(),
             state_range: non_empty_range!(0, 1),
-            transactions_root: sha256::Digest::EMPTY,
+            transactions_root: blake3::Digest::EMPTY,
+            next_epoch: None,
             transactions_range: non_empty_range!(0, 1),
         }
     }
@@ -547,9 +556,8 @@ mod tests {
         let mut buf = Vec::with_capacity(header.encode_size());
         header.write(&mut buf);
 
-        let decoded =
-            Header::<sha256::Digest, sha256::Digest, ed25519::VerifyingKey>::decode_cfg(buf, &())
-                .expect("decoding should succeed");
+        let decoded = Header::<blake3::Digest, blake3::Digest, Identity>::decode_cfg(buf, &())
+            .expect("decoding should succeed");
         assert_eq!(decoded, header);
     }
 
@@ -565,39 +573,37 @@ mod tests {
 
     #[test]
     fn block_codec_roundtrip_empty_body() {
-        let block = Block::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::new(
+        let block = Block::<blake3::Digest, Identity, Blake3>::new(
             test_header(),
             vec![],
-            StateSyncProof::initial::<sha256::Sha256>(),
+            StateSyncProof::initial::<Blake3>(),
         );
 
         let mut buf = Vec::with_capacity(block.encode_size());
         block.write(&mut buf);
 
-        let decoded = Block::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::decode_cfg(
-            buf,
-            &BlockCfg::default(),
-        )
-        .expect("decoding should succeed");
+        let decoded =
+            Block::<blake3::Digest, Identity, Blake3>::decode_cfg(buf, &BlockCfg::default())
+                .expect("decoding should succeed");
         assert_eq!(decoded, block);
     }
 
     #[test]
     fn block_decode_authenticates_state_sync_proof() {
-        type TestBlock = Block<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
         let block = TestBlock::new(
             test_header(),
             Vec::new(),
-            StateSyncProof::initial::<sha256::Sha256>(),
+            StateSyncProof::initial::<Blake3>(),
         );
         assert!(block.verify_state_root());
 
         let mut wrong_ops = block.clone();
-        wrong_ops.state_sync.ops_root = sha256::Digest::EMPTY;
+        wrong_ops.state_sync.ops_root = blake3::Digest::EMPTY;
         let mut wrong_witness = block.clone();
-        wrong_witness.state_sync.witness.grafted_root = sha256::Digest::EMPTY;
+        wrong_witness.state_sync.witness.grafted_root = blake3::Digest::EMPTY;
         let mut wrong_root = block.clone();
-        wrong_root.header.state_root = sha256::Digest::EMPTY;
+        wrong_root.header.state_root = blake3::Digest::EMPTY;
         for invalid in [wrong_ops, wrong_witness, wrong_root] {
             assert!(!invalid.verify_state_root());
             assert!(TestBlock::decode_cfg(invalid.encode(), &BlockCfg::default()).is_err());
@@ -614,31 +620,31 @@ mod tests {
 
     #[test]
     fn state_sync_proof_size_bound_covers_chunk_shapes() {
-        let mut proof = StateSyncProof::initial::<sha256::Sha256>();
+        let mut proof = StateSyncProof::initial::<Blake3>();
         for partial in [
             None,
-            Some((1, sha256::Digest::EMPTY)),
-            Some((u64::MAX, sha256::Digest::EMPTY)),
+            Some((1, blake3::Digest::EMPTY)),
+            Some((u64::MAX, blake3::Digest::EMPTY)),
         ] {
             proof.witness.partial_chunk = partial;
-            assert!(proof.encode_size() <= StateSyncProof::<sha256::Digest>::max_encode_size());
+            assert!(proof.encode_size() <= StateSyncProof::<blake3::Digest>::max_encode_size());
         }
         assert_eq!(
             proof.encode_size(),
-            StateSyncProof::<sha256::Digest>::max_encode_size(),
+            StateSyncProof::<blake3::Digest>::max_encode_size(),
         );
     }
 
     #[test]
     fn cloned_block_shares_body_and_preserves_deferred_wire_bytes() {
-        type TestBlock = Block<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
         // Frame two minimum-size transactions of filler bytes that never
         // decode, so the block holds only deferred wire bytes.
         let payload_size =
-            crate::Transaction::<sha256::Digest>::SIZE + crate::TransactionSignature::MIN_SIZE;
+            crate::Transaction::<blake3::Digest>::SIZE + crate::TransactionSignature::MIN_SIZE;
         let mut encoded = test_header().encode().to_vec();
-        StateSyncProof::initial::<sha256::Sha256>().write(&mut encoded);
+        StateSyncProof::initial::<Blake3>().write(&mut encoded);
         2usize.write(&mut encoded);
         for fill in [0xfe, 0xff] {
             payload_size.write(&mut encoded);
@@ -668,10 +674,9 @@ mod tests {
     #[test]
     fn constructed_block_clones_share_materialized_transactions() {
         // Build a block from one signed transaction.
-        let mut rng = StdRng::from_seed([31; 32]);
-        let signer = ed25519::SigningKey::random(&mut rng);
-        let key = crate::TransactionPublicKey::ed25519(signer.public_key());
-        let transaction = crate::Transaction::<sha256::Digest>::new(
+        let signer = crate::Wallet::new([31; 32], 0).unwrap();
+        let key = signer.public_key();
+        let transaction = crate::Transaction::<blake3::Digest>::new(
             key.clone(),
             key,
             core::num::NonZeroU64::MIN,
@@ -680,12 +685,13 @@ mod tests {
         .seal_and_sign(
             &signer,
             crate::TRANSACTION_NAMESPACE,
-            &mut sha256::Sha256::default(),
-        );
+            &mut Blake3::default(),
+        )
+        .unwrap();
         let block = Block::new(
             test_header(),
             vec![transaction],
-            StateSyncProof::initial::<sha256::Sha256>(),
+            StateSyncProof::initial::<Blake3>(),
         );
 
         // A clone shares the body and its decoded transactions.
@@ -700,22 +706,30 @@ mod tests {
 
     #[test]
     fn packed_block_encodes_like_a_block_built_from_values() {
-        use crate::auth::tests::{
-            ed25519_signer, ed25519_transaction, webauthn_signer, webauthn_transaction,
-        };
-        type TestBlock = Block<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
-        // Build a block from decoded values of both signature schemes. Its encoding walks the
-        // values.
-        let transactions = vec![
-            ed25519_transaction(&ed25519_signer(0), 0),
-            webauthn_transaction(&webauthn_signer(0), 1),
-            ed25519_transaction(&ed25519_signer(1), 2),
-        ];
+        // Sign transfers with different authentication path lengths.
+        let transactions = [0, 1, 3]
+            .map(|height| {
+                let signer = crate::Wallet::new([height; 32], height).unwrap();
+                crate::Transaction::new(
+                    signer.public_key(),
+                    signer.public_key(),
+                    core::num::NonZeroU64::MIN,
+                    height.into(),
+                )
+                .seal_and_sign(
+                    &signer,
+                    crate::TRANSACTION_NAMESPACE,
+                    &mut Blake3::default(),
+                )
+                .unwrap()
+            })
+            .to_vec();
         let expected = TestBlock::new(
             test_header(),
             transactions.clone(),
-            StateSyncProof::initial::<sha256::Sha256>(),
+            StateSyncProof::initial::<Blake3>(),
         );
         let encoded = expected.encode();
 
@@ -727,7 +741,7 @@ mod tests {
         LazySignedTransaction::pack(&mut body);
         let packed = TestBlock {
             header: test_header(),
-            state_sync: StateSyncProof::initial::<sha256::Sha256>(),
+            state_sync: StateSyncProof::initial::<Blake3>(),
             body: Arc::new(body),
         };
 
@@ -737,8 +751,8 @@ mod tests {
         assert_eq!(packed.encode_size(), encoded.len());
         assert_eq!(packed, expected);
         assert_eq!(
-            packed.clone().seal(&mut sha256::Sha256::default()).seal(),
-            expected.clone().seal(&mut sha256::Sha256::default()).seal()
+            packed.clone().seal(&mut Blake3::default()).seal(),
+            expected.clone().seal(&mut Blake3::default()).seal()
         );
         let decoded = TestBlock::decode_cfg(packed.encode(), &BlockCfg::default()).unwrap();
         assert_eq!(decoded, expected);
@@ -747,34 +761,14 @@ mod tests {
 
     fn encoded_block_with_size(size: usize) -> Vec<u8> {
         let mut encoded = test_header().encode().to_vec();
-        StateSyncProof::initial::<sha256::Sha256>().write(&mut encoded);
-        let minimum_transaction =
-            crate::Transaction::<sha256::Digest>::SIZE + crate::TransactionSignature::MIN_SIZE;
-        let framed_transaction = minimum_transaction + minimum_transaction.encode_size();
-        let body_bytes = size - encoded.len();
-        let count = body_bytes / framed_transaction;
-        let count = (body_bytes - count.encode_size()) / framed_transaction;
-        count.write(&mut encoded);
-
-        // Deferred transaction bodies isolate the block framing check from signature validation.
-        for _ in 1..count {
-            minimum_transaction.write(&mut encoded);
-            encoded.resize(encoded.len() + minimum_transaction, 0);
-        }
-        let last_size = size - encoded.len() - minimum_transaction.encode_size();
-        assert!(
-            last_size
-                <= crate::Transaction::<sha256::Digest>::SIZE
-                    + crate::TransactionSignature::MAX_SIZE
-        );
-        last_size.write(&mut encoded);
-        encoded.resize(size, 0);
+        StateSyncProof::initial::<Blake3>().write(&mut encoded);
+        crate::fixtures::sized_block_body(size - encoded.len()).write(&mut encoded);
         encoded
     }
 
     #[test]
     fn block_codec_enforces_encoded_size_limit() {
-        type TestBlock = Block<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+        type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
         for size in [MAXIMUM_BLOCK_SIZE - 1, MAXIMUM_BLOCK_SIZE] {
             let mut encoded = encoded_block_with_size(size);
@@ -792,10 +786,10 @@ mod tests {
 
     #[test]
     fn block_encode_size_matches_written() {
-        let block = Block::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::new(
+        let block = Block::<blake3::Digest, Identity, Blake3>::new(
             test_header(),
             vec![],
-            StateSyncProof::initial::<sha256::Sha256>(),
+            StateSyncProof::initial::<Blake3>(),
         );
         let expected = block.encode_size();
 
@@ -805,34 +799,30 @@ mod tests {
     }
 
     #[test]
-    fn block_decode_consumes_webauthn_transaction_bytes() {
-        let mut rng = StdRng::from_seed([9u8; 32]);
-        let signer = secp256r1::PrivateKey::random(&mut rng);
-        let public_key = crate::TransactionPublicKey::secp256r1(signer.public_key());
-        let transaction = crate::Transaction::<sha256::Digest>::new(
-            public_key.clone(),
-            public_key,
-            core::num::NonZeroU64::new(1).expect("test value should be non-zero"),
+    fn block_decode_consumes_wallet_proof_bytes() {
+        let signer = crate::Wallet::new([9; 32], 2).unwrap();
+        let signed = crate::Transaction::new(
+            signer.public_key(),
+            signer.public_key(),
+            core::num::NonZeroU64::MIN,
             0,
-        );
-        let sealed = transaction.seal(&mut sha256::Sha256::default());
-        let signature = crate::TransactionSignature::secp256r1(
-            signer.sign(crate::TRANSACTION_NAMESPACE, sealed.seal().as_ref()),
-            vec![0; 37],
-            br#"{"type":"webauthn.get","challenge":"test"}"#.to_vec(),
         )
-        .expect("test WebAuthn signature should encode");
-        let signed = crate::SignedTransaction::new_unchecked(sealed, signature);
-        let block = Block::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::new(
+        .seal_and_sign(
+            &signer,
+            crate::TRANSACTION_NAMESPACE,
+            &mut Blake3::default(),
+        )
+        .unwrap();
+        let block = Block::<blake3::Digest, Identity, Blake3>::new(
             test_header(),
             vec![signed],
-            StateSyncProof::initial::<sha256::Sha256>(),
+            StateSyncProof::initial::<Blake3>(),
         );
 
         let encoded = block.encode();
         let mut reader = encoded;
         let _decoded =
-            <Block<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256> as commonware_codec::Read>::read_cfg(
+            <Block<blake3::Digest, Identity, Blake3> as commonware_codec::Read>::read_cfg(
                 &mut reader,
                 &BlockCfg::default(),
             )

@@ -29,11 +29,28 @@ Constantinople is a high-throughput account-model blockchain example built on to
 
 | Primitive                                                                                                    | Role                                                     |
 |--------------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
-| [`commonware-consensus`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-consensus) (simplex) | Single-epoch BFT consensus with BLS threshold signatures |
+| [`commonware-consensus`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-consensus) (simplex) | WOTS+C votes with signed epoch transitions |
 | [`commonware-consensus`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-consensus) (marshal) | Erasure-coded broadcast and backfill of finalized blocks |
 | [`commonware-storage`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-storage) (QMDB)        | Merkleized key-value database for state and transactions |
 | [`commonware-glue`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-glue) (stateful)          | Speculative state management and sync                    |
-| [`commonware-p2p`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-p2p) (discovery)           | Authenticated peer-to-peer networking with discovery     |
+| [`commonware-p2p`](https://github.com/commonwarexyz/monorepo/tree/main/commonware-p2p) (lookup)              | SLH-DSA peer identities and WOTS+C streams     |
+
+Every protocol digest uses BLAKE3, including the hash of the encoded block
+header, erasure-coding commitments, QMDB roots and transfer digests. The
+[explorer](./explorer/README.md) checks a quorum of WOTS+C signatures against
+one trusted super root. Each epoch ends with a signed commitment to the next
+root. Each wallet has eight independent payment slots. A payment replaces
+one slot's WOTS+C key. The maintenance key can reset all eight slots without
+moving funds. The [wallet guide](explorer/README.md#wallet-access-and-recovery)
+covers passkey sign-in and offline recovery.
+
+Wallet payments and consensus votes use WOTS+C W256. Peer streams use
+W256Balanced. See [wallet authorization](crates/primitives/README.md#wallet-authorization)
+for the signed fields and sizes.
+
+Start a new network with fresh keys, empty storage directories and new wallets.
+The W256 key derivation, signed messages, account layout and state journal page
+size are incompatible with the W16 demo. Keep its data separate.
 
 ## Packages
 
@@ -48,12 +65,14 @@ Generate a local four-validator network with the indexer secondary, relayer,
 spammer, explorer indexer, and explorer:
 
 ```sh
-cargo run --bin constantinople-deploy -- generate \
-  --validators 4 \
+just explorer-install
+cargo run --release --bin constantinople-deploy -- generate \
+  --validators 4 --epochs 64 \
+  --leader-term-length 1000000 --leader-optimistic-views 4 \
   --indexer \
   --relayer \
   --output-dir ./local \
-  --spammer --spammer-accounts 4096 --spammer-accounts-jitter 0.1 \
+  --spammer --spammer-accounts 32 --spammer-accounts-jitter 0.1 \
   local
 ```
 
@@ -65,7 +84,7 @@ service details.
 
 See [`deploy/README.md`](./bin/deploy/README.md).
 
-See [`PERFORMANCE.md`](./PERFORMANCE.md) for how a fleet performs under different configurations.
+See [`PERFORMANCE.md`](./PERFORMANCE.md) for the 50-validator US benchmark and earlier results.
 
 ## Contributing
 

@@ -9,13 +9,13 @@
 
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use commonware_consensus::{Block, Heightable, simplex, types::Height};
-use commonware_cryptography::{Digestible, Hasher, PublicKey, certificate::Scheme};
+use commonware_cryptography::{Digestible, Hasher, PublicKey, certificate::Verifier};
 use commonware_runtime::{
     Handle, Metrics as RuntimeMetrics, Spawner,
     telemetry::metrics::{Gauge, Histogram, MetricsExt as _},
 };
 use constantinople_engine::types::{EngineBlock, EngineCommitment, EngineHeader};
-use exoware_sdk::{StoreBatchUpload, StoreWriteBatch};
+use exoware_sdk::{StoreWriteBatch, StoreWriteBatchUpload};
 use exoware_simplex::{Finalized, PreparedUpload, SimplexWriter};
 use futures::{StreamExt, stream::FuturesUnordered};
 use std::time::Instant;
@@ -27,7 +27,7 @@ pub struct CertificateReporter<H, P, S>
 where
     H: Hasher + Send + Sync + 'static,
     P: PublicKey + Send + Sync + 'static,
-    S: Scheme + Send + Sync + 'static,
+    S: Verifier + Send + Sync + 'static,
     S::Certificate: Send,
 {
     tx: mpsc::Sender<QueuedUpload<H, P, S>>,
@@ -91,7 +91,7 @@ impl SimplexUploadMetrics {
     where
         H: Hasher,
         P: PublicKey,
-        S: Scheme,
+        S: Verifier,
     {
         self.queue_depth.dec();
         self.input_queue_wait_duration
@@ -121,7 +121,7 @@ impl<H, P, S> CertificateReporter<H, P, S>
 where
     H: Hasher,
     P: PublicKey,
-    S: Scheme,
+    S: Verifier,
 {
     /// Build a reporter and background uploader.
     pub fn connect<Cx: RuntimeMetrics + Spawner>(
@@ -133,7 +133,7 @@ where
     where
         H: Hasher + Send + Sync + 'static,
         P: PublicKey + Send + Sync + 'static,
-        S: Scheme + Send + Sync + 'static,
+        S: Verifier + Send + Sync + 'static,
         S::Certificate: Send + Sync,
     {
         assert!(
@@ -184,7 +184,7 @@ impl<H, P, S> Clone for CertificateReporter<H, P, S>
 where
     H: Hasher,
     P: PublicKey,
-    S: Scheme,
+    S: Verifier,
 {
     fn clone(&self) -> Self {
         Self {
@@ -202,7 +202,7 @@ async fn enqueue_upload<H, P, S>(
 where
     H: Hasher + Send + Sync + 'static,
     P: PublicKey + Send + Sync + 'static,
-    S: Scheme + Send + Sync + 'static,
+    S: Verifier + Send + Sync + 'static,
     S::Certificate: Send,
 {
     let height = upload.block.height().get();
@@ -222,7 +222,7 @@ struct QueuedUpload<H, P, S>
 where
     H: Hasher,
     P: PublicKey,
-    S: Scheme,
+    S: Verifier,
 {
     block: EngineBlock<H, P>,
     finalization: Option<simplex::types::Finalization<S, EngineCommitment<H, P>>>,
@@ -236,7 +236,7 @@ impl<H, P, S> QueuedUpload<H, P, S>
 where
     H: Hasher,
     P: PublicKey,
-    S: Scheme,
+    S: Verifier,
 {
     fn new(
         block: EngineBlock<H, P>,
@@ -265,7 +265,7 @@ async fn run_uploader<Cx, H, P, S>(
     Cx: Spawner,
     H: Hasher + Send + Sync + 'static,
     P: PublicKey + Send + Sync + 'static,
-    S: Scheme + Send + Sync + 'static,
+    S: Verifier + Send + Sync + 'static,
     S::Certificate: Send + Sync,
 {
     let mut uploads = FuturesUnordered::<Handle<()>>::new();
@@ -312,7 +312,7 @@ fn spawn_upload<Cx, H, P, S>(
     Cx: Spawner,
     H: Hasher + Send + Sync + 'static,
     P: PublicKey + Send + Sync + 'static,
-    S: Scheme + Send + Sync + 'static,
+    S: Verifier + Send + Sync + 'static,
     S::Certificate: Send + Sync,
 {
     let client = client.clone();
@@ -354,7 +354,7 @@ fn spawn_upload<Cx, H, P, S>(
 
             let receipt = async {
                 let seq = super::commit_with_retry(
-                    client.store_client().client(),
+                    client.store().client(),
                     &batch,
                     super::CommitKind::Simplex,
                     &commit_metrics,
@@ -396,7 +396,7 @@ fn prepare_and_stage_upload<H, P, S>(
 where
     H: Hasher,
     P: PublicKey,
-    S: Scheme,
+    S: Verifier,
 {
     let height = block.height().get();
     let body_bytes = block.body.encode_size();
@@ -423,7 +423,7 @@ fn prepare_upload<H, P, S>(
 where
     H: Hasher,
     P: PublicKey,
-    S: Scheme,
+    S: Verifier,
 {
     let height = block.height().get();
     let (header, body) = info_span!("indexer.simplex.encode_body", height, body_bytes)
@@ -568,40 +568,30 @@ mod tests {
     use super::*;
     use commonware_codec::Encode as _;
     use commonware_consensus::{
-        simplex::types::{Context as SimplexContext, Finalization, Finalize, Proposal},
+        simplex::types::{Context as SimplexContext, Finalization, Proposal},
         types::{Round, View},
     };
-    use commonware_cryptography::{
-        Digest as _, Signer as _,
-        bls12381::primitives::variant::MinSig,
-        sha256::{Digest as Sha256Digest, Sha256},
-    };
-    use commonware_cryptography_curve25519::signing as ed25519;
-    use commonware_parallel::Sequential;
+    use commonware_cryptography::{Digest as _, Signer as _, blake3::Digest as Blake3Digest};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_runtime::{Runner as _, Supervisor as _, telemetry::metrics::has_metric_value};
     use commonware_utils::{NZU16, non_empty_range};
-    use constantinople_engine::ThresholdScheme;
     use constantinople_primitives::{
         Block, Header, Sealable, StateSyncProof, TRANSACTION_NAMESPACE, Transaction,
-        TransactionPublicKey,
+        epoch::{Identity, LightVerifier, PrivateKey},
+        fixtures::{Committee, wallet},
     };
     use exoware_simplex::SimplexReader;
-    use rand::{SeedableRng, rngs::StdRng};
     use std::{num::NonZeroU64, time::Duration};
 
-    type TestReporter = CertificateReporter<
-        Sha256,
-        ed25519::VerifyingKey,
-        ThresholdScheme<ed25519::VerifyingKey, MinSig>,
-    >;
-    type TestCommitment = EngineCommitment<Sha256, ed25519::VerifyingKey>;
+    type TestReporter = CertificateReporter<Blake3, Identity, LightVerifier>;
+    type TestCommitment = EngineCommitment<Blake3, Identity>;
 
     #[test]
     fn finalized_block_completion_implies_exact_persistence() {
         commonware_runtime::tokio::Runner::new(
             commonware_runtime::tokio::Config::default()
-                .with_worker_threads(1)
-                .with_max_blocking_threads(1),
+                .with_worker_threads(commonware_utils::NZUsize!(1))
+                .with_max_blocking_threads(commonware_utils::NZUsize!(1)),
         )
         .start(|context| async move {
             let store = crate::test_store::GatedIngestStore::open(0..1)
@@ -849,7 +839,8 @@ mod tests {
     #[test]
     fn later_upload_proceeds_while_earlier_commit_is_pending() {
         commonware_runtime::tokio::Runner::new(
-            commonware_runtime::tokio::Config::default().with_worker_threads(1),
+            commonware_runtime::tokio::Config::default()
+                .with_worker_threads(commonware_utils::NZUsize!(1)),
         )
         .start(|context| async move {
             let store = crate::test_store::GatedIngestStore::open(0..1)
@@ -866,12 +857,7 @@ mod tests {
                 .expect("simplex namespace"),
             );
             let (tx, rx) = mpsc::channel(2);
-            let uploader = tokio::spawn(run_uploader::<
-                _,
-                Sha256,
-                ed25519::VerifyingKey,
-                ThresholdScheme<ed25519::VerifyingKey, MinSig>,
-            >(
+            let uploader = tokio::spawn(run_uploader::<_, Blake3, Identity, LightVerifier>(
                 context.child("uploader"),
                 client,
                 rx,
@@ -924,47 +910,47 @@ mod tests {
         });
     }
 
-    fn test_block(height: u64) -> EngineBlock<Sha256, ed25519::VerifyingKey> {
-        let leader = ed25519::SigningKey::from_seed(1).public_key();
-        let signer = ed25519::SigningKey::from_seed(2);
-        let sender = TransactionPublicKey::ed25519(signer.public_key());
-        let transaction = Transaction::<Sha256Digest>::new(
+    fn test_block(height: u64) -> EngineBlock<Blake3, Identity> {
+        let leader = PrivateKey::from_seed(1).public_key();
+        let signer = wallet(2);
+        let sender = signer.public_key();
+        let transaction = Transaction::<Blake3Digest>::new(
             sender.clone(),
             sender,
             NonZeroU64::new(1).expect("transaction value is non-zero"),
             0,
         )
-        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Sha256::default());
-        let state_sync = StateSyncProof::initial::<Sha256>();
+        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+        .unwrap();
+        let state_sync = StateSyncProof::initial::<Blake3>();
         let header = Header {
             context: SimplexContext {
                 round: Round::zero(),
                 leader,
                 parent: (View::zero(), TestCommitment::EMPTY),
             },
-            parent: Sha256Digest::EMPTY,
+            parent: Blake3Digest::EMPTY,
             height,
             timestamp: 0,
-            state_root: state_sync.root::<Sha256>(),
+            state_root: state_sync.root::<Blake3>(),
             state_range: non_empty_range!(0, 1),
-            transactions_root: Sha256Digest::EMPTY,
+            transactions_root: Blake3Digest::EMPTY,
+            next_epoch: None,
             transactions_range: non_empty_range!(0, 2),
         };
-        let block = Block::new(header, vec![transaction], state_sync).seal(&mut Sha256::default());
+        let block = Block::new(header, vec![transaction], state_sync).seal(&mut Blake3::default());
         EngineBlock::from(block)
     }
 
-    /// Finalizes `block` with votes from all four threshold fixture participants.
+    /// Attach the voter paths the browser needs for the certified block.
     fn test_finalization(
-        block: &EngineBlock<Sha256, ed25519::VerifyingKey>,
-    ) -> Finalization<ThresholdScheme<ed25519::VerifyingKey, MinSig>, TestCommitment> {
-        let mut rng = StdRng::from_seed([7; 32]);
-        let (schemes, verifier) =
-            crate::publisher::fixture::threshold(&mut rng, b"indexer-test", 4);
+        block: &EngineBlock<Blake3, Identity>,
+    ) -> Finalization<LightVerifier, TestCommitment> {
+        let committee = Committee::new(0);
         let commitment = TestCommitment::from((
             *block.seal(),
-            Sha256Digest::EMPTY,
-            Sha256Digest::EMPTY,
+            Blake3Digest::EMPTY,
+            Blake3Digest::EMPTY,
             commonware_coding::Config {
                 minimum_shards: NZU16!(1),
                 extra_shards: NZU16!(1),
@@ -975,13 +961,6 @@ mod tests {
             block.header.context.parent.0,
             commitment,
         );
-        let finalizes = schemes
-            .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("sign finalization"))
-            .collect::<Vec<_>>();
-        let finalizes = commonware_utils::iter::NonEmpty::try_new(finalizes.iter())
-            .expect("test finalizations are non-empty");
-        Finalization::from_finalizes(&verifier, finalizes, &Sequential)
-            .expect("assemble finalization")
+        committee.finalize(proposal)
     }
 }

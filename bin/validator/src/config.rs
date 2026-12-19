@@ -1,20 +1,16 @@
 //! YAML-serializable validator configuration.
 
 use ahash::AHashMap;
-use commonware_codec::{Copying, Encode, Read as CodecRead, ReadExt};
-use commonware_cryptography::{
-    Signer,
-    bls12381::{
-        dkg::feldman_desmedt as dkg,
-        primitives::{group::Share, sharing::ModeVersion, variant::MinSig},
-    },
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_codec::{Copying, Decode, DecodeExt, Encode};
+use commonware_cryptography::Signer;
 use commonware_deployer::aws::Hosts;
 use commonware_formatting::{from_hex, hex};
-use commonware_p2p::{Ingress, authenticated::discovery::Bootstrapper};
-use commonware_utils::{NZU32, NZUsize};
-use constantinople_primitives::proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes};
+use commonware_p2p::Address;
+use commonware_utils::{NZUsize, TryCollect, ordered::Map};
+use constantinople_primitives::{
+    epoch::{Identity, PrivateKey, Schedule, VoteSeed},
+    proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes},
+};
 use serde::Deserialize;
 use std::{fmt, net::SocketAddr, num::NonZeroUsize, path::Path};
 
@@ -70,10 +66,6 @@ pub(crate) const fn default_history_page_cache_bytes() -> usize {
     2 * 1024 * 1024 * 1024
 }
 
-pub(crate) const fn default_public_key_cache_size() -> usize {
-    100_000
-}
-
 /// Indexer wiring for a secondary validator.
 ///
 /// Primary (voting) validators ignore this section. Secondaries with
@@ -119,29 +111,27 @@ pub enum StartupModeConfig {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ValidatorConfig {
-    /// Hex-encoded ed25519 private key.
+    /// Hex-encoded SLH-DSA private key.
     pub private_key: String,
-    /// Hex-encoded DKG output (threshold public material).
-    pub dkg_output: String,
-    /// Hex-encoded DKG share for this validator. Empty string `""` indicates
-    /// a secondary (non-voting) validator that holds no share.
-    pub dkg_share: String,
+    /// Hex-encoded public roots for every voting epoch.
+    pub vote_schedule: String,
+    /// Hex-encoded private voting seed. Empty on non-voting nodes.
+    pub vote_seed: String,
     /// Startup sync mode.
     #[serde(default)]
     pub startup: StartupModeConfig,
     /// p2p listen port.
     pub listen_port: u16,
-    /// Hex-encoded ed25519 public key of the genesis leader.
+    /// Hex-encoded SLH-DSA public key of the genesis leader.
     pub genesis_leader: String,
     /// Storage partition prefix for this validator.
     pub partition_prefix: String,
-    /// Number of primary validators (DKG participant count).
+    /// Number of voting validators.
     pub num_validators: u32,
-    /// Hex-encoded ed25519 public keys of the primary (voting) validators,
-    /// in DKG order. Must be identical across every validator config in the
-    /// deployment so all peers agree on the discovery bitvec ordering.
+    /// Hex-encoded SLH-DSA public keys of the primary (voting) validators,
+    /// in voter order. Each peer uses this order to interpret signer indices.
     pub primary_validators: Vec<String>,
-    /// Hex-encoded ed25519 public keys of the secondary (non-voting) validators.
+    /// Hex-encoded SLH-DSA public keys of the secondary (non-voting) validators.
     /// Must be identical across every validator config in the deployment.
     pub secondary_validators: Vec<String>,
     /// Logging verbosity.
@@ -156,7 +146,7 @@ pub struct ValidatorConfig {
     /// Prometheus metrics port.
     #[serde(default = "default_metrics_port")]
     pub metrics_port: u16,
-    /// Maximum encoded block bytes, including framing. At most 16 MiB.
+    /// Maximum encoded block bytes, including framing. At most 31 MiB.
     #[serde(default = "default_max_propose_bytes")]
     pub max_propose_bytes: usize,
     /// Views per leader term. One rotates the leader every view.
@@ -190,15 +180,10 @@ pub struct ValidatorConfig {
     /// the simplex vote journal.
     #[serde(default = "default_history_page_cache_bytes")]
     pub history_page_cache_bytes: usize,
-    /// Capacity of the decompressed secp256r1 (WebAuthn) public key cache.
-    #[serde(default = "default_public_key_cache_size")]
-    pub public_key_cache_size: usize,
     /// Trace sampling rate (0.0..=1.0); 0.0 disables uploads. Only honored in
     /// deployer mode, where the hosts file names a monitoring instance.
     #[serde(default)]
     pub traces: f64,
-    /// Bootstrapper peers used for initial p2p discovery.
-    pub bootstrappers: Vec<NamedBootstrapperEntry>,
     /// Optional indexer wiring. Honored only for secondary (non-voting)
     /// validators when this section is present.
     #[serde(default)]
@@ -216,18 +201,10 @@ pub struct RelayerConfig {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RelayerLeaderConfig {
-    /// Hex-encoded ed25519 public key of the target leader.
+    /// Hex-encoded SLH-DSA public key of the target leader.
     pub public_key: String,
     /// Relayer URL for submitting to this leader.
     pub url: String,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct NamedBootstrapperEntry {
-    /// Hex-encoded ed25519 public key of the bootstrapper.
-    pub public_key: String,
-    /// Host name used to resolve the bootstrapper's address.
-    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,26 +228,23 @@ struct PeersFile {
 
 /// Decoded key material and network info ready for use by the engine.
 pub struct DecodedConfig {
-    /// This validator's ed25519 private key.
-    pub signer: ed25519::SigningKey,
-    /// This validator's ed25519 public key.
-    pub public_key: ed25519::VerifyingKey,
-    /// Decoded DKG output (threshold public material).
-    pub dkg_output: dkg::Output<MinSig, ed25519::VerifyingKey>,
-    /// DKG share for this validator. `None` for secondary (non-voting) validators.
-    pub share: Option<Share>,
+    /// This validator's SLH-DSA private key.
+    pub signer: PrivateKey,
+    /// This validator's SLH-DSA public key.
+    pub public_key: Identity,
+    /// Ordered voter roots, bound to the local signing seed on primaries.
+    pub schedule: Schedule,
+    pub is_primary: bool,
     /// Genesis leader public key.
-    pub genesis_leader: ed25519::VerifyingKey,
+    pub genesis_leader: Identity,
     /// Local p2p bind address.
     pub listen_bind: SocketAddr,
     /// Advertised p2p address other peers dial.
     pub listen_advertise: SocketAddr,
-    /// Primary (voting) validators in DKG order.
-    pub primary_participants: Vec<ed25519::VerifyingKey>,
+    /// Primary (voting) validators in voter order.
+    pub primary_participants: Map<Identity, Address>,
     /// Secondary (non-voting) validators.
-    pub secondary_participants: Vec<ed25519::VerifyingKey>,
-    /// Bootstrapper peers with resolved addresses.
-    pub bootstrappers: Vec<Bootstrapper<ed25519::VerifyingKey>>,
+    pub secondary_participants: Map<Identity, Address>,
     /// Storage partition prefix for this validator.
     pub partition_prefix: String,
 }
@@ -290,7 +264,7 @@ pub struct LoadedConfig {
     pub http_listen: SocketAddr,
     /// Prometheus metrics bind address.
     pub metrics_listen: SocketAddr,
-    /// Maximum encoded block bytes, including framing. At most 16 MiB.
+    /// Maximum encoded block bytes, including framing. At most 31 MiB.
     pub max_propose_bytes: usize,
     /// Views per leader term. One rotates the leader every view.
     pub leader_term_length: std::num::NonZeroU32,
@@ -312,8 +286,6 @@ pub struct LoadedConfig {
     /// block, finalization, and marshal archives, transaction history, and
     /// the simplex vote journal.
     pub history_page_cache_bytes: usize,
-    /// Capacity of the decompressed secp256r1 (WebAuthn) public key cache.
-    pub public_key_cache_size: usize,
     /// OTLP traces endpoint and sampling rate, when trace uploads are enabled.
     pub otel: Option<(String, f64)>,
     /// Whether logs are emitted as JSON.
@@ -330,36 +302,14 @@ fn decode_hex(field_name: &str, hex_str: &str) -> Vec<u8> {
     from_hex(hex_str).unwrap_or_else(|| panic!("bad {field_name} hex"))
 }
 
-fn decode_private_key(hex_str: &str) -> ed25519::SigningKey {
+fn decode_private_key(hex_str: &str) -> PrivateKey {
     let bytes = decode_hex("private_key", hex_str);
-    ed25519::SigningKey::read(&mut Copying(&bytes)).expect("failed to decode private key")
+    PrivateKey::decode(Copying(&bytes)).expect("failed to decode private key")
 }
 
-fn decode_dkg_output(
-    hex_str: &str,
-    num_validators: u32,
-) -> dkg::Output<MinSig, ed25519::VerifyingKey> {
-    let bytes = decode_hex("dkg_output", hex_str);
-    dkg::Output::read_cfg(
-        &mut Copying(&bytes),
-        &(NZU32!(num_validators), ModeVersion::v0()),
-    )
-    .expect("failed to decode DKG output")
-}
-
-/// Decode an optional DKG share. Returns `None` for the empty string, which is
-/// how secondary validators are marked in the YAML schema.
-fn decode_share_opt(hex_str: &str) -> Option<Share> {
-    if hex_str.is_empty() {
-        return None;
-    }
-    let bytes = decode_hex("dkg_share", hex_str);
-    Some(Share::read(&mut Copying(&bytes)).expect("failed to decode DKG share"))
-}
-
-fn decode_public_key(field_name: &str, hex_str: &str) -> ed25519::VerifyingKey {
+fn decode_public_key(field_name: &str, hex_str: &str) -> Identity {
     let bytes = decode_hex(field_name, hex_str);
-    ed25519::VerifyingKey::read(&mut Copying(&bytes)).expect("failed to decode public key")
+    Identity::decode(Copying(&bytes)).expect("failed to decode public key")
 }
 
 fn load_validator_config(path: &Path) -> ValidatorConfig {
@@ -399,15 +349,55 @@ fn resolve_named_http_url(url: &str, hosts_by_name: &AHashMap<&str, std::net::Ip
 fn decode_with_network(
     config: ValidatorConfig,
     public_listen: SocketAddr,
-    primary_participants: Vec<ed25519::VerifyingKey>,
-    secondary_participants: Vec<ed25519::VerifyingKey>,
-    bootstrappers: Vec<Bootstrapper<ed25519::VerifyingKey>>,
+    primary_participants: Vec<Identity>,
+    secondary_participants: Vec<Identity>,
+    resolve: impl Fn(&str) -> SocketAddr,
     otel: Option<(String, f64)>,
     json_logs: bool,
 ) -> LoadedConfig {
     let signer = decode_private_key(&config.private_key);
     let public_key = signer.public_key();
-    let dkg_output = decode_dkg_output(&config.dkg_output, config.num_validators);
+    // A node can sign only for its own registered voting trees.
+    let encoded = decode_hex("vote_schedule", &config.vote_schedule);
+    let mut schedule: Schedule = Schedule::decode_cfg(Copying(&encoded), &config.num_validators)
+        .expect("invalid voting schedule");
+    let peers = |names: Vec<Identity>| -> Map<Identity, Address> {
+        names
+            .into_iter()
+            .map(|name| {
+                let address = resolve(&hex(&name.encode()));
+                (name, Address::Symmetric(address))
+            })
+            .try_collect()
+            .expect("duplicate peer")
+    };
+    let primary_participants = peers(primary_participants);
+    let secondary_participants = peers(secondary_participants);
+    assert_eq!(
+        schedule.participants(),
+        primary_participants.keys(),
+        "voting roster does not match primary validators"
+    );
+    assert!(
+        schedule.checkpoints().len() >= 2,
+        "missing successor registration"
+    );
+    let is_primary = primary_participants.get_value(&public_key).is_some();
+    assert_eq!(
+        is_primary,
+        !config.vote_seed.is_empty(),
+        "only voting validators need a seed"
+    );
+    if is_primary {
+        let seed = VoteSeed::new(
+            decode_hex("vote_seed", &config.vote_seed)
+                .try_into()
+                .expect("expected 32-byte vote seed"),
+        );
+        schedule = schedule
+            .with_signer(&public_key, &seed)
+            .expect("voting seed does not match registered roots");
+    }
     assert!(
         config.max_propose_bytes <= MAXIMUM_BLOCK_SIZE,
         "max_propose_bytes {} exceeds encoded block limit {MAXIMUM_BLOCK_SIZE}",
@@ -418,8 +408,7 @@ fn decode_with_network(
         "max_propose_bytes {} is too small for an encoded empty block",
         config.max_propose_bytes,
     );
-    let share = decode_share_opt(&config.dkg_share);
-    if share.is_some() && config.relayer.is_some() {
+    if is_primary && config.relayer.is_some() {
         panic!("relayer config is only valid on secondary validators");
     }
     if config.indexer.is_some() && config.relayer.is_some() {
@@ -440,14 +429,13 @@ fn decode_with_network(
         decoded: DecodedConfig {
             signer,
             public_key,
-            dkg_output,
-            share,
+            schedule,
+            is_primary,
             genesis_leader,
             listen_bind,
             listen_advertise: public_listen,
             primary_participants,
             secondary_participants,
-            bootstrappers,
             partition_prefix: config.partition_prefix,
         },
         startup: config.startup,
@@ -466,7 +454,6 @@ fn decode_with_network(
         state_page_cache_bytes: config.state_page_cache_bytes,
         history_page_cache_bytes: config.history_page_cache_bytes,
         max_pool_bytes: config.max_pool_bytes,
-        public_key_cache_size: config.public_key_cache_size,
         otel,
         json_logs,
         deployer_managed: json_logs,
@@ -480,8 +467,8 @@ fn decode_with_network(
 fn decode_participants(
     primary_hex: &[String],
     secondary_hex: &[String],
-    self_key: &ed25519::VerifyingKey,
-) -> (Vec<ed25519::VerifyingKey>, Vec<ed25519::VerifyingKey>) {
+    self_key: &Identity,
+) -> (Vec<Identity>, Vec<Identity>) {
     let primary = primary_hex
         .iter()
         .map(|hex_str| decode_public_key("primary_validators", hex_str))
@@ -530,25 +517,17 @@ pub fn load_local_config(peers_path: &Path, config_path: &Path) -> LoadedConfig 
     let public_listen = parse_socket("self p2p", &self_peer.p2p);
     let _self_http = parse_socket("self http", &self_peer.http);
 
-    let bootstrappers = config
-        .bootstrappers
-        .iter()
-        .map(|bootstrapper| {
-            let public_key = decode_public_key("bootstrapper public_key", &bootstrapper.public_key);
-            let peer = peers_by_name
-                .get(&bootstrapper.name)
-                .unwrap_or_else(|| panic!("missing bootstrapper peer '{}'", bootstrapper.name));
-            let address = parse_socket("bootstrapper p2p", &peer.p2p);
-            (public_key, Ingress::Socket(address))
-        })
-        .collect();
-
     decode_with_network(
         config,
         public_listen,
         primary_participants,
         secondary_participants,
-        bootstrappers,
+        |name| {
+            let peer = peers_by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing validator peer '{name}'"));
+            parse_socket("validator p2p", &peer.p2p)
+        },
         None,
         false,
     )
@@ -588,19 +567,7 @@ pub fn load_deployer_config(hosts_path: &Path, config_path: &Path) -> LoadedConf
         .unwrap_or_else(|| panic!("missing self host '{self_name}'"));
     let public_listen = SocketAddr::new(*self_ip, config.listen_port);
 
-    let bootstrappers = config
-        .bootstrappers
-        .iter()
-        .map(|bootstrapper| {
-            let public_key = decode_public_key("bootstrapper public_key", &bootstrapper.public_key);
-            let ip = hosts_by_name
-                .get(bootstrapper.name.as_str())
-                .unwrap_or_else(|| panic!("missing bootstrapper host '{}'", bootstrapper.name));
-            let address = SocketAddr::new(*ip, config.listen_port);
-            (public_key, Ingress::Socket(address))
-        })
-        .collect();
-
+    let listen_port = config.listen_port;
     let otel = (config.traces > 0.0).then(|| {
         (
             format!("http://{}:4318/v1/traces", hosts.monitoring.private),
@@ -613,7 +580,12 @@ pub fn load_deployer_config(hosts_path: &Path, config_path: &Path) -> LoadedConf
         public_listen,
         primary_participants,
         secondary_participants,
-        bootstrappers,
+        |name| {
+            let ip = hosts_by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing validator host '{name}'"));
+            SocketAddr::new(*ip, listen_port)
+        },
         otel,
         true,
     )
@@ -622,24 +594,19 @@ pub fn load_deployer_config(hosts_path: &Path, config_path: &Path) -> LoadedConf
 #[cfg(test)]
 mod tests {
     use super::{
-        IndexerConfig, NamedBootstrapperEntry, StartupModeConfig, ValidatorConfig,
-        default_history_page_cache_bytes, default_max_pool_bytes, default_max_propose_bytes,
-        default_public_key_cache_size, default_state_page_cache_bytes, default_upload_budget_bytes,
-        default_upload_max_in_flight, load_deployer_config, load_local_config,
+        IndexerConfig, StartupModeConfig, ValidatorConfig, default_history_page_cache_bytes,
+        default_max_pool_bytes, default_max_propose_bytes, default_state_page_cache_bytes,
+        default_upload_budget_bytes, default_upload_max_in_flight, load_deployer_config,
+        load_local_config,
     };
     use commonware_codec::Encode;
-    use commonware_cryptography::{
-        Signer,
-        bls12381::{
-            dkg::feldman_desmedt as dkg,
-            primitives::{group::Share, sharing::Mode, variant::MinSig},
-        },
-    };
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::Signer;
     use commonware_formatting::hex;
-    use commonware_utils::{N3f1, TryCollect};
+    use constantinople_primitives::{
+        epoch::{Identity, PrivateKey},
+        fixtures::{rosters, vote_seed},
+    };
     use std::{
-        collections::BTreeMap,
         fs,
         net::SocketAddr,
         path::PathBuf,
@@ -690,49 +657,39 @@ mod tests {
         std::env::temp_dir().join(format!("{prefix}-{process}-{unique}-{counter}{suffix}"))
     }
 
-    /// Test fixture: a validator cluster with `primary_count` primaries and
-    /// `secondary_count` secondaries. Primary seeds 0..primary_count, secondary
-    /// seeds 1_000_000..1_000_000+secondary_count (matches deploy-side offsets).
+    /// Primaries and secondaries have disjoint identity seeds.
     struct Cluster {
-        primary_signers: Vec<ed25519::SigningKey>,
-        primary_keys: Vec<ed25519::VerifyingKey>,
-        secondary_signers: Vec<ed25519::SigningKey>,
-        secondary_keys: Vec<ed25519::VerifyingKey>,
-        dkg_output_hex: String,
-        shares: BTreeMap<ed25519::VerifyingKey, Share>,
+        primary_signers: Vec<PrivateKey>,
+        primary_keys: Vec<Identity>,
+        secondary_signers: Vec<PrivateKey>,
+        secondary_keys: Vec<Identity>,
+        vote_schedule_hex: String,
     }
 
     impl Cluster {
         fn new(primary_count: u64, secondary_count: u64) -> Self {
             let primary_signers = (0..primary_count)
-                .map(ed25519::SigningKey::from_seed)
+                .map(PrivateKey::from_seed)
                 .collect::<Vec<_>>();
             let primary_keys = primary_signers
                 .iter()
                 .map(Signer::public_key)
                 .collect::<Vec<_>>();
             let secondary_signers = (0..secondary_count)
-                .map(|i| ed25519::SigningKey::from_seed(1_000_000 + i))
+                .map(|i| PrivateKey::from_seed(1_000_000 + i))
                 .collect::<Vec<_>>();
             let secondary_keys = secondary_signers
                 .iter()
                 .map(Signer::public_key)
                 .collect::<Vec<_>>();
 
-            let participants = primary_keys.clone().into_iter().try_collect().unwrap();
-            let mut rng = commonware_utils::test_rng();
-            let (dkg_output, raw_shares) =
-                dkg::deal::<MinSig, _, N3f1>(&mut rng, Mode::NonZeroCounter, participants)
-                    .expect("DKG deal failed");
-            let shares = raw_shares.into_iter().collect();
-
+            let vote_schedule = rosters(&primary_keys, 1);
             Self {
                 primary_signers,
                 primary_keys,
                 secondary_signers,
                 secondary_keys,
-                dkg_output_hex: hex(&dkg_output.encode()),
-                shares,
+                vote_schedule_hex: hex(&vote_schedule.encode()),
             }
         }
 
@@ -750,19 +707,14 @@ mod tests {
                 .collect()
         }
 
-        /// Build a [`ValidatorConfig`] for primary slot `index`, with the given bootstrapper list.
-        fn primary_config(
-            &self,
-            index: usize,
-            startup: StartupModeConfig,
-            bootstrappers: Vec<NamedBootstrapperEntry>,
-        ) -> ValidatorConfig {
+        /// Build a [`ValidatorConfig`] for primary slot `index`.
+        fn primary_config(&self, index: usize, startup: StartupModeConfig) -> ValidatorConfig {
             let signer = &self.primary_signers[index];
-            let share = self.shares.get(&self.primary_keys[index]).expect("share");
+            let seed = vote_seed(&self.primary_keys[index]);
             ValidatorConfig {
                 private_key: hex(&signer.encode()),
-                dkg_output: self.dkg_output_hex.clone(),
-                dkg_share: hex(&share.encode()),
+                vote_schedule: self.vote_schedule_hex.clone(),
+                vote_seed: seed.expose(|seed| hex(seed)),
                 startup,
                 listen_port: 9000,
                 genesis_leader: hex(&self.primary_keys[0].encode()),
@@ -785,26 +737,19 @@ mod tests {
                 state_page_cache_bytes: default_state_page_cache_bytes(),
                 history_page_cache_bytes: default_history_page_cache_bytes(),
                 max_pool_bytes: default_max_pool_bytes(),
-                public_key_cache_size: default_public_key_cache_size(),
                 traces: 0.0,
-                bootstrappers,
                 indexer: None,
                 relayer: None,
             }
         }
 
-        /// Build a [`ValidatorConfig`] for secondary slot `index` (no share).
-        fn secondary_config(
-            &self,
-            index: usize,
-            startup: StartupModeConfig,
-            bootstrappers: Vec<NamedBootstrapperEntry>,
-        ) -> ValidatorConfig {
+        /// Build a secondary config without a voting seed.
+        fn secondary_config(&self, index: usize, startup: StartupModeConfig) -> ValidatorConfig {
             let signer = &self.secondary_signers[index];
             ValidatorConfig {
                 private_key: hex(&signer.encode()),
-                dkg_output: self.dkg_output_hex.clone(),
-                dkg_share: String::new(),
+                vote_schedule: self.vote_schedule_hex.clone(),
+                vote_seed: String::new(),
                 startup,
                 listen_port: 9000,
                 genesis_leader: hex(&self.primary_keys[0].encode()),
@@ -827,39 +772,29 @@ mod tests {
                 state_page_cache_bytes: default_state_page_cache_bytes(),
                 history_page_cache_bytes: default_history_page_cache_bytes(),
                 max_pool_bytes: default_max_pool_bytes(),
-                public_key_cache_size: default_public_key_cache_size(),
                 traces: 0.0,
-                bootstrappers,
                 indexer: None,
                 relayer: None,
             }
         }
     }
 
-    fn bootstrapper_entry(public_key: &ed25519::VerifyingKey) -> NamedBootstrapperEntry {
-        let name = hex(&public_key.encode());
-        NamedBootstrapperEntry {
-            public_key: name.clone(),
-            name,
-        }
-    }
-
     fn decode_proposal_config(cluster: &Cluster, budget: usize) -> super::LoadedConfig {
-        let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync, Vec::new());
+        let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.max_propose_bytes = budget;
         super::decode_with_network(
             config,
             "127.0.0.1:9000".parse().unwrap(),
             cluster.primary_keys.clone(),
             Vec::new(),
-            Vec::new(),
+            |_| "127.0.0.1:9000".parse().unwrap(),
             None,
             false,
         )
     }
 
     #[test]
-    fn accepts_maximum_proposal_budget_independent_of_dkg_count() {
+    fn accepts_maximum_proposal_budget_independent_of_voter_count() {
         for validators in [4, 7] {
             let cluster = Cluster::new(validators, 0);
             let loaded = decode_proposal_config(&cluster, super::MAXIMUM_BLOCK_SIZE);
@@ -868,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_proposal_budgets_independent_of_dkg_count() {
+    fn rejects_oversized_proposal_budgets_independent_of_voter_count() {
         let maximum = super::MAXIMUM_BLOCK_SIZE;
         for validators in [4, 7] {
             let cluster = Cluster::new(validators, 0);
@@ -923,7 +858,7 @@ mod tests {
     #[test]
     fn omitted_cache_budgets_use_independent_defaults() {
         let cluster = Cluster::new(2, 0);
-        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync, Vec::new());
+        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         let mut value = serde_yaml::to_value(config).unwrap();
         let mapping = value.as_mapping_mut().unwrap();
         mapping.remove("state_page_cache_bytes");
@@ -935,18 +870,14 @@ mod tests {
     }
 
     #[test]
-    fn local_config_resolves_bootstrapper_peers() {
+    fn local_config_resolves_validator_peers() {
         let cluster = Cluster::new(2, 0);
         let self_key = &cluster.primary_keys[0];
         let peer_key = &cluster.primary_keys[1];
         let config_path = temp_path("validator-config", ".yaml");
         let peers_path = temp_path("validator-peers", ".yaml");
 
-        let mut config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(peer_key)],
-        );
+        let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.max_propose_bytes = 1_234_567;
         config.max_pool_bytes = 9_876_543;
         config.state_page_cache_bytes = 64 * 1024 * 1024;
@@ -989,14 +920,30 @@ mod tests {
             loaded.decoded.listen_advertise,
             "127.0.0.1:9000".parse::<SocketAddr>().unwrap()
         );
-        assert!(loaded.decoded.share.is_some());
+        assert!(loaded.decoded.is_primary);
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
-        assert!(loaded.decoded.primary_participants.contains(self_key));
-        assert!(loaded.decoded.primary_participants.contains(peer_key));
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(self_key)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(peer_key)
+                .is_some()
+        );
         assert!(loaded.decoded.secondary_participants.is_empty());
         assert_eq!(
-            loaded.decoded.bootstrappers[0].1,
-            commonware_p2p::Ingress::Socket("127.0.0.1:9001".parse().unwrap())
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(peer_key)
+                .unwrap(),
+            &commonware_p2p::Address::Symmetric("127.0.0.1:9001".parse().unwrap())
         );
 
         let _ = fs::remove_file(config_path);
@@ -1004,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn deployer_config_resolves_bootstrapper_hosts() {
+    fn deployer_config_resolves_validator_hosts() {
         let cluster = Cluster::new(2, 0);
         let self_key = &cluster.primary_keys[0];
         let peer_key = &cluster.primary_keys[1];
@@ -1013,11 +960,7 @@ mod tests {
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let mut config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(peer_key)],
-        );
+        let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.max_propose_bytes = 1_234_567;
         config.max_pool_bytes = 9_876_543;
         fs::write(
@@ -1057,14 +1000,30 @@ hosts:
             loaded.decoded.listen_advertise,
             "203.0.113.1:9000".parse::<SocketAddr>().unwrap()
         );
-        assert!(loaded.decoded.share.is_some());
+        assert!(loaded.decoded.is_primary);
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
-        assert!(loaded.decoded.primary_participants.contains(self_key));
-        assert!(loaded.decoded.primary_participants.contains(peer_key));
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(self_key)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(peer_key)
+                .is_some()
+        );
         assert!(loaded.decoded.secondary_participants.is_empty());
         assert_eq!(
-            loaded.decoded.bootstrappers[0].1,
-            commonware_p2p::Ingress::Socket("203.0.113.2:9000".parse().unwrap())
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(peer_key)
+                .unwrap(),
+            &commonware_p2p::Address::Symmetric("203.0.113.2:9000".parse().unwrap())
         );
         assert!(loaded.otel.is_none());
 
@@ -1082,11 +1041,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let mut config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(peer_key)],
-        );
+        let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.traces = 0.25;
         fs::write(
             &config_path,
@@ -1122,22 +1077,18 @@ hosts:
     }
 
     #[test]
-    fn deployer_config_tracks_all_participants_not_only_bootstrappers() {
+    fn deployer_config_tracks_all_voters() {
         let cluster = Cluster::new(3, 0);
         let self_key = &cluster.primary_keys[0];
-        let bootstrapper_key = &cluster.primary_keys[1];
+        let peer_one = &cluster.primary_keys[1];
         let third_key = &cluster.primary_keys[2];
         let self_name = hex(&self_key.encode());
-        let bootstrapper_name = hex(&bootstrapper_key.encode());
+        let peer_one_name = hex(&peer_one.encode());
         let third_name = hex(&third_key.encode());
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(bootstrapper_key)],
-        );
+        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         fs::write(
             &config_path,
             serde_yaml::to_string(&config).expect("config should serialize"),
@@ -1153,7 +1104,7 @@ hosts:
   - name: "{self_name}"
     region: us-east-1
     ip: 203.0.113.1
-  - name: "{bootstrapper_name}"
+  - name: "{peer_one_name}"
     region: us-west-2
     ip: 203.0.113.2
   - name: "{third_name}"
@@ -1167,15 +1118,28 @@ hosts:
         let loaded = load_deployer_config(&hosts_path, &config_path);
 
         assert_eq!(loaded.decoded.primary_participants.len(), 3);
-        assert!(loaded.decoded.primary_participants.contains(self_key));
         assert!(
             loaded
                 .decoded
                 .primary_participants
-                .contains(bootstrapper_key)
+                .get_value(self_key)
+                .is_some()
         );
-        assert!(loaded.decoded.primary_participants.contains(third_key));
-        assert_eq!(loaded.decoded.bootstrappers.len(), 1);
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(peer_one)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(third_key)
+                .is_some()
+        );
+        assert_eq!(loaded.decoded.primary_participants.len(), 3);
 
         let _ = fs::remove_file(config_path);
         let _ = fs::remove_file(hosts_path);
@@ -1191,11 +1155,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(peer_key)],
-        );
+        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         fs::write(
             &config_path,
             serde_yaml::to_string(&config).expect("config should serialize"),
@@ -1225,8 +1185,20 @@ hosts:
         let loaded = load_deployer_config(&hosts_path, &config_path);
 
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
-        assert!(loaded.decoded.primary_participants.contains(self_key));
-        assert!(loaded.decoded.primary_participants.contains(peer_key));
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(self_key)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(peer_key)
+                .is_some()
+        );
         assert!(loaded.decoded.secondary_participants.is_empty());
 
         let _ = fs::remove_file(config_path);
@@ -1241,11 +1213,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let peers_path = temp_path("validator-peers", ".yaml");
 
-        let config = cluster.primary_config(
-            0,
-            StartupModeConfig::StateSync,
-            vec![bootstrapper_entry(peer_key)],
-        );
+        let config = cluster.primary_config(0, StartupModeConfig::StateSync);
         fs::write(
             &config_path,
             serde_yaml::to_string(&config).expect("config should serialize"),
@@ -1282,7 +1250,7 @@ hosts:
         let cluster = Cluster::new(2, 1);
         let config_path = temp_path("validator-config", ".yaml");
         let peers_path = temp_path("missing-validator-peers", ".yaml");
-        let mut config = cluster.secondary_config(0, StartupModeConfig::StateSync, Vec::new());
+        let mut config = cluster.secondary_config(0, StartupModeConfig::StateSync);
         config.indexer = Some(indexer_config("http://127.0.0.1:8090"));
         fs::write(
             &config_path,
@@ -1305,11 +1273,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let mut config = cluster.secondary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(primary0_key)],
-        );
+        let mut config = cluster.secondary_config(0, StartupModeConfig::MarshalSync);
         config.indexer = Some(IndexerConfig {
             api_key: Some("writer-key".to_string()),
             ..indexer_config("http://chain-indexer:8090")
@@ -1355,9 +1319,9 @@ hosts:
         let _ = fs::remove_file(hosts_path);
     }
 
-    /// Secondary validator: empty `dkg_share` must decode to `None`.
+    /// A secondary has no private voting seed.
     #[test]
-    fn deployer_config_secondary_has_no_share() {
+    fn deployer_config_secondary_has_no_voting_seed() {
         let cluster = Cluster::new(2, 1);
         let self_key = &cluster.secondary_keys[0];
         let primary0_key = &cluster.primary_keys[0];
@@ -1368,11 +1332,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let config = cluster.secondary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(primary0_key)],
-        );
+        let config = cluster.secondary_config(0, StartupModeConfig::MarshalSync);
         fs::write(
             &config_path,
             serde_yaml::to_string(&config).expect("config should serialize"),
@@ -1401,14 +1361,31 @@ hosts:
 
         let loaded = load_deployer_config(&hosts_path, &config_path);
 
-        // Secondary node: no share.
-        assert!(loaded.decoded.share.is_none());
+        assert!(!loaded.decoded.is_primary);
         // Primary set has the 2 primaries, secondary set has the one secondary.
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
-        assert!(loaded.decoded.primary_participants.contains(primary0_key));
-        assert!(loaded.decoded.primary_participants.contains(primary1_key));
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(primary0_key)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(primary1_key)
+                .is_some()
+        );
         assert_eq!(loaded.decoded.secondary_participants.len(), 1);
-        assert!(loaded.decoded.secondary_participants.contains(self_key));
+        assert!(
+            loaded
+                .decoded
+                .secondary_participants
+                .get_value(self_key)
+                .is_some()
+        );
         // Self IP resolved from hosts file via the secondary's hex name.
         assert_eq!(
             loaded.decoded.listen_advertise,
@@ -1436,11 +1413,7 @@ hosts:
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
         // Load from the perspective of primary[0].
-        let config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(primary1_key)],
-        );
+        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         fs::write(
             &config_path,
             serde_yaml::to_string(&config).expect("config should serialize"),
@@ -1473,23 +1446,36 @@ hosts:
         let loaded = load_deployer_config(&hosts_path, &config_path);
 
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
-        assert!(loaded.decoded.primary_participants.contains(primary0_key));
-        assert!(loaded.decoded.primary_participants.contains(primary1_key));
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(primary0_key)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(primary1_key)
+                .is_some()
+        );
         assert_eq!(loaded.decoded.secondary_participants.len(), 2);
         assert!(
             loaded
                 .decoded
                 .secondary_participants
-                .contains(secondary0_key)
+                .get_value(secondary0_key)
+                .is_some()
         );
         assert!(
             loaded
                 .decoded
                 .secondary_participants
-                .contains(secondary1_key)
+                .get_value(secondary1_key)
+                .is_some()
         );
-        // Primary has a share.
-        assert!(loaded.decoded.share.is_some());
+        assert!(loaded.decoded.is_primary);
     }
 
     /// Non-validator hosts (spammer, monitoring) and unlisted hex-named hosts
@@ -1502,9 +1488,9 @@ hosts:
         let primary0_key = &cluster.primary_keys[0];
         let primary1_key = &cluster.primary_keys[1];
         let secondary0_key = &cluster.secondary_keys[0];
-        // An extra ed25519 host present in hosts.yaml but listed in neither
+        // An extra SLH-DSA host present in hosts.yaml but listed in neither
         // primary_validators nor secondary_validators must be ignored.
-        let stranger = ed25519::SigningKey::from_seed(9_999_999).public_key();
+        let stranger = PrivateKey::from_seed(9_999_999).public_key();
 
         let primary0_name = hex(&primary0_key.encode());
         let primary1_name = hex(&primary1_key.encode());
@@ -1513,11 +1499,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let hosts_path = temp_path("validator-hosts", ".yaml");
 
-        let config = cluster.primary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(primary1_key)],
-        );
+        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         fs::write(
             &config_path,
             serde_yaml::to_string(&config).expect("config should serialize"),
@@ -1554,18 +1536,43 @@ hosts:
 
         // Exactly the explicit YAML list entries, nothing else.
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
-        assert!(loaded.decoded.primary_participants.contains(primary0_key));
-        assert!(loaded.decoded.primary_participants.contains(primary1_key));
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(primary0_key)
+                .is_some()
+        );
+        assert!(
+            loaded
+                .decoded
+                .primary_participants
+                .get_value(primary1_key)
+                .is_some()
+        );
         assert_eq!(loaded.decoded.secondary_participants.len(), 1);
         assert!(
             loaded
                 .decoded
                 .secondary_participants
-                .contains(secondary0_key)
+                .get_value(secondary0_key)
+                .is_some()
         );
-        // The stranger (valid ed25519 hex name, unlisted) must not appear.
-        assert!(!loaded.decoded.primary_participants.contains(&stranger));
-        assert!(!loaded.decoded.secondary_participants.contains(&stranger));
+        // The stranger (valid SLH-DSA hex name, unlisted) must not appear.
+        assert!(
+            !loaded
+                .decoded
+                .primary_participants
+                .get_value(&stranger)
+                .is_some()
+        );
+        assert!(
+            !loaded
+                .decoded
+                .secondary_participants
+                .get_value(&stranger)
+                .is_some()
+        );
 
         let _ = fs::remove_file(config_path);
         let _ = fs::remove_file(hosts_path);
@@ -1582,11 +1589,7 @@ hosts:
         let config_path = temp_path("validator-config", ".yaml");
         let peers_path = temp_path("validator-peers", ".yaml");
 
-        let mut config = cluster.secondary_config(
-            0,
-            StartupModeConfig::MarshalSync,
-            vec![bootstrapper_entry(primary0_key)],
-        );
+        let mut config = cluster.secondary_config(0, StartupModeConfig::MarshalSync);
         config.indexer = Some(indexer_config("http://127.0.0.1:8090"));
         fs::write(
             &config_path,
@@ -1617,10 +1620,16 @@ secondaries:
 
         let loaded = load_local_config(&peers_path, &config_path);
 
-        assert!(loaded.decoded.share.is_none());
+        assert!(!loaded.decoded.is_primary);
         assert_eq!(loaded.decoded.primary_participants.len(), 2);
         assert_eq!(loaded.decoded.secondary_participants.len(), 1);
-        assert!(loaded.decoded.secondary_participants.contains(self_key));
+        assert!(
+            loaded
+                .decoded
+                .secondary_participants
+                .get_value(self_key)
+                .is_some()
+        );
         assert!(loaded.indexer.is_some());
         assert_eq!(
             loaded.decoded.listen_advertise,

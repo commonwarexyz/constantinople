@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file constantinople/explorer/v1/explorer.proto.
  */
 export const file_constantinople_explorer_v1_explorer: GenFile = /*@__PURE__*/
-  fileDesc("Ciljb25zdGFudGlub3BsZS9leHBsb3Jlci92MS9leHBsb3Jlci5wcm90bxIaY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEi2gEKEUdldEFjY291bnRSZXF1ZXN0Eg8KB2FjY291bnQYASABKAwSEwoGY3Vyc29yGAMgASgMSACIAQESDwoCYXQYBCABKARIAYgBARITCgZkaWdlc3QYBSABKAxIAogBARIVCghhY3Rpdml0eRgGIAEoCEgDiAEBEh0KEGFjY291bnRfbG9jYXRpb24YByABKARIBIgBAUIJCgdfY3Vyc29yQgUKA19hdEIJCgdfZGlnZXN0QgsKCV9hY3Rpdml0eUITChFfYWNjb3VudF9sb2NhdGlvbkoECAIQAyIxCg9HZXRCbG9ja1JlcXVlc3QSDgoGaGVpZ2h0GAEgASgEEg4KBm9mZnNldBgCIAEoBCInChVHZXRUcmFuc2FjdGlvblJlcXVlc3QSDgoGZGlnZXN0GAEgASgMIsMCCgtQcm9vZkJ1bmRsZRITCgtjZXJ0aWZpY2F0ZRgBIAEoDBIPCgdoZWFkZXJzGAIgAygMEhcKD3NlcXVlbmNlX251bWJlchgDIAEoBBI5CgdhY2NvdW50GAQgASgLMiguY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuQWNjb3VudFByb29mEkAKDHRyYW5zYWN0aW9ucxgFIAMoCzIqLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlRyYW5zYWN0aW9uUm93Eh8KEnRyYW5zYWN0aW9uc19wcm9vZhgGIAEoDEgBiAEBEhkKD2FjdGl2aXR5X2N1cnNvchgHIAEoDEgAEhYKDGJsb2NrX29mZnNldBgIIAEoBEgAQg0KC25leHRfY3Vyc29yQhUKE190cmFuc2FjdGlvbnNfcHJvb2YiYAoMQWNjb3VudFByb29mEhAKCGxvY2F0aW9uGAEgASgEEg0KBXByb29mGAIgASgMEhQKDHdyaXRlX2hlaWdodBgDIAEoBBIZChFlbmNvZGVkX29wZXJhdGlvbhgEIAEoDCLHAQoOVHJhbnNhY3Rpb25Sb3cSEAoIbG9jYXRpb24YASABKAQSDAoEYm9keRgCIAEoDBIOCgZoZWlnaHQYAyABKAQSDQoFaW5kZXgYBCABKA0SPgoEcm9sZRgFIAEoDjIrLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlRyYW5zYWN0aW9uUm9sZUgAiAEBEhQKDHNlbmRlcl9pbmRleBgGIAEoBBIXCg9yZWNpcGllbnRfaW5kZXgYByABKARCBwoFX3JvbGUiHgoNU2VhcmNoUmVxdWVzdBINCgV2YWx1ZRgBIAEoDCJVCg5TZWFyY2hSZXNwb25zZRI0CgRraW5kGAEgASgOMiYuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuU2VhcmNoS2luZBINCgV2YWx1ZRgCIAEoDCIyChJXYXRjaEJsb2Nrc1JlcXVlc3QSEgoFYWZ0ZXIYASABKARIAIgBAUIICgZfYWZ0ZXIigAEKE1dhdGNoQmxvY2tzUmVzcG9uc2USFwoPc2VxdWVuY2VfbnVtYmVyGAQgASgEEhMKC2NlcnRpZmljYXRlGAUgASgMEg8KB2hlYWRlcnMYBiADKAxKBAgBEAJKBAgCEANKBAgDEARSBmhlaWdodFIGZGlnZXN0Ugh0eF9jb3VudCIpChhTdWJtaXRUcmFuc2FjdGlvblJlcXVlc3QSDQoFYmF0Y2gYASABKAwisgEKGVN1Ym1pdFRyYW5zYWN0aW9uUmVzcG9uc2USRAoJY29tcGxldGVkGAEgASgLMi8uY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuQ29tcGxldGVkU3VibWlzc2lvbkgAEkQKCWFtYmlndW91cxgCIAEoCzIvLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkFtYmlndW91c1N1Ym1pc3Npb25IAEIJCgdvdXRjb21lIoYDChNDb21wbGV0ZWRTdWJtaXNzaW9uEhMKC2h0dHBfc3RhdHVzGAEgASgNEjoKCWZpbmFsaXplZBgCIAEoCzIlLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkZpbmFsaXplZEgAEk0KE3BhcnRpYWxseV9maW5hbGl6ZWQYAyABKAsyLi5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5QYXJ0aWFsbHlGaW5hbGl6ZWRIABI0Cgdkcm9wcGVkGAQgASgLMiEuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuRW1wdHlIABI0CgdwZW5kaW5nGAUgASgLMiEuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuRW1wdHlIABI1CghyZWplY3RlZBgGIAEoCzIhLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkVtcHR5SAASDAoEYm9keRgHIAEoDBIUCgxjb250ZW50X3R5cGUYCCABKAlCCAoGcmVzdWx0IlYKCUZpbmFsaXplZBIOCgZoZWlnaHQYASABKAQSOQoIZXZpZGVuY2UYAiABKAsyJy5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5Qcm9vZkJ1bmRsZSJIChJQYXJ0aWFsbHlGaW5hbGl6ZWQSDgoGaGVpZ2h0GAEgASgEEhAKCGluY2x1ZGVkGAIgASgEEhAKCGZpbHRlcmVkGAMgASgEIgcKBUVtcHR5Ik8KE0FtYmlndW91c1N1Ym1pc3Npb24SDgoGcmVhc29uGAEgASgJEhgKC2h0dHBfc3RhdHVzGAIgASgNSACIAQFCDgoMX2h0dHBfc3RhdHVzKk0KD1RyYW5zYWN0aW9uUm9sZRIbChdUUkFOU0FDVElPTl9ST0xFX1NFTkRFUhAAEh0KGVRSQU5TQUNUSU9OX1JPTEVfUkVDRUlWRVIQASpCCgpTZWFyY2hLaW5kEhcKE1NFQVJDSF9LSU5EX0FDQ09VTlQQABIbChdTRUFSQ0hfS0lORF9UUkFOU0FDVElPThABMp0FCg9FeHBsb3JlclNlcnZpY2USZAoKR2V0QWNjb3VudBItLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkdldEFjY291bnRSZXF1ZXN0GicuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuUHJvb2ZCdW5kbGUSYAoIR2V0QmxvY2sSKy5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5HZXRCbG9ja1JlcXVlc3QaJy5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5Qcm9vZkJ1bmRsZRJsCg5HZXRUcmFuc2FjdGlvbhIxLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkdldFRyYW5zYWN0aW9uUmVxdWVzdBonLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlByb29mQnVuZGxlEl8KBlNlYXJjaBIpLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlNlYXJjaFJlcXVlc3QaKi5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TZWFyY2hSZXNwb25zZRJwCgtXYXRjaEJsb2NrcxIuLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLldhdGNoQmxvY2tzUmVxdWVzdBovLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLldhdGNoQmxvY2tzUmVzcG9uc2UwARKAAQoRU3VibWl0VHJhbnNhY3Rpb24SNC5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TdWJtaXRUcmFuc2FjdGlvblJlcXVlc3QaNS5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TdWJtaXRUcmFuc2FjdGlvblJlc3BvbnNlYgZwcm90bzM");
+  fileDesc("Ciljb25zdGFudGlub3BsZS9leHBsb3Jlci92MS9leHBsb3Jlci5wcm90bxIaY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEi2gEKEUdldEFjY291bnRSZXF1ZXN0Eg8KB2FjY291bnQYASABKAwSEwoGY3Vyc29yGAMgASgMSACIAQESDwoCYXQYBCABKARIAYgBARITCgZkaWdlc3QYBSABKAxIAogBARIVCghhY3Rpdml0eRgGIAEoCEgDiAEBEh0KEGFjY291bnRfbG9jYXRpb24YByABKARIBIgBAUIJCgdfY3Vyc29yQgUKA19hdEIJCgdfZGlnZXN0QgsKCV9hY3Rpdml0eUITChFfYWNjb3VudF9sb2NhdGlvbkoECAIQAyIxCg9HZXRCbG9ja1JlcXVlc3QSDgoGaGVpZ2h0GAEgASgEEg4KBm9mZnNldBgCIAEoBCInChVHZXRUcmFuc2FjdGlvblJlcXVlc3QSDgoGZGlnZXN0GAEgASgMIj0KF0dldEVwb2NoSGFuZG9mZnNSZXF1ZXN0EhMKC2ZpcnN0X2Vwb2NoGAEgASgEEg0KBWNvdW50GAIgASgNIjAKGEdldEVwb2NoSGFuZG9mZnNSZXNwb25zZRIUCgxjZXJ0aWZpY2F0ZXMYASADKAwiwwIKC1Byb29mQnVuZGxlEhMKC2NlcnRpZmljYXRlGAEgASgMEg8KB2hlYWRlcnMYAiADKAwSFwoPc2VxdWVuY2VfbnVtYmVyGAMgASgEEjkKB2FjY291bnQYBCABKAsyKC5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5BY2NvdW50UHJvb2YSQAoMdHJhbnNhY3Rpb25zGAUgAygLMiouY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuVHJhbnNhY3Rpb25Sb3cSHwoSdHJhbnNhY3Rpb25zX3Byb29mGAYgASgMSAGIAQESGQoPYWN0aXZpdHlfY3Vyc29yGAcgASgMSAASFgoMYmxvY2tfb2Zmc2V0GAggASgESABCDQoLbmV4dF9jdXJzb3JCFQoTX3RyYW5zYWN0aW9uc19wcm9vZiJgCgxBY2NvdW50UHJvb2YSEAoIbG9jYXRpb24YASABKAQSDQoFcHJvb2YYAiABKAwSFAoMd3JpdGVfaGVpZ2h0GAMgASgEEhkKEWVuY29kZWRfb3BlcmF0aW9uGAQgASgMIscBCg5UcmFuc2FjdGlvblJvdxIQCghsb2NhdGlvbhgBIAEoBBIMCgRib2R5GAIgASgMEg4KBmhlaWdodBgDIAEoBBINCgVpbmRleBgEIAEoDRI+CgRyb2xlGAUgASgOMisuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuVHJhbnNhY3Rpb25Sb2xlSACIAQESFAoMc2VuZGVyX2luZGV4GAYgASgEEhcKD3JlY2lwaWVudF9pbmRleBgHIAEoBEIHCgVfcm9sZSIeCg1TZWFyY2hSZXF1ZXN0Eg0KBXZhbHVlGAEgASgMIlUKDlNlYXJjaFJlc3BvbnNlEjQKBGtpbmQYASABKA4yJi5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TZWFyY2hLaW5kEg0KBXZhbHVlGAIgASgMIjIKEldhdGNoQmxvY2tzUmVxdWVzdBISCgVhZnRlchgBIAEoBEgAiAEBQggKBl9hZnRlciKAAQoTV2F0Y2hCbG9ja3NSZXNwb25zZRIXCg9zZXF1ZW5jZV9udW1iZXIYBCABKAQSEwoLY2VydGlmaWNhdGUYBSABKAwSDwoHaGVhZGVycxgGIAMoDEoECAEQAkoECAIQA0oECAMQBFIGaGVpZ2h0UgZkaWdlc3RSCHR4X2NvdW50IikKGFN1Ym1pdFRyYW5zYWN0aW9uUmVxdWVzdBINCgViYXRjaBgBIAEoDCKyAQoZU3VibWl0VHJhbnNhY3Rpb25SZXNwb25zZRJECgljb21wbGV0ZWQYASABKAsyLy5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5Db21wbGV0ZWRTdWJtaXNzaW9uSAASRAoJYW1iaWd1b3VzGAIgASgLMi8uY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuQW1iaWd1b3VzU3VibWlzc2lvbkgAQgkKB291dGNvbWUihgMKE0NvbXBsZXRlZFN1Ym1pc3Npb24SEwoLaHR0cF9zdGF0dXMYASABKA0SOgoJZmluYWxpemVkGAIgASgLMiUuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuRmluYWxpemVkSAASTQoTcGFydGlhbGx5X2ZpbmFsaXplZBgDIAEoCzIuLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlBhcnRpYWxseUZpbmFsaXplZEgAEjQKB2Ryb3BwZWQYBCABKAsyIS5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5FbXB0eUgAEjQKB3BlbmRpbmcYBSABKAsyIS5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5FbXB0eUgAEjUKCHJlamVjdGVkGAYgASgLMiEuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuRW1wdHlIABIMCgRib2R5GAcgASgMEhQKDGNvbnRlbnRfdHlwZRgIIAEoCUIICgZyZXN1bHQiVgoJRmluYWxpemVkEg4KBmhlaWdodBgBIAEoBBI5CghldmlkZW5jZRgCIAEoCzInLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlByb29mQnVuZGxlIkgKElBhcnRpYWxseUZpbmFsaXplZBIOCgZoZWlnaHQYASABKAQSEAoIaW5jbHVkZWQYAiABKAQSEAoIZmlsdGVyZWQYAyABKAQiBwoFRW1wdHkiTwoTQW1iaWd1b3VzU3VibWlzc2lvbhIOCgZyZWFzb24YASABKAkSGAoLaHR0cF9zdGF0dXMYAiABKA1IAIgBAUIOCgxfaHR0cF9zdGF0dXMqTQoPVHJhbnNhY3Rpb25Sb2xlEhsKF1RSQU5TQUNUSU9OX1JPTEVfU0VOREVSEAASHQoZVFJBTlNBQ1RJT05fUk9MRV9SRUNFSVZFUhABKkIKClNlYXJjaEtpbmQSFwoTU0VBUkNIX0tJTkRfQUNDT1VOVBAAEhsKF1NFQVJDSF9LSU5EX1RSQU5TQUNUSU9OEAEynAYKD0V4cGxvcmVyU2VydmljZRJkCgpHZXRBY2NvdW50Ei0uY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuR2V0QWNjb3VudFJlcXVlc3QaJy5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5Qcm9vZkJ1bmRsZRJgCghHZXRCbG9jaxIrLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkdldEJsb2NrUmVxdWVzdBonLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlByb29mQnVuZGxlEmwKDkdldFRyYW5zYWN0aW9uEjEuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuR2V0VHJhbnNhY3Rpb25SZXF1ZXN0GicuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuUHJvb2ZCdW5kbGUSfQoQR2V0RXBvY2hIYW5kb2ZmcxIzLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLkdldEVwb2NoSGFuZG9mZnNSZXF1ZXN0GjQuY29uc3RhbnRpbm9wbGUuZXhwbG9yZXIudjEuR2V0RXBvY2hIYW5kb2Zmc1Jlc3BvbnNlEl8KBlNlYXJjaBIpLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLlNlYXJjaFJlcXVlc3QaKi5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TZWFyY2hSZXNwb25zZRJwCgtXYXRjaEJsb2NrcxIuLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLldhdGNoQmxvY2tzUmVxdWVzdBovLmNvbnN0YW50aW5vcGxlLmV4cGxvcmVyLnYxLldhdGNoQmxvY2tzUmVzcG9uc2UwARKAAQoRU3VibWl0VHJhbnNhY3Rpb24SNC5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TdWJtaXRUcmFuc2FjdGlvblJlcXVlc3QaNS5jb25zdGFudGlub3BsZS5leHBsb3Jlci52MS5TdWJtaXRUcmFuc2FjdGlvblJlc3BvbnNlYgZwcm90bzM");
 
 /**
  * @generated from message constantinople.explorer.v1.GetAccountRequest
@@ -102,6 +102,50 @@ export const GetTransactionRequestSchema: GenMessage<GetTransactionRequest> = /*
   messageDesc(file_constantinople_explorer_v1_explorer, 2);
 
 /**
+ * Fetch up to seven consecutive boundaries, starting with the last block
+ * signed by the committee at first_epoch.
+ *
+ * @generated from message constantinople.explorer.v1.GetEpochHandoffsRequest
+ */
+export type GetEpochHandoffsRequest = Message<"constantinople.explorer.v1.GetEpochHandoffsRequest"> & {
+  /**
+   * @generated from field: uint64 first_epoch = 1;
+   */
+  firstEpoch: bigint;
+
+  /**
+   * @generated from field: uint32 count = 2;
+   */
+  count: number;
+};
+
+/**
+ * Describes the message constantinople.explorer.v1.GetEpochHandoffsRequest.
+ * Use `create(GetEpochHandoffsRequestSchema)` to create a new message.
+ */
+export const GetEpochHandoffsRequestSchema: GenMessage<GetEpochHandoffsRequest> = /*@__PURE__*/
+  messageDesc(file_constantinople_explorer_v1_explorer, 3);
+
+/**
+ * @generated from message constantinople.explorer.v1.GetEpochHandoffsResponse
+ */
+export type GetEpochHandoffsResponse = Message<"constantinople.explorer.v1.GetEpochHandoffsResponse"> & {
+  /**
+   * Direct finalizations with their certified headers, in epoch order.
+   *
+   * @generated from field: repeated bytes certificates = 1;
+   */
+  certificates: Uint8Array[];
+};
+
+/**
+ * Describes the message constantinople.explorer.v1.GetEpochHandoffsResponse.
+ * Use `create(GetEpochHandoffsResponseSchema)` to create a new message.
+ */
+export const GetEpochHandoffsResponseSchema: GenMessage<GetEpochHandoffsResponse> = /*@__PURE__*/
+  messageDesc(file_constantinople_explorer_v1_explorer, 4);
+
+/**
  * @generated from message constantinople.explorer.v1.ProofBundle
  */
 export type ProofBundle = Message<"constantinople.explorer.v1.ProofBundle"> & {
@@ -164,7 +208,7 @@ export type ProofBundle = Message<"constantinople.explorer.v1.ProofBundle"> & {
  * Use `create(ProofBundleSchema)` to create a new message.
  */
 export const ProofBundleSchema: GenMessage<ProofBundle> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 3);
+  messageDesc(file_constantinople_explorer_v1_explorer, 5);
 
 /**
  * @generated from message constantinople.explorer.v1.AccountProof
@@ -201,7 +245,7 @@ export type AccountProof = Message<"constantinople.explorer.v1.AccountProof"> & 
  * Use `create(AccountProofSchema)` to create a new message.
  */
 export const AccountProofSchema: GenMessage<AccountProof> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 4);
+  messageDesc(file_constantinople_explorer_v1_explorer, 6);
 
 /**
  * @generated from message constantinople.explorer.v1.TransactionRow
@@ -251,7 +295,7 @@ export type TransactionRow = Message<"constantinople.explorer.v1.TransactionRow"
  * Use `create(TransactionRowSchema)` to create a new message.
  */
 export const TransactionRowSchema: GenMessage<TransactionRow> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 5);
+  messageDesc(file_constantinople_explorer_v1_explorer, 7);
 
 /**
  * @generated from message constantinople.explorer.v1.SearchRequest
@@ -268,7 +312,7 @@ export type SearchRequest = Message<"constantinople.explorer.v1.SearchRequest"> 
  * Use `create(SearchRequestSchema)` to create a new message.
  */
 export const SearchRequestSchema: GenMessage<SearchRequest> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 6);
+  messageDesc(file_constantinople_explorer_v1_explorer, 8);
 
 /**
  * A navigation hint; the destination's proofs remain authoritative.
@@ -292,7 +336,7 @@ export type SearchResponse = Message<"constantinople.explorer.v1.SearchResponse"
  * Use `create(SearchResponseSchema)` to create a new message.
  */
 export const SearchResponseSchema: GenMessage<SearchResponse> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 7);
+  messageDesc(file_constantinople_explorer_v1_explorer, 9);
 
 /**
  * @generated from message constantinople.explorer.v1.WatchBlocksRequest
@@ -312,7 +356,7 @@ export type WatchBlocksRequest = Message<"constantinople.explorer.v1.WatchBlocks
  * Use `create(WatchBlocksRequestSchema)` to create a new message.
  */
 export const WatchBlocksRequestSchema: GenMessage<WatchBlocksRequest> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 8);
+  messageDesc(file_constantinople_explorer_v1_explorer, 10);
 
 /**
  * @generated from message constantinople.explorer.v1.WatchBlocksResponse
@@ -344,7 +388,7 @@ export type WatchBlocksResponse = Message<"constantinople.explorer.v1.WatchBlock
  * Use `create(WatchBlocksResponseSchema)` to create a new message.
  */
 export const WatchBlocksResponseSchema: GenMessage<WatchBlocksResponse> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 9);
+  messageDesc(file_constantinople_explorer_v1_explorer, 11);
 
 /**
  * @generated from message constantinople.explorer.v1.SubmitTransactionRequest
@@ -361,7 +405,7 @@ export type SubmitTransactionRequest = Message<"constantinople.explorer.v1.Submi
  * Use `create(SubmitTransactionRequestSchema)` to create a new message.
  */
 export const SubmitTransactionRequestSchema: GenMessage<SubmitTransactionRequest> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 10);
+  messageDesc(file_constantinople_explorer_v1_explorer, 12);
 
 /**
  * @generated from message constantinople.explorer.v1.SubmitTransactionResponse
@@ -390,7 +434,7 @@ export type SubmitTransactionResponse = Message<"constantinople.explorer.v1.Subm
  * Use `create(SubmitTransactionResponseSchema)` to create a new message.
  */
 export const SubmitTransactionResponseSchema: GenMessage<SubmitTransactionResponse> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 11);
+  messageDesc(file_constantinople_explorer_v1_explorer, 13);
 
 /**
  * @generated from message constantinople.explorer.v1.CompletedSubmission
@@ -454,7 +498,7 @@ export type CompletedSubmission = Message<"constantinople.explorer.v1.CompletedS
  * Use `create(CompletedSubmissionSchema)` to create a new message.
  */
 export const CompletedSubmissionSchema: GenMessage<CompletedSubmission> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 12);
+  messageDesc(file_constantinople_explorer_v1_explorer, 14);
 
 /**
  * @generated from message constantinople.explorer.v1.Finalized
@@ -480,7 +524,7 @@ export type Finalized = Message<"constantinople.explorer.v1.Finalized"> & {
  * Use `create(FinalizedSchema)` to create a new message.
  */
 export const FinalizedSchema: GenMessage<Finalized> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 13);
+  messageDesc(file_constantinople_explorer_v1_explorer, 15);
 
 /**
  * @generated from message constantinople.explorer.v1.PartiallyFinalized
@@ -507,7 +551,7 @@ export type PartiallyFinalized = Message<"constantinople.explorer.v1.PartiallyFi
  * Use `create(PartiallyFinalizedSchema)` to create a new message.
  */
 export const PartiallyFinalizedSchema: GenMessage<PartiallyFinalized> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 14);
+  messageDesc(file_constantinople_explorer_v1_explorer, 16);
 
 /**
  * @generated from message constantinople.explorer.v1.Empty
@@ -520,7 +564,7 @@ export type Empty = Message<"constantinople.explorer.v1.Empty"> & {
  * Use `create(EmptySchema)` to create a new message.
  */
 export const EmptySchema: GenMessage<Empty> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 15);
+  messageDesc(file_constantinople_explorer_v1_explorer, 17);
 
 /**
  * No safe conclusion about acceptance can be drawn from this outcome.
@@ -544,7 +588,7 @@ export type AmbiguousSubmission = Message<"constantinople.explorer.v1.AmbiguousS
  * Use `create(AmbiguousSubmissionSchema)` to create a new message.
  */
 export const AmbiguousSubmissionSchema: GenMessage<AmbiguousSubmission> = /*@__PURE__*/
-  messageDesc(file_constantinople_explorer_v1_explorer, 16);
+  messageDesc(file_constantinople_explorer_v1_explorer, 18);
 
 /**
  * @generated from enum constantinople.explorer.v1.TransactionRole
@@ -615,6 +659,14 @@ export const ExplorerService: GenService<{
     methodKind: "unary";
     input: typeof GetTransactionRequestSchema;
     output: typeof ProofBundleSchema;
+  },
+  /**
+   * @generated from rpc constantinople.explorer.v1.ExplorerService.GetEpochHandoffs
+   */
+  getEpochHandoffs: {
+    methodKind: "unary";
+    input: typeof GetEpochHandoffsRequestSchema;
+    output: typeof GetEpochHandoffsResponseSchema;
   },
   /**
    * @generated from rpc constantinople.explorer.v1.ExplorerService.Search

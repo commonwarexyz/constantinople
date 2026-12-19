@@ -1,389 +1,365 @@
-import { fromHex, toArrayBuffer, toHex } from './codec';
+import { bytesConcat, bytesEqual, encodeTransactionBatch, fromHex, toHex } from './codec.ts';
+import { blake3, SigningWallet, verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
+import { nextAvailableNonce, reserveNonces, type NonceState } from './nonce.ts';
+import { submitTransactions } from './mempool.ts';
+import { loadAccountBundle, loadTransactionBundle, type VerifiedAccountBundle } from './proofBundle.ts';
+import { accountLookupFailure, isRetryableProofError, waitForRetry } from './proofRetry.ts';
+import { SLOT_COUNT, type SigningState } from './qmdb.ts';
+import { Vault, type Journal } from './vault.ts';
+import { initAccountProofWasm } from './wasm.ts';
 
-const META_STORAGE_KEY = 'constantinople.wallets.v1';
-const SESSION_STORAGE_KEY = 'constantinople.session.v1';
-const PASSKEY_TIMEOUT_MS = 90_000;
-const SECP256R1_SCHEME = 1;
-const RAW_P256_PUBLIC_KEY_BYTES = 65;
-const COMPRESSED_P256_PUBLIC_KEY_BYTES = 33;
-const TRANSACTION_PUBLIC_KEY_BYTES = 34;
-const RAW_SIGNATURE_BYTES = 64;
-const AUTHENTICATOR_DATA_BYTES = 256;
-const CLIENT_DATA_JSON_BYTES = 512;
-const P256_ORDER = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
+export { listWallets } from './vault.ts';
 
-export interface WalletProfile {
-    readonly publicKeyHex: string;
-    readonly credentialId: string;
-    readonly createdAt: number;
+export interface WalletNetwork {
+    readonly simplexVerificationMaterial: string;
+    readonly indexerUrl: string;
 }
 
-export interface ActiveWallet extends WalletProfile {
+export type WalletAction =
+    | { kind: 'open'; id: string }
+    | { kind: 'create' | 'recover'; code: string };
+
+export type SlotStatus = 'checking' | 'ready' | 'signing' | 'reserved' | 'pending' | 'exhausted' | 'blocked';
+
+export interface SigningSlot {
+    readonly status: SlotStatus;
+    readonly confirmed: bigint;
+    readonly last: boolean;
+}
+
+export interface ActiveWallet {
     readonly publicKey: Uint8Array;
-    readonly sign: (message: Uint8Array) => Promise<Uint8Array>;
+    readonly generation: bigint;
+    readonly signingSlots: () => readonly SigningSlot[];
+    readonly subscribe: (listener: () => void) => () => void;
+    readonly observe: (state: SigningState | null) => void;
+    readonly takeRecoveryProof: () => VerifiedAccountBundle | undefined;
+    readonly reserve: (nonces: NonceState) => Promise<{
+        nonce: bigint;
+        sign: (recipient: Uint8Array, amount: bigint, nonce: bigint) => Promise<Uint8Array>;
+    }>;
+    readonly resend: () => Promise<void>;
+    readonly lock: () => void;
 }
 
-export function listWallets(): WalletProfile[] {
-    return readProfiles().sort((a, b) => b.createdAt - a.createdAt);
+const STRIDE = BigInt(SLOT_COUNT);
+const MAX_U64 = (1n << 64n) - 1n;
+const CONFLICT = 'Signing state differs from this device. Stop using other copies and recover from your code.';
+
+function derive(code: string, network: string) {
+    if (!/^[0-9a-f]{88}$/.test(network)) throw new Error('Missing network checkpoint.');
+    const input = new TextEncoder().encode('constantinople/wallet/network/v1');
+    return blake3(bytesConcat(input, fromHex(network), fromHex(code)));
 }
 
-export function readSession(): string | null {
-    return window.localStorage.getItem(SESSION_STORAGE_KEY);
+export async function recoveryCode(network: string) {
+    await initAccountProofWasm();
+    const code = toHex(crypto.getRandomValues(new Uint8Array(32)));
+    return 'cpl-' + code + '-' + toHex(derive(code, network).slice(0, 4));
 }
 
-export function clearSession() {
-    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+function parseCode(input: string, network: string) {
+    const match = /^cpl-([a-f0-9]{64})-([a-f0-9]{8})$/.exec(input.trim().toLowerCase());
+    if (!match || toHex(derive(match[1], network).slice(0, 4)) !== match[2]) {
+        throw new Error('Check the recovery code and network.');
+    }
+    return match[1];
 }
 
-export function restoreWalletSession(): ActiveWallet | null {
-    const publicKeyHex = readSession();
-    if (publicKeyHex === null) return null;
-
-    const profile = readProfiles().find((candidate) => candidate.publicKeyHex === publicKeyHex);
-    if (!profile) {
-        clearSession();
-        return null;
-    }
-
-    return activeWallet(profile);
+function freshSlots(): Journal['slots'] {
+    return Array.from({ length: SLOT_COUNT }, () => ({ step: '0', nonce: null, payment: null }));
 }
 
-export async function createWallet(): Promise<ActiveWallet> {
-    assertWalletSupport();
-
-    const credential = await createPasskey();
-    const credentialId = encodeBase64Url(new Uint8Array(credential.rawId));
-    const publicKey = await transactionPublicKey(credential);
-    const publicKeyHex = toHex(publicKey);
-    const profile = {
-        publicKeyHex,
-        credentialId,
-        createdAt: Date.now(),
-    };
-
-    writeProfiles([profile, ...readProfiles().filter((item) => item.publicKeyHex !== publicKeyHex)]);
-    writeSession(publicKeyHex);
-
-    return activeWallet(profile);
-}
-
-export async function signInWithPasskey(): Promise<ActiveWallet> {
-    assertWalletSupport();
-
-    const profiles = readProfiles();
-    if (profiles.length === 0) {
-        throw new Error('create a passkey wallet first');
-    }
-
-    const assertion = await getPasskeyAssertion(profiles, randomChallenge());
-    if (!(assertion instanceof PublicKeyCredential)) {
-        throw new Error('passkey sign-in was cancelled');
-    }
-
-    const credentialId = encodeBase64Url(new Uint8Array(assertion.rawId));
-    const profile = profiles.find((candidate) => candidate.credentialId === credentialId);
-    if (!profile) {
-        throw new Error('passkey is not linked to a local wallet');
-    }
-
-    writeSession(profile.publicKeyHex);
-    return activeWallet(profile);
-}
-
-function activeWallet(profile: WalletProfile): ActiveWallet {
-    const publicKey = fromHex(profile.publicKeyHex);
-    return {
-        ...profile,
-        publicKey,
-        sign: (message) => signWithPasskey(profile, message),
-    };
-}
-
-async function createPasskey(): Promise<PublicKeyCredential> {
-    const credential = await navigator.credentials.create({
-        publicKey: {
-            challenge: randomChallenge(),
-            rp: { name: 'Constantinople Explorer' },
-            user: {
-                id: randomChallenge(),
-                name: 'constantinople-wallet',
-                displayName: 'Constantinople Wallet',
-            },
-            pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-            authenticatorSelection: {
-                authenticatorAttachment: 'platform',
-                residentKey: 'preferred',
-                userVerification: 'required',
-            },
-            timeout: PASSKEY_TIMEOUT_MS,
-            attestation: 'none',
-        },
-    });
-
-    if (!(credential instanceof PublicKeyCredential)) {
-        throw new Error('passkey creation was cancelled');
-    }
-    return credential;
-}
-
-async function signWithPasskey(profile: WalletProfile, challenge: Uint8Array): Promise<Uint8Array> {
-    const assertion = await getPasskeyAssertion([profile], toArrayBuffer(challenge));
-    if (!(assertion instanceof PublicKeyCredential)) {
-        throw new Error('passkey signing was cancelled');
-    }
-
-    const credentialId = encodeBase64Url(new Uint8Array(assertion.rawId));
-    if (credentialId !== profile.credentialId) {
-        throw new Error('passkey returned a different credential');
-    }
-
-    const response = assertion.response;
-    if (!(response instanceof AuthenticatorAssertionResponse)) {
-        throw new Error('passkey did not return an assertion');
-    }
-
-    return encodeTransactionSignature(
-        normalizeP256Signature(parseDerSignature(new Uint8Array(response.signature))),
-        new Uint8Array(response.authenticatorData),
-        new Uint8Array(response.clientDataJSON),
-    );
-}
-
-async function getPasskeyAssertion(
-    profiles: WalletProfile[],
-    challenge: ArrayBuffer,
-): Promise<Credential | null> {
-    return navigator.credentials.get({
-        publicKey: {
-            challenge,
-            timeout: PASSKEY_TIMEOUT_MS,
-            userVerification: 'required',
-            allowCredentials: profiles.map((profile) => ({
-                type: 'public-key',
-                id: decodeBase64Url(profile.credentialId),
-                transports: ['internal'],
-            })),
-        },
-    });
-}
-
-async function transactionPublicKey(credential: PublicKeyCredential): Promise<Uint8Array> {
-    const response = credential.response;
-    if (!(response instanceof AuthenticatorAttestationResponse)) {
-        throw new Error('passkey did not return attestation data');
-    }
-
-    const getPublicKey = response.getPublicKey?.bind(response);
-    const spki = getPublicKey?.();
-    if (!spki) {
-        throw new Error('this browser cannot expose the passkey public key');
-    }
-
-    const key = await crypto.subtle.importKey(
-        'spki',
-        spki,
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['verify'],
-    );
-    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key));
-    if (raw.length !== RAW_P256_PUBLIC_KEY_BYTES || raw[0] !== 4) {
-        throw new Error('passkey returned an invalid P-256 public key');
-    }
-
-    const compressed = compressP256PublicKey(raw);
-    const publicKey = new Uint8Array(TRANSACTION_PUBLIC_KEY_BYTES);
-    publicKey[0] = SECP256R1_SCHEME;
-    publicKey.set(compressed, 1);
-    return publicKey;
-}
-
-function compressP256PublicKey(raw: Uint8Array): Uint8Array {
-    const compressed = new Uint8Array(COMPRESSED_P256_PUBLIC_KEY_BYTES);
-    compressed[0] = raw[RAW_P256_PUBLIC_KEY_BYTES - 1] % 2 === 0 ? 2 : 3;
-    compressed.set(raw.slice(1, 33), 1);
-    return compressed;
-}
-
-function encodeTransactionSignature(
-    rawSignature: Uint8Array,
-    authenticatorData: Uint8Array,
-    clientDataJSON: Uint8Array,
-): Uint8Array {
-    assertByteLength(rawSignature, RAW_SIGNATURE_BYTES, 'P-256 signature');
-    if (authenticatorData.length > AUTHENTICATOR_DATA_BYTES) {
-        throw new Error('passkey authenticator data is too large');
-    }
-    if (clientDataJSON.length > CLIENT_DATA_JSON_BYTES) {
-        throw new Error('passkey client data JSON is too large');
-    }
-
-    const out = new Uint8Array(1 + RAW_SIGNATURE_BYTES + 2 + authenticatorData.length + 2 + clientDataJSON.length);
-    out[0] = SECP256R1_SCHEME;
-    out.set(rawSignature, 1);
-    writeU16Be(out, 1 + RAW_SIGNATURE_BYTES, authenticatorData.length);
-    const clientDataLengthOffset = 1 + RAW_SIGNATURE_BYTES + 2 + authenticatorData.length;
-    out.set(authenticatorData, 1 + RAW_SIGNATURE_BYTES + 2);
-    writeU16Be(out, clientDataLengthOffset, clientDataJSON.length);
-    out.set(clientDataJSON, clientDataLengthOffset + 2);
-    return out;
-}
-
-function parseDerSignature(signature: Uint8Array): Uint8Array {
-    if (signature.length < 8 || signature[0] !== 0x30) {
-        throw new Error('passkey returned a malformed ECDSA signature');
-    }
-
-    let offset = 2;
-    if (signature[1] & 0x80) {
-        const lengthBytes = signature[1] & 0x7f;
-        if (lengthBytes !== 1) {
-            throw new Error('passkey returned an unsupported ECDSA signature length');
-        }
-        offset = 3;
-    }
-
-    const r = readDerInteger(signature, offset);
-    const s = readDerInteger(signature, r.nextOffset);
-    if (s.nextOffset !== signature.length) {
-        throw new Error('passkey returned a trailing ECDSA signature payload');
-    }
-
-    const raw = new Uint8Array(RAW_SIGNATURE_BYTES);
-    raw.set(r.value, 32 - r.value.length);
-    raw.set(s.value, 64 - s.value.length);
-    return raw;
-}
-
-function readDerInteger(signature: Uint8Array, offset: number): { value: Uint8Array; nextOffset: number } {
-    if (signature[offset] !== 0x02) {
-        throw new Error('passkey returned a malformed ECDSA integer');
-    }
-    const length = signature[offset + 1];
-    const start = offset + 2;
-    const end = start + length;
-    if (end > signature.length) {
-        throw new Error('passkey returned a truncated ECDSA integer');
-    }
-
-    let value = signature.slice(start, end);
-    while (value.length > 0 && value[0] === 0) {
-        value = value.slice(1);
-    }
-    if (value.length > 32) {
-        throw new Error('passkey returned an oversized ECDSA integer');
-    }
-    return { value, nextOffset: end };
-}
-
-function normalizeP256Signature(signature: Uint8Array): Uint8Array {
-    const s = readBigEndian(signature.slice(32));
-    const halfOrder = P256_ORDER / 2n;
-    if (s <= halfOrder) {
-        return signature;
-    }
-
-    const normalized = new Uint8Array(signature);
-    writeBigEndian(normalized, 32, P256_ORDER - s);
-    return normalized;
-}
-
-function assertWalletSupport() {
-    if (!window.isSecureContext) {
-        throw new Error('passkeys require a secure context');
-    }
-    if (!navigator.credentials || !window.PublicKeyCredential) {
-        throw new Error('this browser does not expose passkeys');
-    }
-    if (!crypto.getRandomValues) {
-        throw new Error('this browser does not expose secure randomness');
-    }
-    if (!crypto.subtle) {
-        throw new Error('this browser does not expose WebCrypto');
-    }
-}
-
-function randomChallenge(): ArrayBuffer {
-    const challenge = new Uint8Array(32);
-    crypto.getRandomValues(challenge);
-    return challenge.buffer;
-}
-
-function readProfiles(): WalletProfile[] {
-    const raw = window.localStorage.getItem(META_STORAGE_KEY);
-    if (!raw) {
-        return [];
-    }
-
+function signerFor(seed: string, network: string, generation: bigint) {
+    const master = derive(seed, network);
     try {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.filter(isWalletProfile) : [];
-    } catch {
-        return [];
+        return new SigningWallet(master, generation);
+    } finally {
+        master.fill(0);
     }
 }
 
-function writeProfiles(profiles: WalletProfile[]) {
-    window.localStorage.setItem(META_STORAGE_KEY, JSON.stringify(profiles));
-}
-
-function writeSession(publicKeyHex: string) {
-    window.localStorage.setItem(SESSION_STORAGE_KEY, publicKeyHex);
-}
-
-function isWalletProfile(value: unknown): value is WalletProfile {
-    return (
-        typeof value === 'object' &&
-        value !== null &&
-        'publicKeyHex' in value &&
-        'credentialId' in value &&
-        'createdAt' in value &&
-        typeof value.publicKeyHex === 'string' &&
-        typeof value.credentialId === 'string' &&
-        typeof value.createdAt === 'number' &&
-        /^[0-9a-f]{68}$/i.test(value.publicKeyHex)
-    );
-}
-
-function encodeBase64Url(bytes: Uint8Array): string {
-    let value = '';
-    for (const byte of bytes) {
-        value += String.fromCharCode(byte);
-    }
-    return btoa(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function decodeBase64Url(value: string): ArrayBuffer {
-    const padded = value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=');
-    const raw = atob(padded);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) {
-        bytes[i] = raw.charCodeAt(i);
-    }
-    return bytes.buffer;
-}
-
-function assertByteLength(bytes: Uint8Array, expected: number, label: string) {
-    if (bytes.length !== expected) {
-        throw new Error(`${label} must be ${expected} bytes`);
+// The marker is a self-transfer from a new disposable wallet. An old reset
+// proof alone cannot establish that its successor has never signed before.
+function marker() {
+    const signer = new SigningWallet(crypto.getRandomValues(new Uint8Array(32)), 0n);
+    try {
+        return signer.sign(0n, signer.public_key().slice(1), 1n, 0n);
+    } finally {
+        signer.free();
     }
 }
 
-function writeU16Be(bytes: Uint8Array, offset: number, value: number) {
-    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint16(offset, value, false);
+async function current(network: WalletNetwork, id: string, signal: AbortSignal) {
+    try {
+        return await loadAccountBundle({ ...network, account: id.slice(2), includeTransactions: false, signal });
+    } catch (error) {
+        if (accountLookupFailure(error).notFound) return null;
+        throw error;
+    }
 }
 
-function readBigEndian(bytes: Uint8Array): bigint {
-    let value = 0n;
-    for (const byte of bytes) {
-        value = (value << 8n) | BigInt(byte);
+// Publication follows finality. A missing row is never evidence that a key is unused.
+async function published<T>(read: () => Promise<T | null>, signal: AbortSignal): Promise<T> {
+    for (let attempt = 0; attempt < 16; attempt++) {
+        signal.throwIfAborted();
+        try {
+            const result = await read();
+            if (result !== null) return result;
+        } catch (error) {
+            if (!accountLookupFailure(error).notFound && !isRetryableProofError(error)) throw error;
+        }
+        await waitForRetry(Math.min(150 * (attempt + 1), 1000), signal);
     }
-    return value;
+    throw new Error('Recovery is waiting for proof. Sign in again to resume.');
 }
 
-function writeBigEndian(bytes: Uint8Array, offset: number, value: bigint) {
-    for (let i = 31; i >= 0; i--) {
-        bytes[offset + i] = Number(value & 0xffn);
-        value >>= 8n;
+async function resumeRecovery(
+    network: WalletNetwork, id: string, vault: Vault, state: Journal, signal: AbortSignal, resume: boolean,
+) {
+    if (!state.recovery) return;
+    const reset = fromHex(state.recovery.reset);
+    const witness = fromHex(state.recovery.marker);
+    const generation = BigInt(state.generation);
+    const active = resume ? (await current(network, id, signal))?.account.generation ?? 0n : generation;
+
+    // A crash can leave the signed batch on either side of finality.
+    if (active === generation) {
+        await submitTransactions(network.indexerUrl, encodeTransactionBatch([witness, reset]), signal);
+    } else if (active !== generation + 1n) {
+        throw new Error(CONFLICT);
     }
+
+    // Bind both exact transactions to their owning blocks before trusting a successor.
+    const [markerProof, resetProof] = await Promise.all([witness, reset].map((bytes) =>
+        published(() => loadTransactionBundle({ ...network, digest: toHex(verify_transaction(bytes)), signal }), signal),
+    ));
+    if (resetProof.height < markerProof.height) throw new Error(CONFLICT);
+    const recovered = await published(async () => {
+        const result = await current(network, id, signal);
+        return result && result.target.height >= resetProof.height ? result : null;
+    }, signal);
+    const after = recovered.account;
+    if (after.generation !== generation + 1n || !bytesEqual(after.root, reset.slice(129, 161))
+        || after.slots.some((slot) => slot.step !== 0n)) throw new Error(CONFLICT);
+
+    // Replacing the recovery journal is the only point that enables new payments.
+    await vault.update((record) => {
+        if (record.recovery?.marker !== state.recovery?.marker) throw new Error(CONFLICT);
+        record.generation = after.generation.toString();
+        record.slots = freshSlots();
+        record.recovery = null;
+    });
+    state.generation = after.generation.toString();
+    state.recovery = null;
+    state.slots = freshSlots();
+    return recovered;
+}
+
+export async function openWallet(network: WalletNetwork, action: WalletAction, signal: AbortSignal): Promise<ActiveWallet> {
+    await initAccountProofWasm();
+    const genesis = network.simplexVerificationMaterial;
+    let id: string;
+    let state: Journal;
+    let vault: Vault;
+    if (action.kind === 'open') {
+        id = action.id;
+        ({ vault, state } = await Vault.open(genesis, id, signal));
+    } else {
+        // Only an independently generated code starts at zero without a certified reset.
+        const seed = parseCode(action.code, genesis);
+        const initial = signerFor(seed, genesis, 0n);
+        id = toHex(initial.public_key());
+        initial.free();
+        state = { seed, generation: '0', slots: freshSlots(), recovery: null };
+        if (action.kind === 'recover') {
+            const snapshot = await current(network, id, signal);
+            const generation = snapshot?.account.generation ?? 0n;
+            const signer = signerFor(seed, genesis, generation);
+            try {
+                if (generation && !bytesEqual(signer.root(), snapshot!.account.root)) throw new Error(CONFLICT);
+                state.generation = generation.toString();
+                state.recovery = { reset: toHex(signer.reset()), marker: toHex(marker()) };
+            } finally {
+                signer.free();
+            }
+        }
+        vault = await Vault.create(genesis, id, state, signal);
+    }
+
+    // A saved recovery always resumes before the ordinary signer is made available.
+    const proof = await resumeRecovery(network, id, vault, state, signal, action.kind === 'open');
+    signal.throwIfAborted();
+    const generation = BigInt(state.generation);
+    const signer = signerFor(state.seed, genesis, generation);
+    if (toHex(signer.public_key()) !== id) {
+        signer.free();
+        throw new Error(CONFLICT);
+    }
+    return activeWallet(network, vault, signer, generation, state.slots, proof);
+}
+
+/** The display and the durable allocator use the same eligibility check. */
+export function slotStatuses(slots: Journal['slots'], confirmed?: bigint[]): SlotStatus[] {
+    if (!confirmed) return slots.map(() => 'checking');
+    if (slots.some((slot, i) => BigInt(slot.step) < confirmed[i])) return slots.map(() => 'blocked');
+    return slots.map((slot, i) => {
+        if (BigInt(slot.step) > confirmed[i]) return slot.payment ? 'pending' : 'reserved';
+        const position = confirmed[i] * STRIDE + BigInt(i);
+        return position < MAX_U64 - STRIDE ? 'ready' : 'exhausted';
+    });
+}
+
+/** Reserve a random ready position and its nonce in the same encrypted record. */
+export function reservePosition(slots: Journal['slots'], confirmed: bigint[], nonces: NonceState) {
+    const status = slotStatuses(slots, confirmed);
+    if (status.includes('blocked')) throw new Error(CONFLICT);
+    const ready = status.flatMap((phase, i) => phase === 'ready' ? [i] : []);
+    if (!ready.length) throw new Error('All slots are waiting. Refresh, retry pending payments or recover with your code.');
+
+    // A byte has to cover each eligible index equally often, even for three or seven choices.
+    const limit = 256 - 256 % ready.length;
+    const sample = new Uint8Array(1);
+    do { crypto.getRandomValues(sample); } while (sample[0] >= limit);
+    const index = ready[sample[0] % ready.length];
+
+    // Other tabs can hold nonces that the latest account proof still shows as free.
+    const held = slots.flatMap((slot) => slot.nonce === null ? [] : [BigInt(slot.nonce)]);
+    const nonce = nextAvailableNonce(reserveNonces(nonces, held));
+    if (nonce >= MAX_U64) throw new Error('Account nonce exhausted.');
+    const position = confirmed[index] * STRIDE + BigInt(index);
+    slots[index] = { step: (confirmed[index] + 1n).toString(), nonce: nonce.toString(), payment: null };
+    return { position, nonce };
+}
+
+function activeWallet(
+    network: WalletNetwork, vault: Vault, signer: SigningWallet, generation: bigint, slots: Journal['slots'],
+    recoveryProof?: VerifiedAccountBundle,
+): ActiveWallet {
+    let locked = false;
+    let steps: bigint[] | undefined;
+    const signing = new Set<number>();
+    const listeners = new Set<() => void>();
+    let snapshot = describe();
+
+    // A read triggered by another tab can finish after a newer local commit.
+    function remember(next: Journal['slots']) {
+        slots = next.map((slot, i) => {
+            const local = slots[i];
+            return BigInt(local.step) > BigInt(slot.step) || (local.step === slot.step && local.payment)
+                ? local : slot;
+        });
+    }
+
+    vault.watch((state) => {
+        if (locked) return;
+        if (!state || state.recovery || BigInt(state.generation) !== generation) {
+            steps = undefined;
+        } else {
+            remember(state.slots);
+        }
+        publish();
+    });
+
+    function describe(): SigningSlot[] {
+        const nonces = slots.map((slot) => slot.nonce === null ? -1n : BigInt(slot.nonce));
+        const latest = nonces.reduce((max, nonce) => nonce > max ? nonce : max);
+        return slotStatuses(slots, steps).map((status, i) => ({
+            status: status === 'reserved' && signing.has(i) ? 'signing' : status,
+            confirmed: steps?.[i] ?? 0n,
+            last: latest >= 0n && nonces[i] === latest,
+        }));
+    }
+
+    function publish() {
+        snapshot = describe();
+        for (const listener of listeners) listener();
+    }
+
+    function check(state: Journal) {
+        if (locked || !steps || state.recovery || BigInt(state.generation) !== generation) throw new Error(CONFLICT);
+        return steps;
+    }
+
+    return {
+        publicKey: signer.public_key(),
+        generation,
+        signingSlots: () => snapshot,
+        subscribe(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        },
+        takeRecoveryProof() {
+            const proof = recoveryProof;
+            recoveryProof = undefined;
+            return proof;
+        },
+        observe(state) {
+            if (locked) return;
+            steps = undefined;
+            try {
+                if (generation !== (state?.generation ?? 0n) ||
+                    (generation !== 0n && !bytesEqual(state!.root, signer.root()))) throw new Error(CONFLICT);
+                steps = Array.from({ length: SLOT_COUNT }, (_, i) => {
+                    const head = state?.slots[i];
+                    if (!head || head.step === 0n) return 0n;
+                    const position = head.step * STRIDE + BigInt(i);
+                    if (position >= MAX_U64 || !bytesEqual(head.commitment, signer.commitment(position))) throw new Error(CONFLICT);
+                    return head.step;
+                });
+            } finally {
+                publish();
+            }
+        },
+        async reserve(nonces) {
+            // A crash after strict commit strands one position until recovery.
+            const reservation = await vault.update((state) => ({
+                ...reservePosition(state.slots, check(state), nonces),
+                slots: state.slots,
+            }));
+            const { position, nonce } = reservation;
+            const index = Number(position % STRIDE);
+            remember(reservation.slots);
+            publish();
+            return {
+                nonce,
+                async sign(recipient, amount, requested) {
+                    if (locked || requested !== nonce || signing.has(index)) throw new Error(CONFLICT);
+                    signing.add(index);
+                    publish();
+                    try {
+                        const bytes = signer.sign(position, recipient, amount, nonce);
+
+                        // Save the exact bytes for a retry before a caller can submit them.
+                        const saved = await vault.update((state) => {
+                            check(state);
+                            const slot = state.slots[index];
+                            if (BigInt(slot.step) !== position / STRIDE + 1n || slot.payment
+                                || slot.nonce !== nonce.toString()) throw new Error(CONFLICT);
+                            slot.payment = toHex(bytes);
+                            return state.slots;
+                        });
+                        if (locked) throw new Error('Wallet is locked.');
+                        remember(saved);
+                        return bytes;
+                    } finally {
+                        signing.delete(index);
+                        publish();
+                    }
+                },
+            };
+        },
+        async resend() {
+            const payments = slots.flatMap((slot, i) =>
+                snapshot[i].status === 'pending' && slot.payment ? [fromHex(slot.payment)] : []);
+            if (locked || !payments.length) return;
+            await submitTransactions(network.indexerUrl, encodeTransactionBatch(payments));
+        },
+        lock() {
+            if (locked) return;
+            locked = true;
+            vault.lock();
+            signer.free();
+        },
+    };
 }

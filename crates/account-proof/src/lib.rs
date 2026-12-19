@@ -1,7 +1,10 @@
-//! Authenticate fixed account lookups against a certified current-state root.
+//! Verify finalized headers, transfers and current account proofs in the browser.
+
+pub mod finality;
 
 use commonware_codec::{Copying, Decode, DecodeExt, FixedSize};
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_storage::{
     merkle::{MAX_PROOF_DIGESTS_PER_ELEMENT, mmr},
     qmdb::{any::unordered::fixed::Operation, current::proof::constant::OperationProof},
@@ -52,7 +55,7 @@ pub enum Error {
 ///
 /// `encoded_operation` is the claimed active update of `key`, and `expected_tip` is the inclusive
 /// last operation location from the certified header. The caller obtains `root` and
-/// `expected_tip` from the same verified certificate. Proofs use MMR, SHA-256, fixed account
+/// `expected_tip` from the same verified certificate. Proofs use MMR, BLAKE3, fixed account
 /// encodings, and 32-byte bitmap chunks. The account database authenticates only present
 /// accounts. It has no proof that an account is absent.
 pub fn verify_current_account_lookup(
@@ -86,7 +89,7 @@ pub fn verify_current_account_lookup(
     if proof.range_proof.proof.leaves.as_u64() != leaves {
         return Err(Error::WrongBoundary);
     }
-    if !proof.verify::<Sha256, _>(operation, &root) {
+    if !proof.verify::<Blake3, _>(operation, &root) {
         return Err(Error::VerificationFailed);
     }
     Ok(VerifiedAccountLookup {

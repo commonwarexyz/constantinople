@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
-use commonware_consensus::{Reporter, marshal::Update, types::Round};
+use commonware_consensus::{Reporter, simplex::marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use constantinople_primitives::{Header, LazySignedTransaction, SealedBlock};
 use std::future::Future;

@@ -3,9 +3,9 @@ use crate::{
     EXPLORER_INDEXER_BINARY_FILE, GenerateArgs, INDEXER_UPLOAD_BUDGET_BYTES,
     INDEXER_UPLOAD_MAX_IN_FLIGHT, IndexerConfig, LocalArgs, PEERS_CONFIG_FILE, PeerEntry,
     PeersConfig, RelayerConfig, RelayerLeaderConfig, SecondaryRole, ValidatorConfig, absolute_path,
-    default_bootstrappers, ensure_output_dir_missing, generate_local_cluster_material,
-    indexer_enabled, ports::Ports, secondary_roles, secondary_runtime_threads, total_secondaries,
-    validate_generate_args, write_simplex_verification_material, write_yaml_config,
+    ensure_output_dir_missing, generate_cluster_material, indexer_enabled, ports::Ports,
+    secondary_roles, secondary_runtime_threads, total_secondaries, validate_generate_args,
+    write_simplex_verification_material, write_yaml_config,
 };
 use commonware_codec::Encode;
 use commonware_formatting::hex;
@@ -30,7 +30,7 @@ pub(super) fn generate(args: &GenerateArgs, local: &LocalArgs) -> Result<(), Str
     let output_dir = absolute_path(&args.output_dir);
     ensure_output_dir_missing(&output_dir);
 
-    let material = generate_local_cluster_material(args.validators, total_secondaries(args));
+    let material = generate_cluster_material(args.validators, total_secondaries(args), args.epochs);
     let validators = build_validators(args, local, &output_dir, &material);
     let secondaries = build_secondaries(args, local, &output_dir, &material);
     let peers = PeersConfig {
@@ -106,7 +106,6 @@ fn build_validators(
 ) -> Vec<GeneratedValidator> {
     let mut validators = Vec::with_capacity(args.validators as usize);
 
-    let bootstrappers = default_bootstrappers(&material.public_keys);
     let primary_validators = material.primary_hex();
     let secondary_validators = material.secondary_hex();
 
@@ -114,10 +113,10 @@ fn build_validators(
         let validator_index = index as usize;
         let public_key = &material.public_keys[validator_index];
         let public_key_hex = hex(&public_key.encode());
-        let share = material
-            .shares
+        let seed = material
+            .vote_seeds
             .get(public_key)
-            .expect("missing share for validator");
+            .expect("missing voting seed for validator");
         let listen_port = local
             .base_port
             .checked_add(index as u16)
@@ -133,8 +132,8 @@ fn build_validators(
 
         let config = ValidatorConfig {
             private_key: hex(&material.signers[validator_index].encode()),
-            dkg_output: hex(&material.dkg_output.encode()),
-            dkg_share: hex(&share.encode()),
+            vote_schedule: material.vote_schedule.clone(),
+            vote_seed: seed.expose(|seed| hex(seed)),
             startup: args.startup,
             listen_port,
             genesis_leader: material.genesis_leader.clone(),
@@ -155,9 +154,7 @@ fn build_validators(
             max_pool_bytes: args.max_pool_bytes,
             state_page_cache_bytes: args.state_page_cache_bytes,
             history_page_cache_bytes: args.history_page_cache_bytes,
-            public_key_cache_size: args.public_key_cache_size,
             traces: 0.0,
-            bootstrappers: bootstrappers.clone(),
             indexer: None,
             relayer: None,
         };
@@ -184,7 +181,6 @@ fn build_secondaries(
 ) -> Vec<GeneratedValidator> {
     let roles = secondary_roles(args);
     let mut secondaries = Vec::with_capacity(roles.len());
-    let bootstrappers = default_bootstrappers(&material.public_keys);
     let primary_validators = material.primary_hex();
     let secondary_validators = material.secondary_hex();
     // Secondary ports start after the primary range to avoid collisions on
@@ -214,8 +210,8 @@ fn build_secondaries(
         let (worker_threads, rayon_threads) = secondary_runtime_threads(args, role);
         let config = ValidatorConfig {
             private_key: hex(&material.secondary_signers[secondary_index].encode()),
-            dkg_output: hex(&material.dkg_output.encode()),
-            dkg_share: String::new(),
+            vote_schedule: material.vote_schedule.clone(),
+            vote_seed: String::new(),
             startup: args.startup,
             listen_port,
             genesis_leader: material.genesis_leader.clone(),
@@ -236,9 +232,7 @@ fn build_secondaries(
             max_pool_bytes: args.max_pool_bytes,
             state_page_cache_bytes: args.state_page_cache_bytes,
             history_page_cache_bytes: args.history_page_cache_bytes,
-            public_key_cache_size: args.public_key_cache_size,
             traces: 0.0,
-            bootstrappers: bootstrappers.clone(),
             indexer: matches!(role, SecondaryRole::Indexer)
                 .then(|| local_indexer_config(args, local.chain_indexer_port)),
             relayer: matches!(role, SecondaryRole::Relayer)
@@ -372,7 +366,7 @@ fn local_run_commands(
         let admission_port = relayer_http_port(args, local).unwrap_or(local.base_http_port);
         commands.push(format!(
             "cargo run --release -p constantinople-indexer --bin {} -- \
-             --store-url http://127.0.0.1:{} --relayer-url http://127.0.0.1:{} --port {}",
+             --batch-page-reads --store-url http://127.0.0.1:{} --relayer-url http://127.0.0.1:{} --port {}",
             EXPLORER_INDEXER_BINARY_FILE,
             local.chain_indexer_port,
             admission_port,
@@ -464,8 +458,8 @@ mod tests {
     use crate::{
         GenerateArgs, GenerateTarget, LocalArgs, StartupModeConfig,
         default_history_page_cache_bytes, default_max_pool_bytes, default_max_propose_bytes,
-        default_public_key_cache_size, default_publisher_rayon_threads,
-        default_state_page_cache_bytes, generate_local_cluster_material, total_secondaries,
+        default_publisher_rayon_threads, default_state_page_cache_bytes,
+        generate_local_cluster_material, total_secondaries,
     };
     use std::path::{Path, PathBuf};
 
@@ -473,6 +467,7 @@ mod tests {
 
     fn test_args(spammer: bool) -> GenerateArgs {
         GenerateArgs {
+            epochs: 1,
             validators: 2,
             indexer: false,
             relayer: false,
@@ -483,7 +478,6 @@ mod tests {
             indexer_worker_threads: None,
             indexer_rayon_threads: None,
             indexer_publisher_rayon_threads: default_publisher_rayon_threads(),
-            public_key_cache_size: default_public_key_cache_size(),
             max_propose_bytes: default_max_propose_bytes(),
             max_pool_bytes: default_max_pool_bytes(),
             state_page_cache_bytes: default_state_page_cache_bytes(),
@@ -1149,6 +1143,7 @@ mod tests {
                 .unwrap();
             let port = if relayer { 8083 } else { 8080 };
             assert!(command.contains(&format!("--relayer-url http://127.0.0.1:{port}")));
+            assert!(command.contains("--batch-page-reads"));
             assert!(command.contains("--store-url http://127.0.0.1:8090"));
             assert!(command.contains("--port 8092"));
         }

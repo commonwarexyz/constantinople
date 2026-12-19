@@ -3,17 +3,18 @@
 use super::{
     Application,
     body::{verify_signatures, wait_for_timestamp},
+    db::MerkleizedDatabases,
     execution::{
         apply_prepared_body, commitments_match, execute_body, execute_proposal, prepare_lazy,
     },
     history::parent_transactions_inactivity_floor,
-    reject_verify, time,
+    invalid, reject_verify, time,
 };
 use commonware_codec::EncodeSize as _;
 use commonware_consensus::simplex::types::Context;
 use commonware_cryptography::{Digest, Digestible, Hasher, PublicKey, certificate::Scheme};
 use commonware_glue::stateful::{
-    Application as CApplication, Proposed,
+    Application as CApplication, ExecutionError, Proposed,
     db::{DatabaseSet, Merkleized as _},
 };
 use commonware_macros::boxed;
@@ -22,15 +23,18 @@ use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::Tr
 use commonware_storage::mmr;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::{
-    Block, Header, Sealable, SealedBlock, StateSyncProof, proposal::MAXIMUM_BLOCK_SIZE,
+    Block, Header, Sealable, SealedBlock, StateSyncProof,
+    epoch::{EPOCH_LENGTH, handoff, is_boundary},
+    proposal::MAXIMUM_BLOCK_SIZE,
 };
+use futures::TryFutureExt as _;
 use rand::{CryptoRng, Rng};
 use std::{future::Future, sync::Arc};
 use tracing::{Instrument as _, error, info, info_span, warn};
 
 impl<E, H, C, S, P, I, St> Application<E, H, C, S, P, I, St>
 where
-    E: Storage + Metrics + Clock,
+    E: Storage + Metrics + Clock + Spawner,
     C: Digest,
     H: Hasher,
     P: PublicKey,
@@ -55,16 +59,32 @@ where
         parent: Arc<SealedBlock<C, P, H>>,
         batches: <<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Unmerkleized,
         input: &mut I,
-    ) -> Option<Proposed<Self, E>>
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
-        S: Scheme<PublicKey = P>,
+        S: Scheme<
+                Name = P,
+                Certificate: commonware_codec::Read<
+                    Cfg: commonware_cryptography::certificate::ScopeCfg<
+                        commonware_consensus::types::Epoch,
+                    >,
+                >,
+            >,
         I: TransactionSource<C, P, H> + Sync,
         St: Strategy,
     {
         let parent_digest = parent.digest();
         let parent_height = parent.header.height;
         let parent_timestamp = parent.header.timestamp;
+        let Some(height) = parent_height.checked_add(1) else {
+            return Ok(None);
+        };
+        let next_epoch = handoff(&self.checkpoints, height);
+        if context.round.epoch().get() != height / EPOCH_LENGTH
+            || (is_boundary(height) && next_epoch.is_none())
+        {
+            return Ok(None);
+        }
 
         // Select from the mempool, then execute the selection best effort
         // against the parent's state: anything inapplicable there fails its
@@ -87,7 +107,7 @@ where
             input,
             self.skip_final_refill,
         )
-        .await;
+        .await?;
 
         // The last parent reference destroys the whole body, and transaction
         // count cannot predict whether this is it. Rayon runs a spawned job
@@ -106,11 +126,12 @@ where
         let header = Header {
             context,
             parent: parent_digest,
-            height: parent_height + 1,
+            height,
             timestamp: time::child_timestamp_ms(&runtime, parent_timestamp),
             state_root: execution.block.state.root(),
             state_range: execution.block.state_sync_range.clone(),
             transactions_root: execution.block.transactions.root(),
+            next_epoch,
             transactions_range: execution.block.transactions_range.clone(),
         };
         let state_sync = StateSyncProof {
@@ -137,7 +158,7 @@ where
                 maximum_size = MAXIMUM_BLOCK_SIZE,
                 "application.propose.oversized"
             );
-            return None;
+            return Ok(None);
         }
 
         let block = block.seal(&mut H::default());
@@ -153,10 +174,10 @@ where
             "application.propose.complete"
         );
 
-        Some(Proposed {
+        Ok(Some(Proposed {
             block,
             merkleized: execution.block.into_merkleized(),
-        })
+        }))
     }
 
     /// Verifies a child block against a parent that may still be in flight.
@@ -176,13 +197,29 @@ where
         block: Arc<SealedBlock<C, P, H>>,
         parent: impl Future<Output = Option<Arc<SealedBlock<C, P, H>>>> + Send,
         batches: <<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> Option<<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Merkleized>
+    ) -> Result<Option<MerkleizedDatabases<E, H, St>>, ExecutionError>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
-        S: Scheme<PublicKey = P>,
+        S: Scheme<
+                Name = P,
+                Certificate: commonware_codec::Read<
+                    Cfg: commonware_cryptography::certificate::ScopeCfg<
+                        commonware_consensus::types::Epoch,
+                    >,
+                >,
+            >,
         I: TransactionSource<C, P, H> + Sync,
         St: Strategy,
     {
+        // The signature on a boundary must authorize exactly the next registered committee.
+        if block.header.context.round.epoch().get() != block.header.height / EPOCH_LENGTH
+            || is_boundary(block.header.height) != block.header.next_epoch.is_some()
+            || block.header.next_epoch != handoff(&self.checkpoints, block.header.height)
+        {
+            reject_verify(block.header.height, "wrong_epoch_checkpoint");
+            return Ok(None);
+        }
+
         // Reject an oversized block before starting any verification work.
         let encoded_size = block.encode_size();
         if encoded_size > MAXIMUM_BLOCK_SIZE {
@@ -193,12 +230,12 @@ where
                 reason = "oversized_block",
                 "application.verify.reject"
             );
-            return None;
+            return Ok(None);
         }
 
         if !block.verify_state_root() {
             reject_verify(block.header.height, "state_sync_proof_mismatch");
-            return None;
+            return Ok(None);
         }
 
         // The worker jobs share the immutable body independently of the block header.
@@ -211,18 +248,19 @@ where
         // before the parent fetch and can overlap it when offloaded. The
         // child context supplies an owned CryptoRng for verification.
         let (state_batch, transaction_batch) = batches;
-        let signatures = verify_signatures::<E, H, St>(
-            runtime.child("verify_signatures"),
+        let signatures = verify_signatures::<H, St>(
             self.transaction_namespace,
-            self.public_key_cache.clone(),
             Arc::clone(&body),
             &self.strategy,
         );
 
         // Wait for the parent, then reject a child stamped before it.
-        let parent = parent
+        let Some(parent) = parent
             .instrument(info_span!("application.verify.parent"))
-            .await?;
+            .await
+        else {
+            return Ok(None);
+        };
         tracing::Span::current().record("parent_height", parent.header.height.traced());
 
         if !time::is_valid_child_timestamp(parent.header.timestamp, header.timestamp) {
@@ -233,7 +271,7 @@ where
                 reason = "invalid_timestamp",
                 "application.verify.reject"
             );
-            return None;
+            return Ok(None);
         }
 
         // Join verification with execution so offloaded signature work can
@@ -248,7 +286,11 @@ where
         );
         let wait = wait_for_timestamp(runtime, time::block_deadline(header.timestamp));
 
-        let result = futures::try_join!(signatures, execution, wait);
+        let result = futures::try_join!(
+            signatures.map_err(invalid),
+            execution,
+            wait.map_err(invalid)
+        );
 
         // The last parent reference destroys the whole body, and transaction
         // count cannot predict whether this is it. Rayon runs a spawned job
@@ -265,20 +307,21 @@ where
         // A failed signature or execution check rejects the block.
         let execution = match result {
             Ok(((), execution, ())) => execution,
-            Err(reason) => {
-                reject_verify(header.height, reason);
-                return None;
+            Err(ExecutionError::Invalid(reason)) => {
+                reject_verify(header.height, &reason);
+                return Ok(None);
             }
+            Err(error) => return Err(error),
         };
 
         // The recomputed state and transaction-history commitments must match
         // the header.
         if !commitments_match(&header, &execution) {
-            return None;
+            return Ok(None);
         }
         if execution.state.ops_root() != state_ops_root {
             reject_verify(header.height, "state_ops_root_mismatch");
-            return None;
+            return Ok(None);
         }
 
         info!(
@@ -290,7 +333,7 @@ where
             "application.verify.complete"
         );
 
-        Some(execution.into_merkleized())
+        Ok(Some(execution.into_merkleized()))
     }
 
     /// Replays a finalized block into batches, taking its transaction-history
@@ -307,10 +350,17 @@ where
         (_, _): (E, Context<C, P>),
         block: &SealedBlock<C, P, H>,
         batches: <<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> Option<<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::Merkleized>
+    ) -> Result<Option<MerkleizedDatabases<E, H, St>>, ExecutionError>
     where
         E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
-        S: Scheme<PublicKey = P>,
+        S: Scheme<
+                Name = P,
+                Certificate: commonware_codec::Read<
+                    Cfg: commonware_cryptography::certificate::ScopeCfg<
+                        commonware_consensus::types::Epoch,
+                    >,
+                >,
+            >,
         I: TransactionSource<C, P, H> + Sync,
         St: Strategy,
     {
@@ -320,7 +370,7 @@ where
                 reason = "state_sync_proof_mismatch",
                 "application.apply.reject"
             );
-            return None;
+            return Ok(None);
         }
 
         // Decode the body and derive its transfers and digests on the strategy.
@@ -329,18 +379,20 @@ where
         let work_size = body.len();
         let height = block.header.height;
         let prepare_span = info_span!("application.apply.prepare", txs = body.len().traced());
-        let (body, digests) = strategy
+        let Ok((body, digests)) = strategy
             .spawn(work_size, move |s| {
                 prepare_span.in_scope(|| prepare_lazy(&s, &body))
             })
             .await
             .inspect_err(|&reason| error!(height, reason, "application.apply.reject"))
-            .ok()?;
+        else {
+            return Ok(None);
+        };
 
         // Settle the body and append its indexed history entries, taking the
         // transaction-history floor from the start of the header's transaction range.
         let (state_batch, transaction_batch) = batches;
-        let batches = apply_prepared_body::<E, H, St>(
+        let batches = match apply_prepared_body::<E, H, St>(
             state_batch,
             transaction_batch,
             mmr::Location::new(block.header.transactions_range.start()),
@@ -349,8 +401,14 @@ where
             strategy,
         )
         .await
-        .inspect_err(|&reason| error!(height, reason, "application.apply.reject"))
-        .ok()?;
+        {
+            Ok(batches) => batches,
+            Err(ExecutionError::Invalid(reason)) => {
+                error!(height, reason, "application.apply.reject");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if batches.0.root() != block.header.state_root
             || batches.0.ops_root() != block.state_sync.ops_root
         {
@@ -359,8 +417,8 @@ where
                 reason = "state_root_mismatch",
                 "application.apply.reject"
             );
-            return None;
+            return Ok(None);
         }
-        Some(batches)
+        Ok(Some(batches))
     }
 }

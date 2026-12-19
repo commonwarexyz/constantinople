@@ -8,20 +8,23 @@
 #![recursion_limit = "256"]
 
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _};
-use commonware_parallel::Rayon;
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     tokio,
 };
 use commonware_storage::{
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::full::Config as MmrConfig,
-    qmdb::{current::FixedConfig, keyless::fixed as keyless_fixed},
+    qmdb::{current::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
 use commonware_utils::{NZU64, NZUsize};
@@ -43,7 +46,7 @@ static ALLOC: MiMalloc = MiMalloc::new(Config {
     ..Config::DEFAULT
 });
 
-type Dbs = Databases<tokio::Context, Sha256, EightCap, Rayon>;
+type Dbs = Databases<tokio::Context, Blake3, EightCap, Rayon>;
 
 const ACCOUNTS: u64 = 1_000_000;
 
@@ -55,21 +58,18 @@ const WARMUP: usize = 3;
 const ITERS: usize = 10;
 
 fn key(index: u64) -> AccountKey {
-    AccountKey::try_from(Sha256::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
+    AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
 fn state_config(strategy: Rayon, cache: &CacheRef) -> FixedConfig<EightCap, Rayon> {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "finalize-state-journal".into(),
-            metadata_partition: "finalize-state-metadata".into(),
-            items_per_blob: NZU64!(1 << 20),
-            write_buffer: NZUsize!(1 << 20),
+        merkle: MerkleConfig {
+            partition: "finalize-state-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(1 << 20),
             strategy,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "finalize-state-log".into(),
             items_per_blob: NZU64!(1 << 20),
             page_cache: cache.clone(),
@@ -78,9 +78,8 @@ fn state_config(strategy: Rayon, cache: &CacheRef) -> FixedConfig<EightCap, Rayo
         },
         grafted_metadata_partition: "finalize-state-grafted-metadata".into(),
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 18)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -96,13 +95,13 @@ fn transaction_config(strategy: Rayon, cache: &CacheRef) -> keyless_fixed::Compa
             write_buffer: NZUsize!(1 << 20),
             replay_buffer: NZUsize!(1 << 20),
         },
-        commit_codec_config: (),
     }
 }
 
 fn transfers() -> Vec<PreparedTransfer> {
     (0..TXS)
         .map(|i| PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(0),
             sender: key(i as u64),
             recipient: key(TXS as u64 + i as u64),
             value: 1,
@@ -112,9 +111,12 @@ fn transfers() -> Vec<PreparedTransfer> {
 }
 
 fn main() {
-    tokio::Runner::new(tokio::Config::default().with_worker_threads(8)).start(
+    tokio::Runner::new(tokio::Config::default().with_worker_threads(NZUsize!(8))).start(
         |context| async move {
-            let strategy = Rayon::new(NonZeroUsize::new(8).expect("threads")).expect("rayon pool");
+            let strategy = Rayon::new(ThreadPoolBuilder::new(
+                NonZeroUsize::new(8).expect("threads"),
+            ))
+            .expect("rayon pool");
             let cache = CacheRef::new(
                 paged::page_size(BLOB_PAGE_SIZE),
                 NZUsize!(CACHE_BYTES / BLOB_PAGE_SIZE as usize),
@@ -130,11 +132,14 @@ fn main() {
             .await;
 
             // Seed 1M accounts and finalize both databases once.
-            let (mut state_batch, transaction_batch) = dbs.new_batches().await;
+            let (mut state_batch, transaction_batch) = Dbs::new_batches(&dbs.readers())
+                .await
+                .expect("open databases");
             for index in 0..ACCOUNTS {
                 state_batch = state_batch.write(
                     key(index),
                     Some(Account {
+                        signing: Default::default(),
                         balance: 1_000_000,
                         nonce: Nonce::default(),
                         tx_count: 0,
@@ -143,24 +148,35 @@ fn main() {
             }
             let state = state_batch.merkleize().await.expect("seed state");
             let transactions = transaction_batch.merkleize().await.expect("seed txs");
-            dbs.apply((state, transactions)).await;
-            assert!(dbs.finalize().await.durable().await);
+            let dbs = dbs.apply((state, transactions)).await;
+            let (dbs, _, barrier) = dbs.finalize().await;
+            assert!(barrier.durable().await);
 
             let transfers = Arc::new(transfers());
             let digests: Vec<_> = (0..TXS as u64)
-                .map(|i| Sha256::hash(&[&(u64::MAX - i).to_le_bytes()]))
+                .map(|i| Blake3::hash(&[&(u64::MAX - i).to_le_bytes()]))
                 .collect();
 
             let mut totals = [Duration::ZERO; 3];
             let mut roots: [Option<(String, String)>; 3] = [None, None, None];
             for iter in 0..(WARMUP + ITERS) {
                 for variant in 0..3 {
-                    let (state_batch, mut transaction_batch) = dbs.new_batches().await;
+                    let (state_batch, mut transaction_batch) = Dbs::new_batches(&dbs.readers())
+                        .await
+                        .expect("open databases");
                     let (staged, slots) =
-                        consensus::compute(state_batch, Arc::clone(&transfers), &strategy).await;
+                        consensus::compute(state_batch, Arc::clone(&transfers), &strategy)
+                            .await
+                            .expect("execution must complete");
                     let slots = slots.expect("compute");
                     for digest in &digests {
-                        transaction_batch = transaction_batch.append(*digest);
+                        transaction_batch = transaction_batch.append(
+                            constantinople_primitives::TransactionHistoryEntry {
+                                digest: *digest,
+                                sender_index: 0,
+                                recipient_index: 0,
+                            },
+                        );
                     }
 
                     let start = Instant::now();

@@ -3,6 +3,73 @@
 A React + Vite app for finalized blocks, accounts, and wallet transactions.
 The browser authenticates displayed blocks, transaction results, and account state using finalization certificates and QMDB proofs.
 
+## How the browser follows epochs
+
+The trusted deployment supplies the genesis checkpoint in
+`VITE_SIMPLEX_VERIFICATION_MATERIAL`. A checkpoint is the big-endian epoch
+number (8 bytes), BLAKE3 super root (32 bytes) and voter count (4 bytes).
+
+```text
+genesis root  -->  quorum proof at height 255  -->  epoch 1 root
+epoch 1 root  -->  quorum proof at height 511  -->  epoch 2 root
+epoch 2 root  -->  quorum proof at height 512  -->  verified block
+```
+
+The browser checks each signer path and WOTS+C vote, the signed coding
+commitment and the BLAKE3 digest of the complete header. Only a signed
+boundary can introduce a successor root. The latest authenticated checkpoint
+is kept for 30 days in a cookie scoped to this genesis. A reload in the
+same epoch needs no committee request. A resumed block stream stops at
+each signed boundary before sending blocks from the next epoch. A browser
+that opens at the chain tip fetches any missing boundaries from
+`GetEpochHandoffs` in pages of up to seven. The feed and a page share
+overlapping requests from the same checkpoint. Each verifies its own target.
+A historical receipt may need handoffs from genesis when the cookie covers
+a newer epoch. Treat the application origin and checkpoint cookie as trusted.
+
+## Wallet access and recovery
+
+The wallet requires a secure origin (HTTPS or localhost), strict IndexedDB
+writes, and a passkey that supports user verification and the PRF extension.
+Choose Google Password Manager in Chrome or another compatible passkey
+provider. A hardware security key is optional. The browser accepts ES256,
+EdDSA or RSA for local passkeys. The passkey's PRF supplies an AES-256-GCM
+key. The wallet sends no WebAuthn signature to the server. Only WOTS+C
+signs payments and resets.
+The account address is scoped to the network's genesis checkpoint.
+
+Save the recovery code offline. It grants full control of the wallet. Never
+use two independent browser profiles for the same code or roll back browser
+storage. Strict durability cannot prevent deletion or profile restoration.
+Multiple tabs sharing the same origin and storage can sign concurrently.
+
+```text
+verified slot 3 at step 0
+   -> commit encrypted reservation for step 1
+   -> sign payment with key 3
+   -> commit exact signed payment
+   -> submit
+   -> verify step 1 before signing with key 11
+```
+
+The wallet picks uniformly at random among eight independent slots that
+are ready to sign. Amber marks a slot in use. A green check marks the last
+slot once the browser verifies its new key. A dropped payment can be
+resent byte for byte. Losing a reservation before its signed bytes are
+saved leaves that slot unavailable until recovery. Locking or reloading
+requires a fresh passkey assertion.
+
+To recover, retire the old profile, enter the offline code and create a
+new passkey. The maintenance key signs one deterministic reset per generation.
+The reset invalidates every outstanding payment from the old generation.
+Already settled transfers remain in the account history.
+
+The recovery batch includes a one-unit self-transfer from a fresh disposable
+wallet. The browser verifies that the reset landed no earlier than this marker,
+then checks the new account root and all eight unused positions. An old proof
+of a previously used generation cannot authorize signing. Interrupted recovery
+resumes with the saved batch on the next sign-in.
+
 ## What it does
 
 The browser uses one `explorer-indexer` origin through the generated ConnectRPC
@@ -36,19 +103,23 @@ the row can show finality before the indexer has published the block. Evidence
 that is absent or fails verification leaves the row waiting for the indexer.
 An unresolved reply or an ambiguous delivery failure keeps the nonce
 reserved while the explorer reconciles the transaction by digest. Submission history survives reloads so
-those reservations and proof retries can continue. Histories from the earlier
-service configuration migrate by committee and wallet identity before submission
-is enabled.
+those reservations and proof retries can continue. Submission records are scoped to the network, wallet and signing generation.
 The explorer does not yet identify transactions replaced by another digest.
 Account nonce advancement and missing indexed metadata do not prove rejection, so
 unresolved submissions keep their reservations. Reload retries proof errors after
 backend or verifier repairs.
 
-Wallet state, account pages, and transaction reconciliation each use one
-combined response from `explorer-indexer`. It contains the certificate, account
-inclusion proof, signed transaction bodies, and one transaction multi-proof
-for the page. WebAssembly initialization overlaps the request. The browser
-verifies the certificate and proofs locally, recomputes transaction digests,
+The wallet keeps verified receipt bytes up to 64 KiB each in tab storage,
+separate from signing keys and nonce reservations. On reload it verifies
+each receipt again, fetching missing or invalid proofs by digest. Settled
+transactions covered by the current balance need no extra balance request.
+Clearing settled rows removes their cached receipts.
+
+Each account or block page gets one proof bundle from `explorer-indexer`.
+A page with activity includes signed transaction bodies and one multiproof.
+The browser starts the transaction verifier while loading a page or submitting
+a transfer. The block feed and balance-only reads skip that download.
+The browser verifies the certificate and proofs locally, recomputes transaction digests,
 and derives sender, recipient, value, and nonce from their authenticated bodies.
 Each transaction proof authenticates its body digest and both participants'
 history indices. Account rows show the requested account's authenticated index;
@@ -79,9 +150,10 @@ Each proof binds the requested key and the exact state root and operation tip
 from the certificate. The state database has no absence proofs. The indexer
 reports an account without an update as not found, which is not authenticated.
 The account page then shows the address and a plain `account not found` line.
-The wallet shows the chain's default balance marked `new account`, since such an
-account can spend it at once, and shows no certificate or proof cells until the
-account has an update. The certificate cell's age counts up from the certified
+On first lookup the wallet labels the default 100 demo units as a new account
+and shows no certificate or proof. A later miss cannot replace a verified
+balance. At zero, copy the address to receive funds, then refresh to see the
+new proof and send again. The certificate cell's age counts up from the certified
 timestamp: red after 60 seconds, amber for a browser clock mismatch. A recent timestamp
 provides an as-of observation, not a guarantee of the globally newest head.
 The transaction nonce remains a local draft. Persisted proof status is reverified
@@ -130,14 +202,11 @@ npm run dev
 
 The explorer uses the Node.js major version in [`.nvmrc`](.nvmrc).
 
-The `@exowarexyz/qmdb` and `@exowarexyz/simplex` browser verifiers must match the
-Exoware crates the indexer runs, so they come from the Exoware revision pinned in
-the root [`Cargo.toml`](../Cargo.toml) rather than from npm. `just explorer-install`
-runs [`scripts/build-exoware.sh`](scripts/build-exoware.sh), which checks out that
-revision into `.exoware/` at the repository root and builds its `sdk/ts`,
-`qmdb/ts`, and `simplex/ts` packages, then installs the locked dependencies with
-`npm ci`. `package.json` links the two verifier packages from `.exoware/`. The
-build runs again only when the pinned revision changes.
+`just explorer-install` checks out the Exoware revision pinned in
+[`Cargo.toml`](../Cargo.toml), builds its SDK and QMDB verifier in `.exoware/`
+and installs the locked npm dependencies. The checked-in
+[`constantinople-account-proof`](../crates/account-proof/README.md) WebAssembly
+module verifies consensus, headers, transfers and account updates.
 
 Building the verifiers needs `git`, `wasm-pack`, the Rust
 `wasm32-unknown-unknown` target, and a C compiler that targets wasm32. On macOS,
@@ -149,7 +218,7 @@ The dev server defaults to <http://localhost:5173>. To get live data,
 point a secondary validator at the simulator and start the spammer:
 
 ```sh
-cargo run -p constantinople-deploy -- generate \
+cargo run --release -p constantinople-deploy -- generate \
     --validators 4 --indexer --relayer --output-dir local --spammer \
     local
 mprocs ...   # the deploy job prints the full mprocs invocation
@@ -179,8 +248,7 @@ EXPLORER_FIXTURE_DIR=/tmp/explorer-fixtures just explorer-test
 
 `just explorer-fixtures` exports `proofBundle.json`, `blockFeed.json`, and
 `transactionActivityProof.json` from the indexer tests of this checkout. CI runs
-the same commands on every pull request and push to `main`. The count
-variant uses 32-byte account values and 48-byte transaction-history values.
+the same commands on every pull request and push to `main`. The fixtures use 280-byte account values and 48-byte transaction-history values.
 The tests identify incompatible older fixtures and report the affected crypto
 checks as skipped; an explicitly supplied directory must use the matching format.
 

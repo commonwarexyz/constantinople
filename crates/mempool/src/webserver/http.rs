@@ -17,9 +17,8 @@ use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
-use commonware_utils::sys_rng;
 use constantinople_primitives::{
-    Account, Nonce, PublicKeyCache, SignedTransaction, TransactionPublicKey, TransactionSignature,
+    Account, Nonce, SignedTransaction, TransactionPublicKey, TransactionSignature,
     VerifiedTransaction, verify_transactions,
 };
 use std::{
@@ -41,9 +40,6 @@ const MAX_BATCH_LENGTH_PREFIX_BYTES: usize = 5;
 
 /// Minimum bytes needed to encode the batch-length prefix.
 const MIN_BATCH_LENGTH_PREFIX_BYTES: usize = 1;
-
-/// Minimum bytes needed to encode a `u64` varint.
-const MIN_U64_VARINT_BYTES: usize = 1;
 
 /// Maximum ingress batches admitted to CPU verification concurrently, shared
 /// across all POST endpoints.
@@ -87,7 +83,6 @@ where
     /// message.
     pub background_bytes: Arc<AtomicUsize>,
     pub strategy: St,
-    pub public_key_cache: PublicKeyCache,
     pub account_reader: AccountReaderCell,
     pub ingress_permits: Arc<Semaphore>,
 }
@@ -117,7 +112,10 @@ where
         )
         .route("/transactions/ingest", post(ingest_batch::<C, P, H, St>))
         .route("/transactions/{batch_id}", get(fetch_status::<C, P, H, St>))
-        .route("/account/{public_key}", get(fetch_account::<C, P, H, St>))
+        .route(
+            "/account/{public_key}",
+            get(fetch_account).with_state(state.account_reader.clone()),
+        )
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(cors)
         .with_state(state)
@@ -128,10 +126,7 @@ const fn max_request_bytes(max_batch_bytes: usize) -> usize {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    TransactionPublicKey::SIZE
-        + TransactionPublicKey::SIZE
-        + MIN_U64_VARINT_BYTES
-        + MIN_U64_VARINT_BYTES
+    constantinople_primitives::Transaction::<commonware_cryptography::blake3::Digest>::SIZE
         + TransactionSignature::MIN_SIZE
 }
 
@@ -314,7 +309,6 @@ where
     let parent = tracing::Span::current();
     let max_batch_bytes = state.max_batch_bytes;
     let namespace = state.namespace;
-    let public_key_cache = state.public_key_cache.clone();
     let work_size = body.len();
     let strategy = state.strategy.clone();
     let job = move || {
@@ -348,13 +342,7 @@ where
             bytes = total_bytes.traced(),
         )
         .entered();
-        if !verify_transactions::<H, _>(
-            namespace,
-            &mut sys_rng(),
-            &public_key_cache,
-            &transactions,
-            &strategy,
-        ) {
+        if !verify_transactions::<H, _>(namespace, &transactions, &strategy) {
             return Err(StatusCode::BAD_REQUEST);
         }
         drop(verify);
@@ -413,23 +401,12 @@ where
     ok_json(&status.to_wire())
 }
 
-/// Returns the committed account for the hex-encoded public key.
-///
-/// Responds with:
-/// - `200 OK` and account JSON if the account exists.
-/// - `404 Not Found` if the account has not been written.
-/// - `400 Bad Request` if the path is not a valid public key hex string.
-/// - `503 Service Unavailable` if the state database has not been attached yet.
-async fn fetch_account<C, P, H, St>(
-    State(state): State<SharedState<C, P, H, St>>,
+/// Returns the committed account for a hex-encoded public key.
+/// A missing account returns 404. An unavailable database returns 503.
+pub async fn fetch_account(
+    State(readers): State<AccountReaderCell>,
     Path(public_key): Path<String>,
-) -> (StatusCode, String)
-where
-    C: Digest,
-    P: PublicKey,
-    H: Hasher,
-    St: Strategy,
-{
+) -> (StatusCode, String) {
     let Some(bytes) = from_hex(&public_key) else {
         return (StatusCode::BAD_REQUEST, String::new());
     };
@@ -441,14 +418,15 @@ where
         Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
     };
 
-    let Some(reader) = state.account_reader.get() else {
+    let Some(reader) = readers.get() else {
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     };
 
-    reader.get(public_key).await.map_or_else(
-        || (StatusCode::NOT_FOUND, String::new()),
-        |account| ok_json(&AccountResponse::from(account)),
-    )
+    match reader.get(public_key).await {
+        Ok(Some(account)) => ok_json(&AccountResponse::from(account)),
+        Ok(None) => (StatusCode::NOT_FOUND, String::new()),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -488,19 +466,18 @@ mod tests {
             TxStatus,
             mailbox::{Message, SubmissionLane},
         },
-        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, PublicKeyCache, Semaphore, router,
+        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, Semaphore, router,
     };
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode, header},
     };
     use commonware_codec::Encode;
-    use commonware_cryptography::{Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Metrics, Runner as _};
-    use commonware_utils::NZUsize;
-    use constantinople_primitives::{Transaction, TransactionPublicKey};
+    use constantinople_primitives::{Transaction, epoch::Identity};
     use core::num::NonZeroU64;
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -508,7 +485,7 @@ mod tests {
 
     const HTTP_TEST_NAMESPACE: &[u8] = b"mempool-http-test";
 
-    type TestMessage = Message<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+    type TestMessage = Message<blake3::Digest, Identity, Blake3>;
 
     fn test_router_with_receiver(
         context: impl Metrics,
@@ -518,7 +495,7 @@ mod tests {
     }
 
     fn test_router_with_background(
-        context: impl Metrics,
+        _context: impl Metrics,
         max_batch_bytes: usize,
         background_capacity: usize,
         background_bytes: usize,
@@ -531,13 +508,12 @@ mod tests {
             background_capacity,
             background_bytes: Arc::new(AtomicUsize::new(background_bytes)),
             strategy: Sequential,
-            public_key_cache: PublicKeyCache::new(context, NZUsize!(16)),
             account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
             ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
         });
 
         (
-            router::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256, Sequential>(state),
+            router::<blake3::Digest, Identity, Blake3, Sequential>(state),
             receiver,
         )
     }
@@ -547,15 +523,16 @@ mod tests {
     }
 
     fn signed_body(count: usize) -> bytes::Bytes {
-        let signer = ed25519::SigningKey::from_seed(1);
-        let recipient = ed25519::SigningKey::from_seed(2).public_key();
+        let signer = constantinople_primitives::fixtures::wallet(1);
+        let recipient = constantinople_primitives::fixtures::wallet(2).public_key();
         let transaction = Transaction::new(
-            TransactionPublicKey::ed25519(signer.public_key()),
-            TransactionPublicKey::ed25519(recipient),
+            signer.public_key(),
+            recipient,
             NonZeroU64::new(1).expect("non-zero"),
             0,
         )
-        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut sha256::Sha256::default());
+        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut Blake3::default())
+        .unwrap();
         vec![transaction; count].encode()
     }
 
@@ -761,6 +738,40 @@ mod tests {
             let response = request_task.await.expect("request task should finish");
 
             assert_eq!(response.status(), StatusCode::OK);
+        });
+    }
+
+    #[test]
+    fn account_lookup_distinguishes_missing_state_from_a_failed_read() {
+        use crate::webserver::AccountReader;
+        use axum::extract::{Path, State};
+        use constantinople_primitives::{Account, TransactionPublicKey};
+        use futures::future::BoxFuture;
+
+        struct Reader(Result<Option<Account>, &'static str>);
+
+        impl AccountReader for Reader {
+            fn get(
+                &self,
+                _: TransactionPublicKey,
+            ) -> BoxFuture<'_, Result<Option<Account>, axum::BoxError>> {
+                Box::pin(std::future::ready(self.0.map_err(Into::into)))
+            }
+        }
+
+        commonware_runtime::tokio::Runner::default().start(|_| async move {
+            let key = constantinople_primitives::fixtures::wallet(1).public_key();
+            let path = commonware_formatting::hex(&key.encode());
+            for (result, expected) in [
+                (Ok(Some(Account::default())), StatusCode::OK),
+                (Ok(None), StatusCode::NOT_FOUND),
+                (Err("database closed"), StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let reader: Arc<dyn AccountReader> = Arc::new(Reader(result));
+                let cell = Arc::new(std::sync::OnceLock::from(reader));
+                let (status, _) = super::fetch_account(State(cell), Path(path.clone())).await;
+                assert_eq!(status, expected);
+            }
         });
     }
 

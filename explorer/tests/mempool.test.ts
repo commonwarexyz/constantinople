@@ -4,6 +4,7 @@ import { Code, ConnectError } from '@connectrpc/connect';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { CompletedSubmissionSchema, ProofBundleSchema, SubmitTransactionResponseSchema } from '../src/gen/constantinople/explorer/v1/explorer_pb.ts';
 import { submitTransactions } from '../src/mempool.ts';
+import { MAX_RELAYER_RESPONSE_BYTES } from '../src/rpc.ts';
 import { TransactionSubmissionError, isDeterministicSubmissionRejection, singleTransactionOutcome } from '../src/submissionResponse.ts';
 import { SUBMISSION_TIMEOUT_MS, boundedSubmissionSignal } from '../src/submissionRequest.ts';
 import { explorerFetch } from './rpcTest.ts';
@@ -71,7 +72,10 @@ test('missing, contradictory, oversized, and uncertain results keep delivery amb
         {}, completed(200, undefined), completed(400, undefined), completed(202, {case:'rejected',value:{}}),
         completed(200, {case:'finalized',value:{height:1n << 63n}}),
         {outcome:{case:'ambiguous',value:{reason:'upstream reply incomplete',httpStatus:200}}},
-        {outcome:{case:'completed',value:{httpStatus:200,result:{case:'dropped',value:{}},body:new Uint8Array(65537)}}},
+        { outcome: { case: 'completed', value: {
+            httpStatus: 200, result: { case: 'dropped', value: {} },
+            body: new Uint8Array(MAX_RELAYER_RESPONSE_BYTES + 1),
+        } } },
     ];
     for (const response of cases) {
         const fetch = t.mock.method(globalThis, 'fetch', explorerFetch({ submitTransaction() { return response; } }));
@@ -83,7 +87,10 @@ test('missing, contradictory, oversized, and uncertain results keep delivery amb
 
 test('a maximum bounded upstream body fits its protobuf response overhead', async (t) => {
     t.mock.method(globalThis, 'fetch', explorerFetch({ submitTransaction() {
-        return {outcome:{case:'completed',value:{httpStatus:202,result:{case:'pending',value:{}},body:new Uint8Array(65536),contentType:'application/json'}}};
+        return { outcome: { case: 'completed', value: {
+            httpStatus: 202, result: { case: 'pending', value: {} },
+            body: new Uint8Array(MAX_RELAYER_RESPONSE_BYTES), contentType: 'application/json',
+        } } };
     } }));
     assert.deepEqual(await submitTransactions('https://indexer.example', batch), {status:'pending'});
 });

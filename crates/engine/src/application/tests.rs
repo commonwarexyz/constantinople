@@ -2,15 +2,11 @@ use super::EngineApplication;
 use crate::block::{EngineBlock, EngineCommitment};
 use commonware_consensus::{
     Block as _, CertifiableBlock as _, Handoff, Heightable as _,
-    marshal::ancestry,
-    simplex::types::Context,
+    simplex::{marshal::ancestry, types::Context},
     types::{Epoch, Height, Round, View},
 };
-use commonware_cryptography::{
-    Digest as _, Digested, Digestible as _, Signer as _, bls12381::primitives::variant::MinSig,
-    sha256,
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography::{Digest as _, Digested, Digestible as _, Signer as _, blake3};
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::stateful::{
     Application as StatefulApplication, Input,
     db::{DatabaseSet as _, Merkleized as _, Unmerkleized as _},
@@ -18,11 +14,13 @@ use commonware_glue::stateful::{
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
-    journal::contiguous::{
-        fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::{
+            fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+        },
     },
-    merkle::full::Config as MmrConfig,
-    qmdb::{current::FixedConfig, keyless::fixed as keyless_fixed},
+    qmdb::{current::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
@@ -32,40 +30,44 @@ use constantinople_application::consensus::{
 };
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, AccountKey, Block, Header, Nonce, PublicKeyCache, Sealable, StateSyncProof,
+    Account, AccountKey, Block, Header, Nonce, Sealable, StateSyncProof,
+    epoch::{Identity, PrivateKey},
 };
 use std::sync::{Arc, Mutex};
 
-type TestCommitment = EngineCommitment<sha256::Sha256, ed25519::VerifyingKey>;
-type TestBlock = EngineBlock<sha256::Sha256, ed25519::VerifyingKey>;
-type TestHook = FinalizedHookFn<TestCommitment, sha256::Sha256, ed25519::VerifyingKey>;
-type TestTransactionsHook =
-    FinalizedTransactionsHookFn<TestCommitment, sha256::Sha256, ed25519::VerifyingKey>;
+type TestCommitment = EngineCommitment<Blake3, Identity>;
+type TestBlock = EngineBlock<Blake3, Identity>;
+type TestHook = FinalizedHookFn<TestCommitment, Blake3, Identity>;
+type TestTransactionsHook = FinalizedTransactionsHookFn<TestCommitment, Blake3, Identity>;
 type TestApp = EngineApplication<
     deterministic::Context,
-    sha256::Sha256,
-    ed25519::VerifyingKey,
-    MinSig,
-    StaticTransactionSource<TestCommitment, ed25519::VerifyingKey, sha256::Sha256>,
+    Blake3,
+    Identity,
+    constantinople_primitives::epoch::VoteTree,
+    StaticTransactionSource<TestCommitment, Identity, Blake3>,
     Sequential,
 >;
-type TestDbs = Databases<deterministic::Context, sha256::Sha256, EightCap, Sequential>;
+type TestDbs = Databases<deterministic::Context, Blake3, EightCap, Sequential>;
 type TestBatches =
     <TestDbs as commonware_glue::stateful::db::DatabaseSet<deterministic::Context>>::Merkleized;
+
+async fn commit(dbs: TestDbs, batches: TestBatches) -> TestDbs {
+    let dbs = dbs.apply(batches).await;
+    let (dbs, _, barrier) = dbs.finalize().await;
+    assert!(barrier.durable().await);
+    dbs
+}
 
 async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBatches, TestBlock) {
     let cache = CacheRef::new(NZU16!(16), NZUsize!(4096));
     let state_config = FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "hook-state-merkle-journal".into(),
-            metadata_partition: "hook-state-merkle-metadata".into(),
-            items_per_blob: NZU64!(1024),
-            write_buffer: NZUsize!(4096),
+        merkle: MerkleConfig {
+            partition: "hook-state-merkle-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(4096),
             strategy: Sequential,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "hook-state-log".into(),
             items_per_blob: NZU64!(1024),
             page_cache: cache.clone(),
@@ -74,9 +76,8 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
         },
         grafted_metadata_partition: "hook-state-grafted-metadata".into(),
         translator: EightCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     };
     let transaction_config = keyless_fixed::CompactConfig {
         strategy: Sequential,
@@ -89,7 +90,6 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
         },
-        commit_codec_config: (),
     };
     let dbs = TestDbs::init(
         context.child("dbs"),
@@ -98,11 +98,14 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
     )
     .await;
 
-    let (state, transactions) = dbs.new_batches().await;
+    let (state, transactions) = TestDbs::new_batches(&dbs.readers())
+        .await
+        .expect("open databases");
     let state = state
         .write(
             AccountKey::from([1; 32]),
             Some(Account {
+                signing: Default::default(),
                 balance: 1,
                 nonce: Nonce::default(),
                 tx_count: 0,
@@ -112,22 +115,25 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
         .await
         .expect("merkleize state");
     let transactions = transactions.merkleize().await.expect("merkleize history");
-    let state_target = StateSyncTarget::new(
-        state.ops_root(),
-        non_empty_range!(state.sync_boundary(), state.bounds().tip.size),
-    );
+    let state_target = StateSyncTarget {
+        root: state.ops_root(),
+        range: non_empty_range!(state.sync_boundary(), state.bounds().tip.size),
+    };
     let transaction_target = TransactionHistoryTarget {
         root: transactions.root(),
-        size: transactions.bounds().tip.size,
+        range: non_empty_range!(
+            commonware_storage::mmr::Location::new(transactions.bounds().tip.size.as_u64() - 1),
+            transactions.bounds().tip.size
+        ),
     };
     let block = Block::new(
         Header {
             context: Context {
                 round: Round::zero(),
-                leader: ed25519::SigningKey::from_seed(1).public_key(),
+                leader: PrivateKey::from_seed(1).public_key(),
                 parent: (View::zero(), TestCommitment::default()),
             },
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
             state_root: state.root(),
@@ -136,6 +142,7 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
                 state.bounds().tip.size.as_u64()
             ),
             transactions_root: transactions.root(),
+            next_epoch: None,
             transactions_range: non_empty_range!(0, transactions.bounds().tip.size.as_u64()),
         },
         Vec::new(),
@@ -144,15 +151,14 @@ async fn fixture(context: &deterministic::Context) -> (TestApp, TestDbs, TestBat
             witness: state.ops_root_witness().clone(),
         },
     )
-    .seal(&mut sha256::Sha256::default())
+    .seal(&mut Blake3::default())
     .into();
     let inner = Application::new(
         context.child("app"),
         Sequential,
-        ed25519::SigningKey::from_seed(1).public_key(),
+        PrivateKey::from_seed(1).public_key(),
         TestCommitment::default(),
         b"engine-finalized-hook-test",
-        PublicKeyCache::new(context.child("public_key_cache"), NZUsize!(64)),
         state_target,
         transaction_target,
     );
@@ -197,8 +203,7 @@ fn finalized_hook_shares_the_engine_block_allocation() {
             .await;
         assert!(captured.artifacts.is_some());
         assert!(captured.transactions.is_none());
-        Box::pin(dbs.apply(batches)).await;
-        assert!(Box::pin(dbs.finalize()).await.durable().await);
+        let dbs = Box::pin(commit(dbs, batches)).await;
 
         // The hook must survive application cloning and finish before finalized returns.
         app.clone()
@@ -240,8 +245,7 @@ fn transactions_hook_observes_only_the_transaction_range() {
             .await;
         assert!(captured.artifacts.is_none());
         assert!(captured.transactions.is_some());
-        Box::pin(dbs.apply(batches)).await;
-        assert!(Box::pin(dbs.finalize()).await.durable().await);
+        let dbs = Box::pin(commit(dbs, batches)).await;
         app.clone()
             .finalized(
                 (context.child("finalized"), block.context()),
@@ -284,8 +288,7 @@ fn capture_is_disabled_without_a_hook() {
             .await;
         assert!(captured.artifacts.is_none());
         assert!(captured.transactions.is_none());
-        Box::pin(dbs.apply(batches)).await;
-        assert!(Box::pin(dbs.finalize()).await.durable().await);
+        let dbs = Box::pin(commit(dbs, batches)).await;
         app.finalized(
             (context.child("finalized"), block.context()),
             &block,
@@ -315,13 +318,16 @@ fn prepare_forwards_the_inner_stage() {
             .prepare(
                 (context.child("prepare"), consensus_context),
                 ancestry::from_iter([Digested::precomputed(genesis.clone(), genesis.digest())]),
-                dbs.new_batches().await,
+                TestDbs::new_batches(&dbs.readers())
+                    .await
+                    .expect("open databases"),
                 Input {
                     upstream: (),
                     provider: StaticTransactionSource::new(Vec::new()),
                 },
             )
-            .await;
+            .await
+            .expect("execution must complete");
         let Handoff::Stage(prepared) = prepared else {
             panic!("the wrapper must forward the inner application's staged block");
         };

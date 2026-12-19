@@ -71,7 +71,7 @@ Identifiers keep their authored case and are never transformed by styling.
 | Statistic | `--text-lg`, one line with ellipsis | Homepage statistics |
 | Metadata | `--text-md`, dim | Row secondary lines, clock times, inline from/to/value/nonce labels |
 | Hint | `--text-sm`, dim | Keyboard shortcuts and field hints; field placeholders at ≤760px |
-| Status | `--text-md`, dim | Search progress, not-found message, and errors |
+| Status | `--text-sm`, dim | Search progress, page loading, not-found message, and page errors |
 
 **Clock times.** Every time of day uses one format from `src/time.ts`: 24-hour local time with
 milliseconds (`23:19:56.505`), whether it is a block's certified timestamp in the block log or a
@@ -83,7 +83,7 @@ Long hashes and addresses either truncate with a middle ellipsis (rows, block lo
 ## Controls
 
 - **Primary action:** accent fill, background-colored text, 1px accent border, `--pad-control`.
-  The header wallet and menu buttons, popup close, wallet actions, transfer submit, page refresh,
+  The header wallet and menu buttons, popup close, create wallet, send, page refresh,
   account and block pagers, and the search submit button.
 - **Links and copy targets:** buttons styled as text with no padding. Identity links that open an
   account or transaction page are accent; copy-only values are text color and turn accent on hover.
@@ -107,17 +107,17 @@ without adding height.
 Account, block, and transaction pages show the latest height (dim word, accent
 figure); the homepage hides it because the live block feed already shows activity. Connection
 states take its place: a braille spinner while connecting, or error text with a dot in
-`--theme-error`. At ≤1800px the wallet key is omitted. At ≤1300px search occupies its own centered
-row. At ≤760px the header is the title with a menu button at right, `≡` when closed and `×` when
+`--theme-error`. Long errors wrap at hint size. At ≤1800px the wallet key is omitted. At ≤1300px
+search occupies its own centered row. At ≤760px the header is the title with a menu button at right, `≡` when closed and `×` when
 open. The height is left out, and a connection status keeps a row beneath the title and wraps.
 Opening the menu adds a full-width wallet button and then search, so search feedback drops over the
 page. Opening a page or the wallet closes the menu.
 
 **Datum grid.** Cells separated by 1px border-colored gaps inside a 1px border, `--pad-cell`
 padding, a label above a value. Homepage statistics use 5 equal columns, then 2 at ≤760px (an odd last
-cell spans the row) and 1 at ≤360px. The wallet shows its address on the same address line as the account page, then a
-2-column grid (balance and local nonce; certificate and account proof once the account is
-verified), stacking at ≤760px. Account, block, and transaction summaries show the data row first, with certificates
+cell spans the row) and 1 at ≤360px. The wallet shows a full, copyable address above its two-column grid.
+Balance and local nonce come first. Certificate and account proof follow once verified.
+The wallet cells stack at ≤760px. Account, block, and transaction summaries show the data row first, with certificates
 and inclusion proofs grouped in a second row; the wallet's full-width evidence row is the same
 two-cell group. Each row has equal-width
 cells. The account's three proof cells stack when the summary is narrower than 60ch; two-cell rows
@@ -127,15 +127,12 @@ A cell may carry one secondary line: a label-sized dim line that never wraps, su
 wallet balance's `nonce <n> / <n> txs`. The line keeps its height while empty, so the grid does
 not move when the value it describes arrives.
 
-**Certified age.** Every BLOCK CERT cell shows `h<height> / v<view>` followed by a live
-parenthetical age counting up from the certified timestamp, on the same line: `h202 / v216
-(14s ago)`. No cell carries a date. Where the certificate stands for the latest state (the
-account page and the wallet), the age is judged against the browser clock: green with the value
-while recent, red once older than a minute, and amber for a browser clock mismatch
-(`<n>s ahead`); the wording never changes, only the color. Block and transaction pages show the
-same age dim and unjudged, because
-their certificate is not a freshness claim. The homepage carries no age: its block log shows
-each block's timestamp. Age never invalidates a proof: the cell keeps its verified tint and label.
+**Certified age.** Every CERTIFICATE cell shows height, epoch, view and age together,
+as in `h512 / e2 v1 (14s ago)`. On narrow panels the age can move to the next line.
+Account pages and the wallet compare the certified timestamp with the browser clock.
+The age is green while recent, red after a minute and amber when the clock is behind
+(`<n>s ahead`). Historical blocks and transactions always show a dim age. The block log
+shows each block's timestamp. Age never changes the verified tint or label.
 
 **Verified evidence.** A green check precedes a green label wherever the browser has verified
 a certificate, ancestry, or account inclusion proof. Proof panels also use a subtle green background and
@@ -144,17 +141,19 @@ verified evidence keeps its styling during refresh; request errors remain separa
 describe the specific evidence, not the authenticity of the site or the freshness of account state.
 
 **Shared proof.** Account, block, and transaction pages show their shared TRANSACTION PROOF once
-beside BLOCK CERT: the authenticated root operation and covered-leaf count written together
+beside CERTIFICATE. Show the authenticated root operation and covered-leaf count together
 (`op<index> / <n>L`). There are no byte sizes, averages, per-row proof badges, or tooltips. The
 ACCOUNT PROOF cell shows the account update's proven location and writing height
-(`loc <n> / h<height>`). The covering snapshot is the BLOCK CERT beside it.
-Empty pages have no multiproof to mark as verified. Proof values never break across lines.
+(`loc <n> / h<height>`). The adjacent CERTIFICATE identifies the covering snapshot.
+Empty pages have no multiproof to mark as verified. Keep each proof number intact. Whole fields and ages can wrap.
+Below 24ch, summary values use `--text-sm` to keep shortened hashes on one line.
 
 **Transaction rows.** One row design everywhere: a primary line (the accent digest link, dim
 from/to labels, address links; the page's own address is a plain copy target) and a dim metadata
 line (value, nonce, then account index and location on account pages). The wallet's submitted
-transactions use the same rows under a SUBMITTED TRANSACTIONS heading with a `view account`
-action; their metadata line adds the local submission clock time and ends with a right-aligned
+transactions use the same rows under SUBMITTED TRANSACTIONS. Keep `view account` and
+`clear settled` with that heading. Show the latter only when a row can be removed safely.
+The metadata line adds the local submission clock time and ends with a right-aligned
 **timeline** in label size: `reported h<n> 640ms › ✓ cert h<n> / loc <n> 1.2s`. Each step
 shows the local time since submission in text color; the relayer's report stays dim because it is
 unauthenticated, and only the verified step carries the green check. The timeline ends at the
@@ -166,21 +165,30 @@ with its address so the two wrap together; a label never ends a line alone. Rows
 addresses in rows truncate at 20ch, or less when a narrow row needs it, keeping the last eight
 characters visible.
 
-**Wallet popup.** The popup hangs from a fixed top inset (8vh) rather than centering, so evidence
-and submitted transactions that arrive later extend it downward without moving what is already
-shown; at ≤760px it fills the screen. Actions sit at the right above the datum grid, followed by the transfer form
-(recipient, amount, and submit on one row; stacked at ≤760px). The header shows only a sign-in
-prompt, pending action or error. The address line precedes the grid; the data row shows BALANCE and LOCAL NONCE (the browser's
-next draft nonce; the proven account nonce sits under the balance).
-The balance stays unknown until an account update is verified, then carries the proven nonce
-and transaction count on its secondary line. An account the indexer reports as missing holds the
-chain's default balance, so BALANCE shows it with `new account` on the secondary line; the value
-is not authenticated and carries no check or tint. While the wallet has verified a transaction
-that the shown account state predates, the secondary line reads `updating` behind a spinner until
-state certified at or above that transaction's block arrives. The evidence row below repeats the account
-page's BLOCK CERT and ACCOUNT PROOF cells, including the certified age, and appears only with a
-verified account update. Loading and error messages
-use the dim status line beneath the grid. Submitted transactions follow under a section heading.
+**Wallet popup.** Keep the top edge at 8vh as results arrive. The chooser is up to 60ch
+wide and the open wallet up to 94ch. Both fill the screen at ≤760px.
+
+- **First visit.** Explain the starting demo balance and how this browser stores keys.
+  Use `create wallet` as the primary action and `recover wallet` as the secondary link.
+  List saved addresses with `sign in with passkey` above the introduction. Show the recovery
+  code only during creation. Keep it selectable and wrap the entire code on narrow screens.
+- **Open wallet.** Put `lock` and `refresh` in accent text beside the filled `close` button.
+  The `address` label and full address form one copy target. Wrap the address on phones.
+  Label LOCAL NONCE as the next payment. Keep signing mechanics out of the balance grid.
+- **Balance.** Use a dim dash while loading. A missing update on first lookup shows the
+  demo default with `new account · demo balance` and no proof styling. Keep any verified
+  balance during refresh. Show the proven nonce and transaction count below it, or a spinner
+  and `updating` while a verified transfer is newer. Use the account page’s CERTIFICATE and
+  ACCOUNT PROOF cells, including certified age, only after verifying the update.
+- **Signing slots.** Keep slots 0 through 7 in a single row between the balance and transfer form.
+  Below 66ch, move the row under the label and ready count. Mark signing and pending slots in
+  amber. Show a green check on the last slot only after verifying its successor. Include slot
+  numbers and states in the accessible labels.
+- **Transfers.** Keep recipient, amount and `send` on one line, stacked at ≤760px.
+  Show input errors beneath the form until the user edits it. At a verified zero balance,
+  replace the form with instructions for receiving funds and refreshing the balance.
+  Offer to resend saved pending payments without signing again. Label maintenance transactions
+  as wallet key resets wherever a payment would show its amount and nonce.
 
 **Header search.** A single field and accent search button sit between the title and wallet
 actions. The field has an accessible address-or-transaction-hash label. Progress or an error
@@ -194,6 +202,11 @@ button is disabled while loading or when the field is empty.
 controls. The number describes the displayed page and changes when its verified rows arrive.
 Account history is always the complete interval; there is no sent/received filter, because a
 filtered page could not prove that it omitted nothing.
+
+**Epoch.** Above the block log, show the verified epoch and its copyable committee root.
+At ≤520px the epoch gets its own line. The label and shortened root stay together, with
+type scaling down to 0.7rem on narrow phones. On short screens the histogram shrinks
+and the page scrolls so the block log stays reachable.
 
 **Block log.** A sticky, label-styled column header over full-width row buttons (height, dim hash,
 count, dim time). Beneath the height, the shared green check accompanies `cert v<view>` for a direct

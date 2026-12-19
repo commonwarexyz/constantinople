@@ -57,36 +57,39 @@ mod tests {
         simplex::types::Context,
         types::{Round, View},
     };
-    use commonware_cryptography::{Digest, Sha256, Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::{Digest, Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_utils::non_empty_range;
     use constantinople_engine::types::EngineCommitment;
-    use constantinople_primitives::{Header, Sealable};
+    use constantinople_primitives::{
+        Header, Sealable,
+        epoch::{Identity, PrivateKey},
+    };
 
     #[test]
     fn stored_body_retains_and_authenticates_state_sync_proof() {
-        let state_sync = StateSyncProof::initial::<Sha256>();
+        let state_sync = StateSyncProof::initial::<Blake3>();
         let header = Header {
             context: Context {
                 round: Round::zero(),
-                leader: ed25519::SigningKey::from_seed(17).public_key(),
+                leader: PrivateKey::from_seed(17).public_key(),
                 parent: (
                     View::zero(),
-                    EngineCommitment::<Sha256, ed25519::VerifyingKey>::default(),
+                    EngineCommitment::<Blake3, Identity>::default(),
                 ),
             },
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
-            state_root: state_sync.root::<Sha256>(),
+            state_root: state_sync.root::<Blake3>(),
             state_range: non_empty_range!(0, 1),
-            transactions_root: sha256::Digest::EMPTY,
+            transactions_root: blake3::Digest::EMPTY,
+            next_epoch: None,
             transactions_range: non_empty_range!(0, 1),
         };
-        let block: EngineBlock<Sha256, ed25519::VerifyingKey> =
-            Block::new(header, Vec::new(), state_sync)
-                .seal(&mut Sha256::default())
-                .into();
+        let block: EngineBlock<Blake3, Identity> = Block::new(header, Vec::new(), state_sync)
+            .seal(&mut Blake3::default())
+            .into();
         let (header, body) = encode_simplex_block_parts(&block);
         let decoded =
             decode_simplex_block_parts(header.clone(), body.clone(), &BlockCfg::default()).unwrap();

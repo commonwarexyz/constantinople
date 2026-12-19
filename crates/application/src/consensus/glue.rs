@@ -4,14 +4,15 @@ use super::{
     Application, FinalizedArtifacts, FinalizedRange, FinalizedTransactions, db::Databases,
     genesis_block_with_parent, history::header_range_to_target,
 };
-use commonware_consensus::{Handoff, marshal::ancestry::Ancestry};
+use commonware_consensus::{Handoff, simplex::marshal::ancestry::Ancestry};
 use commonware_cryptography::{Digest, Hasher, PublicKey, certificate::Scheme};
 use commonware_glue::stateful::{
-    Application as CApplication, Finality, Input as CInput, Proposed, db::DatabaseSet,
+    Application as CApplication, ExecutionError, Finality, Input as CInput, Proposed,
+    db::DatabaseSet,
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
-use commonware_storage::{mmr, qmdb::sync::Target as AnyTarget, translator::EightCap};
+use commonware_storage::{mmr, qmdb::sync::Target, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::SealedBlock;
@@ -25,7 +26,14 @@ where
     E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
     H: Hasher,
     C: Digest,
-    S: Scheme<PublicKey = P>,
+    S: Scheme<
+            Name = P,
+            Certificate: commonware_codec::Read<
+                Cfg: commonware_cryptography::certificate::ScopeCfg<
+                    commonware_consensus::types::Epoch,
+                >,
+            >,
+        >,
     P: PublicKey,
     I: TransactionSource<C, P, H> + Clone + Sync,
     St: Strategy,
@@ -38,7 +46,7 @@ where
         batches: &<Databases<E, H, EightCap, St> as DatabaseSet<E>>::Merkleized,
         readers: &<Databases<E, H, EightCap, St> as DatabaseSet<E>>::Readers,
     ) -> Option<FinalizedTransactions<H>> {
-        let database = readers.1.read().await;
+        let database = readers.1.read().await.ok()?;
         let (start, operations) = batches.1.operations();
         let pinned_nodes = batches.1.pinned_nodes(&database).ok()?;
         Some(FinalizedRange {
@@ -56,12 +64,19 @@ where
     E: Rng + Spawner + Storage + Metrics + Clock + CryptoRng,
     H: Hasher,
     C: Digest,
-    S: Scheme<PublicKey = P>,
+    S: Scheme<
+            Name = P,
+            Certificate: commonware_codec::Read<
+                Cfg: commonware_cryptography::certificate::ScopeCfg<
+                    commonware_consensus::types::Epoch,
+                >,
+            >,
+        >,
     P: PublicKey,
     I: TransactionSource<C, P, H> + Clone + Sync,
     St: Strategy,
 {
-    type SigningScheme = S;
+    type Verifier = S;
     type Context = commonware_consensus::simplex::types::Context<C, P>;
     type Block = SealedBlock<C, P, H>;
     type Databases = Databases<E, H, EightCap, St>;
@@ -71,13 +86,13 @@ where
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         (
-            AnyTarget::new(
-                block.state_sync.ops_root,
-                non_empty_range!(
+            Target {
+                root: block.state_sync.ops_root,
+                range: non_empty_range!(
                     mmr::Location::new(block.header.state_range.start()),
                     mmr::Location::new(block.header.state_range.end())
                 ),
-            ),
+            },
             header_range_to_target(
                 block.header.transactions_root,
                 block.header.transactions_range.clone(),
@@ -111,11 +126,11 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: CInput<Self::Input, Self::Provider>,
-    ) -> Handoff<Proposed<Self, E>> {
+    ) -> Result<Handoff<Proposed<Self, E>>, ExecutionError> {
         self.propose(context, ancestry, batches, input)
             .instrument(tracing::info_span!("application.prepare"))
             .await
-            .map_or(Handoff::Wait, Handoff::Stage)
+            .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Stage))
     }
 
     async fn propose(
@@ -124,10 +139,12 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: CInput<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, E>> {
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
         let mut input = input.provider;
         let mut ancestry = Box::pin(ancestry);
-        let parent = Arc::from(ancestry.next().await?);
+        let Some(parent) = ancestry.next().await.map(Arc::from) else {
+            return Ok(None);
+        };
         let result = self
             .propose_child(context, parent, batches, &mut input)
             .await;
@@ -154,9 +171,11 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
-        let block = Arc::from(ancestry.next().await?);
+        let Some(block) = ancestry.next().await.map(Arc::from) else {
+            return Ok(None);
+        };
         let result = match finality {
             // The parent fetch is passed as a future so verify_child can start
             // signature verification (which needs only the block body) while the
@@ -191,7 +210,11 @@ where
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) -> Self::Captured {
         let state = {
-            let database = readers.0.read().await;
+            let database = readers
+                .0
+                .read()
+                .await
+                .expect("the stateful actor owns the writer throughout capture");
             let (start, operations) = batches.0.operations();
             let pinned_nodes = batches
                 .0
@@ -207,7 +230,11 @@ where
         };
 
         let transactions = {
-            let database = readers.1.read().await;
+            let database = readers
+                .1
+                .read()
+                .await
+                .expect("the stateful actor owns the writer throughout capture");
             let (start, operations) = batches.1.operations();
             let pinned_nodes = batches
                 .1
@@ -224,7 +251,7 @@ where
 
         FinalizedArtifacts {
             state,
-            state_boundary: batches.0.boundary(),
+            state_boundary: super::StateBoundary::capture(&batches.0),
             transactions,
         }
     }

@@ -82,7 +82,7 @@ pub(super) fn entries<D: Digest>(
     result
 }
 
-pub(super) const fn header_range_to_target<D>(
+pub(super) fn header_range_to_target<D>(
     root: D,
     range: commonware_utils::range::NonEmptyRange<u64>,
 ) -> TransactionHistoryTarget<D>
@@ -91,7 +91,10 @@ where
 {
     TransactionHistoryTarget {
         root,
-        size: mmr::Location::new(range.end()),
+        range: commonware_utils::non_empty_range!(
+            mmr::Location::new(range.end() - 1),
+            mmr::Location::new(range.end())
+        ),
     }
 }
 
@@ -119,7 +122,7 @@ mod tests {
     use super::*;
     use crate::executor::{TransferAccount, account_slots, starting_accounts};
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::sha256;
+    use commonware_cryptography::blake3;
     use commonware_glue::transfers::{Plan, Selection};
     use commonware_parallel::Sequential;
     use commonware_utils::TestRng;
@@ -132,6 +135,7 @@ mod tests {
 
     fn transfer(sender: u8, recipient: u8, nonce: u64) -> PreparedTransfer {
         PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(nonce),
             sender: key(sender),
             recipient: key(recipient),
             value: 1,
@@ -154,7 +158,7 @@ mod tests {
                 .collect();
             selection.register(starting_accounts(reads));
             for (transfer, keep) in round.iter().zip(selection.apply(round)) {
-                let digest = sha256::Digest::from([position; 32]);
+                let digest = blake3::Digest::from([position; 32]);
                 position += 1;
                 if !keep {
                     continue;

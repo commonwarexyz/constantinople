@@ -31,7 +31,7 @@ pub struct SpammerConfig {
     /// Fully signed local batches to keep ready per submitter.
     #[serde(default = "default_presigned_batches")]
     pub presigned_batches: usize,
-    /// Hex-encoded ed25519 public keys of primary validators. Used to filter
+    /// Hex-encoded SLH-DSA public keys of primary validators. Used to filter
     /// hosts.yaml so secondaries are not spammed. Empty means accept any
     /// hex-named validator host (local/CLI-only fallback).
     #[serde(default)]

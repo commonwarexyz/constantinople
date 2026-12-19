@@ -15,13 +15,9 @@ oldest/exhausted account bundles, the default account balance, or the complete 4
 values. The override never falls back to
 the checked-in files.
 
-The checked-in proof fixtures predate account counts: their account values are
-24 bytes and their transaction-history values are 32-byte digests. Those bytes
-cannot verify the account32/history48 format. Without an override, affected
-account, transaction, block and standalone history-proof tests explicitly report
-skips with the incompatible field in the reason. Pure account-page, wire/transport,
-header and certified block-feed tests continue running. A passing run with those
-skips does not establish native account/history proof compatibility.
+The checked-in fixtures carry WOTS+C certificates, 280-byte accounts and
+48-byte transaction-history values. `blockFeed.json` also includes
+finalizations at heights 255, 256, 511 and 512 for browser catch-up tests.
 
 `just explorer-fixtures <dir>` exports all three from this checkout's indexer tests,
 the same way CI does before it runs the explorer tests:
@@ -44,7 +40,8 @@ constant against it. Each account update has `location`, `proof`, and
 active fixed unordered update at the certified root. Transaction rows carry decimal-string `senderIndex` and
 `recipientIndex` values; the proof commits to the transaction digest followed by
 those two big-endian u64 indices. Account values encode balance, nonce, nonce
-bitmap and transaction count as four big-endian u64 values.
+bitmap and transaction count as four big-endian u64 values, followed by the generation, root,
+shared label and eight slot heads.
 
 The native account fixture has count 58. Its first page contains the self-transfer
 once, with equal participant indices and the sent role. Participant-based filters
@@ -54,7 +51,7 @@ at 0. Cursors are eight-byte big-endian exclusive indices.
 Continuation requests retain the first page's certified height/digest, account
 location and authenticated transaction count.
 
-`transactionActivityProof.json` contains a SHA-256 MMR multiproof generated from
+`transactionActivityProof.json` contains a BLAKE3 MMR multiproof generated from
 native transaction-history operations. Every `operations[].value` is the full
 48-byte encoded history entry, including both indices. The browser verifies
 those values directly and never reconstructs the proof from digest-only legacy

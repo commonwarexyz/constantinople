@@ -4,9 +4,9 @@ use crate::{
     adapter_metrics::{AdapterMetrics, serve_metrics, track_requests},
     store_client, wait_for_store_ready,
 };
-use axum::{Router, middleware, routing::get};
+use axum::{Router, middleware, routing::get, serve::ListenerExt};
 use clap::{CommandFactory, FromArgMatches, Parser};
-use exoware_sdk::StoreClient;
+use exoware_sdk::{StoreClient, transport::set_tcp_nodelay};
 use settings::{AdapterArgs, Environment, Settings, load_settings};
 use std::{net::SocketAddr, process::ExitCode, time::Duration};
 use tracing::info;
@@ -65,19 +65,25 @@ fn build_app(routes: Router, metrics: AdapterMetrics, shared_metrics: bool) -> R
 async fn serve(
     profile: Profile,
     settings: Settings,
-    routes: impl FnOnce(&StoreClient, Option<&str>) -> Result<Router, BoxError>,
+    routes: impl FnOnce(&StoreClient, Option<&str>, bool) -> Result<Router, BoxError>,
 ) -> Result<(), BoxError> {
     let client = store_client(&settings.store_url, settings.api_key.as_deref())?;
     wait_for_store_ready(&client).await;
     let metrics = AdapterMetrics::new();
     let app = build_app(
-        routes(&client, settings.relayer_url.as_deref())?,
+        routes(
+            &client,
+            settings.relayer_url.as_deref(),
+            settings.batch_page_reads,
+        )?,
         metrics.clone(),
         settings.metrics_port.is_none(),
     );
     let addr = SocketAddr::from((settings.host, settings.port));
     info!(adapter = profile.name, %addr, store_url = settings.store_url, "constantinople adapter listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await?
+        .tap_io(set_tcp_nodelay);
     if let Some(port) = settings.metrics_port {
         let metrics_listener =
             tokio::net::TcpListener::bind(SocketAddr::from((settings.host, port))).await?;
@@ -102,7 +108,7 @@ fn init_tracing() {
 /// Parses adapter arguments and serves the supplied routes after Store is ready.
 pub async fn main(
     profile: Profile,
-    routes: impl FnOnce(&StoreClient, Option<&str>) -> Result<Router, BoxError>,
+    routes: impl FnOnce(&StoreClient, Option<&str>, bool) -> Result<Router, BoxError>,
 ) -> ExitCode {
     init_tracing();
     let args = Cli::from_arg_matches(&command(profile).get_matches())

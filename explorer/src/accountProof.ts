@@ -1,21 +1,12 @@
-import init, { type InitInput, verify_current_account_lookup } from './gen/account_wasm/constantinople_account_proof.js';
+import { verify_current_account_lookup } from './gen/account_wasm/constantinople_account_proof.js';
+import { initAccountProofWasm } from './wasm.ts';
+export { initAccountProofWasm } from './wasm.ts';
 import { bytesEqual } from './codec.ts';
 
 interface CurrentAccount {
     readonly key: Uint8Array;
     readonly location: bigint;
     readonly value: Uint8Array;
-}
-
-let initialization: Promise<unknown> | undefined;
-
-export async function initAccountProofWasm(moduleOrPath?: InitInput): Promise<void> {
-    if (!initialization) {
-        const pending = init(moduleOrPath === undefined ? undefined : { module_or_path: moduleOrPath });
-        initialization = pending;
-        pending.catch(() => { if (initialization === pending) initialization = undefined; });
-    }
-    await initialization;
 }
 
 /** Verifies a fixed account update at the exact current root and operation tip. */

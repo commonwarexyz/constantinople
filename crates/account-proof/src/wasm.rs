@@ -33,3 +33,156 @@ pub fn verify_current_account_lookup(
     )?;
     Ok(result.into())
 }
+
+use super::finality;
+use commonware_codec::{Copying, DecodeExt};
+use commonware_cryptography::{Hasher, blake3::Digest};
+use commonware_cryptography_blake3::Blake3;
+use constantinople_primitives::{AccountKey, Wallet, epoch::Checkpoint};
+
+fn invalid(message: &str) -> JsValue {
+    js_sys::Error::new(message).into()
+}
+
+#[wasm_bindgen]
+pub fn blake3(bytes: &[u8]) -> Vec<u8> {
+    Blake3::hash(&[bytes]).0.to_vec()
+}
+
+#[wasm_bindgen]
+pub fn certificate_epoch(bytes: &[u8]) -> Result<u64, JsValue> {
+    finality::certificate_epoch(bytes).ok_or_else(|| invalid("invalid certificate round"))
+}
+
+#[wasm_bindgen]
+pub fn checkpoint_epoch(bytes: &[u8]) -> Result<u64, JsValue> {
+    Checkpoint::decode(Copying(bytes))
+        .map(|cp| cp.epoch)
+        .map_err(|_| invalid("invalid epoch checkpoint"))
+}
+
+#[wasm_bindgen]
+pub fn verify_finalization(checkpoint: &[u8], bytes: &[u8]) -> Result<JsValue, JsValue> {
+    let trust =
+        Checkpoint::decode(Copying(checkpoint)).map_err(|_| invalid("invalid epoch checkpoint"))?;
+    let verified = finality::verify_finalization(trust, bytes)
+        .ok_or_else(|| invalid("invalid finalization or certified header"))?;
+    let result = header_object(&verified.header)?;
+    Reflect::set(
+        &result,
+        &"view".into(),
+        &BigInt::from(verified.round.view().get()).into(),
+    )?;
+    Reflect::set(
+        &result,
+        &"blockDigest".into(),
+        &Uint8Array::from(verified.digest.as_ref()).into(),
+    )?;
+    Ok(result.into())
+}
+
+#[wasm_bindgen]
+pub fn authenticated_header(bytes: &[u8], digest: &[u8]) -> Result<JsValue, JsValue> {
+    let digest = Digest::decode(Copying(digest)).map_err(|_| invalid("invalid header digest"))?;
+    let header = finality::authenticated_header(bytes, &digest)
+        .ok_or_else(|| invalid("block header does not match its certified digest or epoch"))?;
+    Ok(header_object(&header)?.into())
+}
+
+fn header_object(header: &finality::ExecutionHeader) -> Result<Object, JsValue> {
+    let result = Object::new();
+    for (name, value) in [
+        ("epoch", header.context.round.epoch().get()),
+        ("contextView", header.context.round.view().get()),
+        ("view", header.context.round.view().get()),
+        ("height", header.height),
+        ("timestampMs", header.timestamp),
+        ("stateStart", header.state_range.start()),
+        ("stateTip", header.state_range.end()),
+        ("transactionsStart", header.transactions_range.start()),
+        ("transactionsTip", header.transactions_range.end()),
+    ] {
+        Reflect::set(&result, &name.into(), &BigInt::from(value).into())?;
+    }
+    for (name, digest) in [
+        ("parentDigest", header.parent),
+        ("stateRoot", header.state_root),
+        ("transactionsRoot", header.transactions_root),
+    ] {
+        Reflect::set(
+            &result,
+            &name.into(),
+            &Uint8Array::from(digest.as_ref()).into(),
+        )?;
+    }
+    if let Some(next) = header.next_epoch {
+        Reflect::set(
+            &result,
+            &"nextEpoch".into(),
+            &Uint8Array::from(next.encode().as_ref()).into(),
+        )?;
+    }
+    Ok(result)
+}
+
+#[wasm_bindgen]
+pub fn verify_transaction(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    finality::verify_transaction(bytes)
+        .map(|digest| digest.0.to_vec())
+        .ok_or_else(|| invalid("invalid transaction signature or wallet proof"))
+}
+
+/// The database commits each slot reservation before calling `sign`.
+#[wasm_bindgen]
+pub struct SigningWallet(Wallet);
+
+#[wasm_bindgen]
+impl SigningWallet {
+    #[wasm_bindgen(constructor)]
+    pub fn new(seed: &[u8], generation: u64) -> Result<Self, JsValue> {
+        let seed = seed
+            .try_into()
+            .map_err(|_| invalid("invalid wallet seed"))?;
+        Wallet::restore(seed, generation)
+            .map(Self)
+            .ok_or_else(|| invalid("invalid wallet"))
+    }
+
+    pub fn public_key(&self) -> Vec<u8> {
+        self.0.public_key().as_ref().to_vec()
+    }
+
+    pub fn root(&self) -> Vec<u8> {
+        self.0.root().0.to_vec()
+    }
+
+    pub fn commitment(&self, position: u64) -> Result<Vec<u8>, JsValue> {
+        self.0
+            .commitment(position)
+            .map(|root| root.to_vec())
+            .ok_or_else(|| invalid("invalid slot position"))
+    }
+
+    pub fn sign(
+        &self,
+        position: u64,
+        recipient: &[u8],
+        amount: u64,
+        nonce: u64,
+    ) -> Result<Vec<u8>, JsValue> {
+        let recipient =
+            AccountKey::decode(Copying(recipient)).map_err(|_| invalid("invalid recipient"))?;
+        let amount = core::num::NonZeroU64::new(amount).ok_or_else(|| invalid("empty payment"))?;
+        self.0
+            .sign_reserved(position, recipient, amount, nonce)
+            .map(|tx| tx.encode().to_vec())
+            .ok_or_else(|| invalid("wallet signing position is spent or unavailable"))
+    }
+
+    pub fn reset(&self) -> Result<Vec<u8>, JsValue> {
+        self.0
+            .reset()
+            .map(|tx| tx.encode().to_vec())
+            .ok_or_else(|| invalid("invalid wallet reset"))
+    }
+}

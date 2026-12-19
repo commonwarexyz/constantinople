@@ -32,7 +32,7 @@ function verifiedBundle(): VerifiedTransactionBundle {
         blockDigest: root,
         transaction: { digest, sender, recipient, value: 7n, nonce: 2n, location: 120n, index: 0 },
         target: {
-            height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: root,
+            epoch: 0n, superRoot: '00'.repeat(32), height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: root,
             stateRoot: root, stateStart: 1n, stateTip: 140n,
             transactionsRoot: root, transactionsStart: 1n, transactionsTip: 140n, sequenceNumber: 1n,
         },

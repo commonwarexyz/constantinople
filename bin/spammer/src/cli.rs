@@ -46,7 +46,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 1)]
     pub value: u64,
 
-    /// Seed offset for deterministic spam accounts. Omit for fresh accounts.
+    /// Seed offset for reproducible batch jitter. Signing keys are always fresh.
     #[arg(long)]
     pub seed_offset: Option<u64>,
 

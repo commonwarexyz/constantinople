@@ -3,7 +3,8 @@
 
 use ahash::AHashMap;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::transfers::{Plan, Selection};
 use commonware_parallel::Sequential;
 use commonware_storage::qmdb::any::batch::Slot;
@@ -31,7 +32,7 @@ const WARMUP: u32 = 3;
 const ITERS: u32 = 30;
 
 fn key(index: u64) -> AccountKey {
-    AccountKey::try_from(Sha256::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
+    AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
 /// `n` transfers with unique senders, to unique or shared recipients. When `stale_every > 0`,
@@ -56,12 +57,14 @@ fn fixture(n: usize, shared: bool, stale_every: usize) -> (State, Vec<PreparedTr
         state.insert(
             sender,
             Account {
+                signing: Default::default(),
                 balance: 1_000_000,
                 nonce,
                 tx_count: 0,
             },
         );
         transfers.push(PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(0),
             sender,
             recipient,
             value: 1 + i % 97,

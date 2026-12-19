@@ -32,11 +32,11 @@
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Clock, Metrics, Storage,
+    Clock, Metrics, Spawner, Storage,
     telemetry::metrics::{Counter, MetricsExt},
 };
-use commonware_storage::{mmr, qmdb::current::batch::Boundary};
-use constantinople_primitives::{PublicKeyCache, SealedBlock};
+use commonware_storage::{mmr, qmdb::current::proof::OpsRootWitness};
+use constantinople_primitives::SealedBlock;
 use std::{
     future::Future,
     marker::PhantomData,
@@ -95,6 +95,39 @@ where
     pub operations: Arc<Vec<Op>>,
 }
 
+/// Changes to the current-state bitmap and grafted nodes, captured before apply.
+#[derive(Clone, Debug)]
+pub struct StateBoundary<D: Digest> {
+    pub root: D,
+    pub witness: OpsRootWitness<mmr::Family, D>,
+    pub pruned_chunks: u64,
+    pub chunks: Vec<(u64, [u8; 32])>,
+    pub grafted_nodes: Vec<(mmr::Position, D)>,
+}
+
+impl<D: Digest> StateBoundary<D> {
+    pub fn capture<H: Hasher<Digest = D>, S: Strategy>(
+        batch: &commonware_storage::qmdb::current::batch::MerkleizedBatch<
+            mmr::Family,
+            H,
+            commonware_storage::qmdb::any::unordered::fixed::Update<
+                constantinople_primitives::AccountKey,
+                constantinople_primitives::Account,
+            >,
+            32,
+            S,
+        >,
+    ) -> Self {
+        Self {
+            root: batch.root(),
+            witness: batch.ops_root_witness().clone(),
+            pruned_chunks: batch.pruned_chunks(),
+            chunks: batch.chunks(),
+            grafted_nodes: batch.grafted_nodes(),
+        }
+    }
+}
+
 /// Finalized operation artifacts for both application databases.
 pub struct FinalizedArtifacts<H>
 where
@@ -103,7 +136,7 @@ where
     /// Account-state operation range.
     pub state: FinalizedRange<H::Digest, StateOperation>,
     /// Current-state authentication changes from the same account-state batch.
-    pub state_boundary: Boundary<mmr::Family, H::Digest, 32>,
+    pub state_boundary: StateBoundary<H::Digest>,
     /// Transaction-history operation range.
     pub transactions: FinalizedRange<H::Digest, TransactionHistoryOperation<H>>,
 }
@@ -125,7 +158,6 @@ pub type FinalizedTransactionsHookFn<C, H, P> =
 type Result<T> = core::result::Result<T, &'static str>;
 
 const INVALID_SIGNATURE: &str = "invalid signature";
-const INVALID_TRANSACTION_FLOOR: &str = "invalid transaction floor";
 const MALFORMED_TRANSACTION: &str = "malformed transaction";
 const STATIC_INVALID_TRANSACTION: &str = "statically invalid transaction";
 
@@ -133,16 +165,16 @@ const STATIC_INVALID_TRANSACTION: &str = "statically invalid transaction";
 pub struct Application<E, H, C, S, P, I, St>
 where
     H: Hasher,
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     St: Strategy,
 {
     strategy: St,
     genesis_leader: P,
+    checkpoints: Arc<[constantinople_primitives::epoch::Checkpoint]>,
     genesis_parent: C,
     transaction_namespace: &'static [u8],
-    public_key_cache: PublicKeyCache,
     genesis_state_target: StateSyncTarget<H::Digest>,
     genesis_transactions_target: TransactionHistoryTarget<H::Digest>,
     proposed_transactions: Counter,
@@ -154,7 +186,7 @@ where
 impl<E, H, C, S, P, I, St> Clone for Application<E, H, C, S, P, I, St>
 where
     H: Hasher,
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     P: Clone,
@@ -164,9 +196,9 @@ where
         Self {
             strategy: self.strategy.clone(),
             genesis_leader: self.genesis_leader.clone(),
+            checkpoints: self.checkpoints.clone(),
             genesis_parent: self.genesis_parent,
             transaction_namespace: self.transaction_namespace,
-            public_key_cache: self.public_key_cache.clone(),
             genesis_state_target: self.genesis_state_target.clone(),
             genesis_transactions_target: self.genesis_transactions_target.clone(),
             proposed_transactions: self.proposed_transactions.clone(),
@@ -179,23 +211,18 @@ where
 impl<E, H, C, S, P, I, St> Application<E, H, C, S, P, I, St>
 where
     H: Hasher,
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     St: Strategy,
 {
     /// Creates an application.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the engine constructs the application from already grouped config"
-    )]
     pub fn new(
         context: impl Metrics,
         strategy: St,
         genesis_leader: P,
         genesis_parent: C,
         transaction_namespace: &'static [u8],
-        public_key_cache: PublicKeyCache,
         genesis_state_target: StateSyncTarget<H::Digest>,
         genesis_transactions_target: TransactionHistoryTarget<H::Digest>,
     ) -> Self {
@@ -207,9 +234,9 @@ where
         Self {
             strategy,
             genesis_leader,
+            checkpoints: Arc::default(),
             genesis_parent,
             transaction_namespace,
-            public_key_cache,
             genesis_state_target,
             genesis_transactions_target,
             proposed_transactions,
@@ -217,8 +244,21 @@ where
             _marker: PhantomData,
         }
     }
+
+    /// Installs the ordered voting commitments the validator received at bootstrap.
+    pub fn with_checkpoints(
+        mut self,
+        checkpoints: Arc<[constantinople_primitives::epoch::Checkpoint]>,
+    ) -> Self {
+        self.checkpoints = checkpoints;
+        self
+    }
 }
 
-fn reject_verify(height: u64, reason: &'static str) {
+fn invalid(reason: &str) -> commonware_glue::stateful::ExecutionError {
+    commonware_glue::stateful::ExecutionError::Invalid(reason.into())
+}
+
+fn reject_verify(height: u64, reason: &str) {
     tracing::warn!(height, reason, "application.verify.reject");
 }

@@ -1,11 +1,8 @@
 //! Inclusion evidence the relayer attaches to the finalization reports it forwards.
 
 use commonware_consensus::types::Height;
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    sha256::{Digest, Sha256},
-};
-use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_runtime::{
     Metrics,
     telemetry::metrics::{Counter, Histogram, MetricsExt as _},
@@ -13,6 +10,7 @@ use commonware_runtime::{
 use constantinople_application::consensus::FinalizedTransactionsHookFn;
 use constantinople_engine::types::{EngineBlock, EngineCommitment, FinalizationReader};
 use constantinople_indexer::explorer::{Absence, RecentFinalized};
+use constantinople_primitives::epoch::{Identity, VoteTree};
 use futures::future::{BoxFuture, FutureExt};
 use std::{
     sync::{Arc, OnceLock},
@@ -79,7 +77,7 @@ impl Outcomes {
 pub(crate) struct Evidence {
     recent: RecentFinalized,
     /// Marshal's finalization certificates, installed once the engine exists.
-    finalizations: OnceLock<FinalizationReader<Sha256, VerifyingKey, MinSig>>,
+    finalizations: OnceLock<FinalizationReader<Blake3, Identity, VoteTree>>,
     outcomes: Outcomes,
 }
 
@@ -95,8 +93,7 @@ impl Evidence {
     /// Returns the hook that records each finalized block with the range it appended.
     pub(crate) fn hook(
         self: &Arc<Self>,
-    ) -> FinalizedTransactionsHookFn<EngineCommitment<Sha256, VerifyingKey>, Sha256, VerifyingKey>
-    {
+    ) -> FinalizedTransactionsHookFn<EngineCommitment<Blake3, Identity>, Blake3, Identity> {
         let evidence = self.clone();
         Arc::new(move |block, transactions| {
             evidence
@@ -106,7 +103,7 @@ impl Evidence {
     }
 
     /// Installs the reader for marshal's finalization certificates.
-    pub(crate) fn attach(&self, finalizations: FinalizationReader<Sha256, VerifyingKey, MinSig>) {
+    pub(crate) fn attach(&self, finalizations: FinalizationReader<Blake3, Identity, VoteTree>) {
         assert!(
             self.finalizations.set(finalizations).is_ok(),
             "finalization reader must be installed exactly once"

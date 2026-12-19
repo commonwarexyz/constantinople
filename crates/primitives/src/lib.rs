@@ -12,16 +12,21 @@ pub use signed::{
 };
 
 mod account;
-pub use account::{Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce};
+pub use account::{
+    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce, SigningState,
+    SlotHead,
+};
 
 mod history;
 pub use history::TransactionHistoryEntry;
 
 mod auth;
-pub use auth::{TransactionPublicKey, TransactionSignature};
+pub use auth::{KeyUse, SLOT_COUNT, TransactionPublicKey, TransactionSignature, Wallet};
 
-mod cache;
-pub use cache::PublicKeyCache;
+pub mod epoch;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixtures;
 
 mod block;
 pub use block::{Block, BlockCfg, Header, SealedBlock, StateSyncProof};

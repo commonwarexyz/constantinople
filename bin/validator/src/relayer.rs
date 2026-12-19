@@ -7,23 +7,26 @@ use crate::{
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE},
     routing::{get, post},
 };
 use commonware_actor::Feedback;
-use commonware_codec::{Decode, DecodeExt, EncodeSize, FixedSize, RangeCfg};
+use commonware_codec::{Decode, EncodeSize, FixedSize, RangeCfg};
 use commonware_consensus::{
-    Reporter, Viewable,
-    types::{TermLength, View},
+    Epochable, Reporter, Viewable,
+    types::{Epoch, Round, TermLength, View},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography::blake3;
+use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::{from_hex, hex};
 use commonware_parallel::Strategy;
 use constantinople_engine::types::EngineActivity;
-use constantinople_mempool::webserver::{AccountReader, TxStatus};
-use constantinople_primitives::{Account, Nonce, SignedTransaction, TransactionPublicKey};
+use constantinople_mempool::webserver::{AccountReader, TxStatus, fetch_account};
+use constantinople_primitives::{
+    SignedTransaction,
+    epoch::{Identity, VoteTree},
+};
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 use std::{
@@ -58,30 +61,30 @@ const LEADER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// release it while the job runs.
 const MAX_CONCURRENT_DECODES: usize = 1;
 
-type Activity = EngineActivity<ed25519::VerifyingKey, MinSig>;
+type Activity = EngineActivity<Identity, VoteTree>;
 
 #[derive(Clone)]
 pub struct Observer {
-    current_view: watch::Sender<u64>,
+    current_round: watch::Sender<Round>,
     term_length: TermLength,
 }
 
 #[derive(Clone)]
 pub struct ViewClock {
-    current_view: watch::Sender<u64>,
+    current_round: watch::Sender<Round>,
     term_length: TermLength,
 }
 
 impl Observer {
     pub fn new(term_length: TermLength) -> (Self, ViewClock) {
-        let (current_view, _) = watch::channel(0);
+        let (current_round, _) = watch::channel(Round::new(Epoch::zero(), View::zero()));
         (
             Self {
-                current_view: current_view.clone(),
+                current_round: current_round.clone(),
                 term_length,
             },
             ViewClock {
-                current_view,
+                current_round,
                 term_length,
             },
         )
@@ -92,8 +95,8 @@ impl Reporter for Observer {
     type Activity = Activity;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let view = activity_view(&activity, self.term_length);
-        self.current_view.send_if_modified(|current| {
+        let view = activity_round(&activity, self.term_length);
+        self.current_round.send_if_modified(|current| {
             if view <= *current {
                 return false;
             }
@@ -104,22 +107,15 @@ impl Reporter for Observer {
     }
 }
 
-/// Returns the view the activity reports. A nullification abandons the rest of
-/// its view's term, so it reports the last view of that term.
-fn activity_view(activity: &Activity, term_length: TermLength) -> u64 {
-    match activity {
-        Activity::Notarize(activity) => activity.view().get(),
-        Activity::Notarization(activity) | Activity::Certification(activity) => {
-            activity.view().get()
-        }
-        Activity::Nullify(activity) => activity.view().get(),
-        Activity::Nullification(activity) => activity.view().term_end(term_length).get(),
-        Activity::Finalize(activity) => activity.view().get(),
-        Activity::Finalization(activity) => activity.view().get(),
-        Activity::ConflictingNotarize(activity) => activity.view().get(),
-        Activity::ConflictingFinalize(activity) => activity.view().get(),
-        Activity::NullifyFinalize(activity) => activity.view().get(),
-    }
+/// A nullification abandons the rest of the term. The epoch keeps
+/// late activity from moving the relayer back to an old leader.
+fn activity_round(activity: &Activity, term_length: TermLength) -> Round {
+    let view = if matches!(activity, Activity::Nullification(_)) {
+        activity.view().term_end(term_length)
+    } else {
+        activity.view()
+    };
+    Round::new(activity.epoch(), view)
 }
 
 #[derive(Clone)]
@@ -176,7 +172,7 @@ struct EvidencedReport {
 }
 
 /// A transaction whose finalization report this node tries to prove.
-type Provable = (sha256::Digest, Arc<dyn InclusionProver>);
+type Provable = (blake3::Digest, Arc<dyn InclusionProver>);
 
 pub async fn serve<St: Strategy>(config: ServerConfig<St>) {
     let state = AppState {
@@ -212,7 +208,10 @@ fn router<St: Strategy>(state: AppState<St>) -> Router {
 
     Router::new()
         .route("/transactions", post(submit_transactions::<St>))
-        .route("/account/{public_key}", get(account::<St>))
+        .route(
+            "/account/{public_key}",
+            get(fetch_account).with_state(state.account_reader.clone()),
+        )
         .route("/health", get(health))
         .route("/ready", get(ready::<St>))
         .layer(DefaultBodyLimit::max(max_request_bytes(
@@ -290,13 +289,13 @@ async fn submit_to_pinned_leader<St: Strategy>(
     // If consensus leaves that term before the batch resolves, that leader may
     // never propose it. The relayer then stops waiting and answers 503, and
     // the client's retry reaches the leader of the new term.
-    let mut current_view = state.view_clock.current_view.subscribe();
-    let view = *current_view.borrow_and_update();
+    let mut current_round = state.view_clock.current_round.subscribe();
+    let view = *current_round.borrow_and_update();
     let term = next_term(view, term_length);
     let leader = next_leaders(&state.leaders, view, term_length, 1).swap_remove(0);
     tokio::select! {
         response = submit_background_to_leader(&state.http, &leader, body) => response,
-        Ok(_) = current_view.wait_for(|view| next_term(*view, term_length) != term) => {
+        Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => {
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         }
     }
@@ -312,7 +311,7 @@ async fn submit_to_public_leaders<St: Strategy>(
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     }
 
-    let view = *state.view_clock.current_view.borrow();
+    let view = *state.view_clock.current_round.borrow();
     let targets = next_leaders(&state.leaders, view, state.view_clock.term_length, fanout);
     let http = state.http.clone();
     let leader_response_timeout = state.leader_response_timeout;
@@ -444,65 +443,6 @@ fn finalized_response(status: TxStatus, evidence: Option<Vec<u8>>) -> RelayRespo
     )
 }
 
-async fn account<St: Strategy>(
-    State(state): State<AppState<St>>,
-    Path(public_key): Path<String>,
-) -> (StatusCode, String) {
-    let Some(bytes) = from_hex(&public_key) else {
-        return (StatusCode::BAD_REQUEST, String::new());
-    };
-    if bytes.len() != TransactionPublicKey::SIZE {
-        return (StatusCode::BAD_REQUEST, String::new());
-    }
-    let public_key = match TransactionPublicKey::decode(bytes) {
-        Ok(public_key) => public_key,
-        Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
-    };
-
-    let Some(reader) = state.account_reader.get() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
-    };
-    let Some(account) = reader.get(public_key).await else {
-        return (StatusCode::NOT_FOUND, String::new());
-    };
-
-    (
-        StatusCode::OK,
-        serde_json::to_string(&AccountResponse::from(account))
-            .expect("account serialization cannot fail"),
-    )
-}
-
-#[derive(Serialize)]
-struct AccountResponse {
-    balance: u64,
-    nonce: NonceResponse,
-}
-
-#[derive(Serialize)]
-struct NonceResponse {
-    base: u64,
-    bitmap: u64,
-}
-
-impl From<Account> for AccountResponse {
-    fn from(account: Account) -> Self {
-        Self {
-            balance: account.balance,
-            nonce: NonceResponse::from(account.nonce),
-        }
-    }
-}
-
-impl From<Nonce> for NonceResponse {
-    fn from(nonce: Nonce) -> Self {
-        Self {
-            base: nonce.base,
-            bitmap: nonce.bitmap,
-        }
-    }
-}
-
 async fn health() -> StatusCode {
     StatusCode::OK
 }
@@ -574,7 +514,7 @@ async fn submit_background_to_leader(
 fn decode_batch(
     body: &Bytes,
     max_batch_bytes: usize,
-) -> Result<(usize, Option<sha256::Digest>), StatusCode> {
+) -> Result<(usize, Option<blake3::Digest>), StatusCode> {
     if body.len() > max_request_bytes(max_batch_bytes) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -582,7 +522,7 @@ fn decode_batch(
         return Err(StatusCode::BAD_REQUEST);
     };
     let cfg = (RangeCfg::new(1..=max_transactions), ());
-    let transactions = Vec::<SignedTransaction<sha256::Sha256>>::decode_cfg(body.clone(), &cfg)
+    let transactions = Vec::<SignedTransaction<Blake3>>::decode_cfg(body.clone(), &cfg)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let total_bytes = transactions
         .iter()
@@ -664,24 +604,26 @@ fn normalize_leaders(leaders: Vec<RelayerLeaderConfig>) -> Vec<Leader> {
     leaders
 }
 
-/// Returns the index of the term containing the view after `observed_view`.
-const fn next_term(observed_view: u64, term_length: TermLength) -> u64 {
-    View::new(observed_view.saturating_add(1)).term_index(term_length)
+/// A view reset always starts a new term, even if its index repeats.
+const fn next_term(round: Round, term_length: TermLength) -> (Epoch, u64) {
+    (
+        round.epoch(),
+        View::new(round.view().get().saturating_add(1)).term_index(term_length),
+    )
 }
 
-/// Returns the leader of the term containing the view after `observed_view`,
-/// followed by the leaders of the terms after it, as the round-robin elector
-/// assigns them at epoch zero.
+/// Follow the same rotation as the unshuffled Simplex round-robin elector.
 fn next_leaders(
     leaders: &[Leader],
-    observed_view: u64,
+    round: Round,
     term_length: TermLength,
     fanout: usize,
 ) -> Vec<Leader> {
     if leaders.is_empty() {
         return Vec::new();
     }
-    let first = (next_term(observed_view, term_length) % leaders.len() as u64) as usize;
+    let (epoch, term) = next_term(round, term_length);
+    let first = (epoch.get().wrapping_add(term) % leaders.len() as u64) as usize;
     (0..fanout.min(leaders.len()))
         .map(|offset| leaders[(first + offset) % leaders.len()].clone())
         .collect()
@@ -702,7 +644,10 @@ mod tests {
         simplex::types::Nullification,
         types::{Epoch, Round},
     };
-    use commonware_cryptography::bls12381::{certificate::threshold::Certificate, primitives::ops};
+    use constantinople_primitives::{
+        epoch::PrivateKey,
+        fixtures::{Committee, wallet},
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
@@ -724,19 +669,19 @@ mod tests {
             .collect()
     }
 
-    fn signed_transfer(seed: u64, nonce: u64) -> SignedTransaction<sha256::Sha256> {
-        use commonware_cryptography::Signer as _;
+    fn signed_transfer(seed: u64, nonce: u64) -> SignedTransaction<Blake3> {
         use constantinople_primitives::Transaction;
 
-        let sender = ed25519::SigningKey::from_seed(seed);
-        let recipient = ed25519::SigningKey::from_seed(seed + 1).public_key();
+        let sender = wallet(seed);
+        let recipient = wallet(seed + 1).public_key();
         Transaction::new(
-            TransactionPublicKey::ed25519(sender.public_key()),
-            TransactionPublicKey::ed25519(recipient),
+            sender.public_key(),
+            recipient,
             core::num::NonZeroU64::new(1).expect("non-zero"),
             nonce,
         )
-        .seal_and_sign(&sender, b"relayer-test", &mut sha256::Sha256::default())
+        .seal_and_sign(&sender, b"relayer-test", &mut Blake3::default())
+        .unwrap()
     }
 
     async fn spawn_mock_leader(mock: Router) -> String {
@@ -859,11 +804,31 @@ mod tests {
         )
     }
 
+    fn round(view: u64) -> Round {
+        Round::new(Epoch::zero(), View::new(view))
+    }
+
     fn nullification(view: u64) -> Activity {
-        Activity::Nullification(Nullification {
-            round: Round::new(Epoch::zero(), View::new(view)),
-            certificate: Certificate::new(ops::hash::<MinSig>(b"relayer-test", b"nullification")),
-        })
+        let committee = Committee::new(0);
+        let votes = committee
+            .signers
+            .iter()
+            .map(|signer| {
+                commonware_consensus::simplex::types::Nullify::sign::<blake3::Digest>(
+                    signer,
+                    round(view),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        Activity::Nullification(
+            Nullification::from_nullifies(
+                &committee.signers[0],
+                commonware_utils::non_empty![@&votes],
+                &commonware_parallel::Sequential,
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -892,7 +857,7 @@ mod tests {
     fn targets_next_two_views() {
         let leaders = vec![leader("00"), leader("01"), leader("02"), leader("03")];
 
-        let targets = leader_keys(next_leaders(&leaders, 0, TermLength::ONE, 2));
+        let targets = leader_keys(next_leaders(&leaders, round(0), TermLength::ONE, 2));
 
         assert_eq!(targets, vec!["01", "02"]);
     }
@@ -901,7 +866,7 @@ mod tests {
     fn targets_cap_fanout_at_network_size() {
         let leaders = vec![leader("00"), leader("01"), leader("02")];
 
-        let targets = leader_keys(next_leaders(&leaders, 1, TermLength::ONE, 4));
+        let targets = leader_keys(next_leaders(&leaders, round(1), TermLength::ONE, 4));
 
         assert_eq!(targets, vec!["02", "00", "01"]);
     }
@@ -919,8 +884,12 @@ mod tests {
                             .clone()
                     })
                     .collect::<Vec<_>>();
-                let targets =
-                    leader_keys(next_leaders(&leaders, view as u64, TermLength::ONE, fanout));
+                let targets = leader_keys(next_leaders(
+                    &leaders,
+                    round(view as u64),
+                    TermLength::ONE,
+                    fanout,
+                ));
                 assert_eq!(targets, expected, "view {view}, fanout {fanout}");
             }
         }
@@ -932,13 +901,13 @@ mod tests {
 
         for view in [0, 1, 500_000, 999_999] {
             assert_eq!(
-                leader_keys(next_leaders(&leaders, view, STABLE_TERM, 2)),
+                leader_keys(next_leaders(&leaders, round(view), STABLE_TERM, 2)),
                 vec!["01", "02"],
                 "view {view}"
             );
         }
         assert_eq!(
-            leader_keys(next_leaders(&leaders, 1_000_000, STABLE_TERM, 2)),
+            leader_keys(next_leaders(&leaders, round(1_000_000), STABLE_TERM, 2)),
             vec!["02", "00"]
         );
     }
@@ -952,12 +921,12 @@ mod tests {
         use commonware_cryptography::Signer as _;
         use commonware_formatting::hex;
         use commonware_utils::{TryCollect as _, ordered::Set};
-        type Scheme = constantinople_engine::ThresholdScheme<ed25519::VerifyingKey, MinSig>;
+        type Scheme = constantinople_primitives::epoch::VoteScheme;
 
         let keys = (0..5)
-            .map(|seed| ed25519::SigningKey::from_seed(seed).public_key())
+            .map(|seed| PrivateKey::from_seed(seed).public_key())
             .collect::<Vec<_>>();
-        let participants: Set<ed25519::VerifyingKey> = keys.iter().cloned().try_collect().unwrap();
+        let participants: Set<Identity> = keys.iter().cloned().try_collect().unwrap();
         let leaders = normalize_leaders(
             keys.iter()
                 .map(|key| RelayerLeaderConfig {
@@ -968,12 +937,12 @@ mod tests {
         );
         let term_length = TermLength::new(std::num::NonZeroU32::new(3).unwrap());
         let configs = [
-            (TermLength::ONE, RoundRobin::<sha256::Sha256>::default()),
+            (TermLength::ONE, RoundRobin::<Blake3>::default()),
             (
                 term_length,
                 RoundRobin::default().with_term(
                     term_length,
-                    Duration::from_secs(1),
+                    commonware_utils::NZDuration!(Duration::from_secs(1)),
                     ViewDelta::new(0),
                 ),
             ),
@@ -981,10 +950,13 @@ mod tests {
 
         for (term_length, config) in configs {
             let elector = ElectorConfig::<Scheme>::build(config, &participants);
-            for view in 0..20 {
-                let elected = elector.elect(Round::new(Epoch::zero(), View::new(view + 1)), ());
+            for (epoch, view) in
+                (0..3).flat_map(|epoch| (0..20).map(move |view| (Epoch::new(epoch), view)))
+            {
+                let elected = elector.elect(Round::new(epoch, View::new(view + 1)), ());
                 assert_eq!(
-                    next_leaders(&leaders, view, term_length, 1)[0].public_key,
+                    next_leaders(&leaders, Round::new(epoch, View::new(view)), term_length, 1)[0]
+                        .public_key,
                     hex(&participants[usize::from(elected)].encode()),
                     "term length {term_length}, view {view}"
                 );
@@ -999,7 +971,7 @@ mod tests {
         for (term_length, expected) in [(TermLength::ONE, "01"), (STABLE_TERM, "02")] {
             let (mut observer, view_clock) = Observer::new(term_length);
             let _ = observer.report(nullification(3));
-            let view = *view_clock.current_view.borrow();
+            let view = *view_clock.current_round.borrow();
 
             assert_eq!(
                 leader_keys(next_leaders(&leaders, view, term_length, 1)),
@@ -1151,7 +1123,9 @@ mod tests {
             if nullify {
                 let _ = observer.report(nullification(3));
             } else {
-                view_clock.current_view.send_replace(STABLE_TERM.get());
+                view_clock
+                    .current_round
+                    .send_replace(round(STABLE_TERM.get()));
             }
             let response = tokio::time::timeout(Duration::from_secs(1), submission)
                 .await
@@ -1190,7 +1164,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), received.notified())
             .await
             .expect("the named leader should receive the batch");
-        view_clock.current_view.send_replace(5);
+        view_clock.current_round.send_replace(round(5));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut submission)
                 .await
@@ -1232,14 +1206,14 @@ mod tests {
     /// Answers every request with fixed evidence and records what it was asked.
     struct TestProver {
         evidence: Option<Vec<u8>>,
-        requests: std::sync::Mutex<Vec<(u64, sha256::Digest)>>,
+        requests: std::sync::Mutex<Vec<(u64, blake3::Digest)>>,
     }
 
     impl InclusionProver for TestProver {
         fn prove(
             &self,
             height: u64,
-            digest: sha256::Digest,
+            digest: blake3::Digest,
         ) -> futures::future::BoxFuture<'_, Option<Vec<u8>>> {
             self.requests.lock().unwrap().push((height, digest));
             Box::pin(std::future::ready(self.evidence.clone()))

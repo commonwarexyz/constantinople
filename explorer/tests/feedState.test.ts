@@ -13,7 +13,7 @@ function batch(heights: number[], receivedAt: number, txCount = 0): VerifiedBloc
             finality: { certifiedHeight: height, certificateView: 9n },
         })),
         target: {
-            height, view: 9n, contextView: 8n, timestampMs: height * 1000n,
+            height, epoch: 0n, superRoot: "00".repeat(32), view: 9n, contextView: 8n, timestampMs: height * 1000n,
             blockDigest: new Uint8Array(32).fill(Number(height)),
             stateRoot: new Uint8Array(32), stateStart: 0n, stateTip: 1n,
             transactionsRoot: new Uint8Array(32), transactionsStart: 0n, transactionsTip: 1n,

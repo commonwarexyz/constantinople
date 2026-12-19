@@ -6,9 +6,9 @@
 
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_codec::{Decode as _, Encode as _, RangeCfg};
-use commonware_cryptography::{Signer as _, sha256};
-use commonware_cryptography_curve25519::signing as ed25519;
-use constantinople_primitives::{SignedTransaction, Transaction, TransactionPublicKey};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_blake3::Blake3;
+use constantinople_primitives::{SignedTransaction, Transaction, Wallet};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::{num::NonZeroU64, time::Duration};
 
@@ -20,7 +20,7 @@ static ALLOC: MiMalloc = MiMalloc::new(Config {
     ..Config::DEFAULT
 });
 
-type TestHasher = sha256::Sha256;
+type TestHasher = Blake3;
 
 const NAMESPACE: &[u8] = b"decode-bench";
 const TRANSACTION_COUNTS: &[usize] = &[2048, 32_768];
@@ -29,20 +29,21 @@ const SIGNERS: usize = 1024;
 /// Signs `n` transactions and encodes them as one length-prefixed batch, the
 /// wire format relayers post to the ingress endpoints.
 fn encoded_batch(n: usize) -> bytes::Bytes {
-    let signers: Vec<ed25519::SigningKey> = (0..SIGNERS as u64)
-        .map(ed25519::SigningKey::from_seed)
+    let signers: Vec<Wallet> = (0..SIGNERS as u64)
+        .map(|i| Wallet::new(TestHasher::hash(&[&i.to_be_bytes()]).0, 3).unwrap())
         .collect();
     (0..n)
         .map(|i| {
             let sender = &signers[i % SIGNERS];
             let recipient = signers[(i + 1) % SIGNERS].public_key();
             Transaction::new(
-                TransactionPublicKey::ed25519(sender.public_key()),
-                TransactionPublicKey::ed25519(recipient),
+                sender.public_key(),
+                recipient,
                 NonZeroU64::new(1).expect("bench value must be non-zero"),
                 i as u64,
             )
             .seal_and_sign(sender, NAMESPACE, &mut TestHasher::default())
+            .unwrap()
         })
         .collect::<Vec<SignedTransaction<TestHasher>>>()
         .encode()

@@ -19,21 +19,24 @@
 #![recursion_limit = "256"]
 
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::{
     stateful::db::{DatabaseSet, Merkleized as _, Unmerkleized as _},
     transfers::{Plan, Selection},
 };
-use commonware_parallel::{Rayon, Strategy as _};
+use commonware_parallel::{Rayon, Strategy as _, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Runner as _,
     buffer::paged::{self, CacheRef},
     tokio,
 };
 use commonware_storage::{
-    journal::contiguous::fixed::Config as FixedJournalConfig,
-    merkle::full::Config as MmrConfig,
-    qmdb::{any::batch::Slot, current::FixedConfig},
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::fixed::Config as FixedJournalConfig,
+    },
+    qmdb::{any::batch::Slot, current::unordered::fixed::Config as FixedConfig},
     translator::EightCap,
 };
 use commonware_utils::{NZU64, NZUsize};
@@ -55,8 +58,8 @@ static ALLOC: MiMalloc = MiMalloc::new(Config {
     ..Config::DEFAULT
 });
 
-type Db = StateDatabase<tokio::Context, Sha256, EightCap, Rayon>;
-type Batch = StateBatch<tokio::Context, Sha256, EightCap, Rayon>;
+type Db = StateDatabase<tokio::Context, Blake3, EightCap, Rayon>;
+type Batch = StateBatch<tokio::Context, Blake3, EightCap, Rayon>;
 
 /// Funded accounts seeded into the state database.
 const ACCOUNTS: u64 = 1_000_000;
@@ -117,11 +120,12 @@ impl Fixture {
 }
 
 fn key(index: u64) -> AccountKey {
-    AccountKey::try_from(Sha256::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
+    AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
 const fn transfer(sender: AccountKey, recipient: AccountKey, nonce: u64) -> PreparedTransfer {
     PreparedTransfer {
+        key: constantinople_primitives::fixtures::key_use(nonce),
         sender,
         recipient,
         value: 1,
@@ -154,7 +158,7 @@ async fn verify(
 
     // One staged read covers every account the plan touches.
     let planned = Instant::now();
-    let (reads, staged) = {
+    let (staged, reads) = {
         let keys: Vec<&AccountKey> = plan.keys().iter().collect();
         batch.stage(&keys).await.expect("staging must succeed")
     };
@@ -226,11 +230,11 @@ async fn propose(
         if !touched.is_empty() {
             let keys: Vec<&AccountKey> = selection.keys()[touched].iter().collect();
             let reads = if let Some(batch) = unstaged.take() {
-                let (reads, next) = batch.stage(&keys).await.expect("staging must succeed");
+                let (next, reads) = batch.stage(&keys).await.expect("staging must succeed");
                 staged = Some(next);
                 reads
             } else {
-                let (_, reads, next) = staged
+                let (next, _, reads) = staged
                     .take()
                     .expect("a staged batch must exist after the first round")
                     .expand(&keys)
@@ -284,16 +288,13 @@ async fn propose(
 /// The state database configuration, with every journal on `cache`.
 fn config(strategy: Rayon, cache: CacheRef) -> FixedConfig<EightCap, Rayon> {
     FixedConfig {
-        merkle_config: MmrConfig {
-            journal_partition: "bench-state-journal".into(),
-            metadata_partition: "bench-state-metadata".into(),
-            items_per_blob: NZU64!(1 << 20),
-            write_buffer: NZUsize!(1 << 20),
+        merkle: MerkleConfig {
+            partition: "bench-state-metadata".into(),
+            resident_height: ResidentHeight::default(),
             replay_buffer: NZUsize!(1 << 20),
             strategy,
-            page_cache: cache.clone(),
         },
-        journal_config: FixedJournalConfig {
+        log: FixedJournalConfig {
             partition: "bench-state-log".into(),
             items_per_blob: NZU64!(1 << 20),
             page_cache: cache,
@@ -302,9 +303,8 @@ fn config(strategy: Rayon, cache: CacheRef) -> FixedConfig<EightCap, Rayon> {
         },
         grafted_metadata_partition: "compute-state-grafted-metadata".into(),
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 18)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -429,7 +429,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 fn main() {
     let workers = env_usize("CONSTANTINOPLE_BENCH_WORKERS", 8).max(1);
-    tokio::Runner::new(tokio::Config::default().with_worker_threads(workers)).start(
+    tokio::Runner::new(tokio::Config::default().with_worker_threads(NZUsize!(workers))).start(
         |context| async move {
             // Read the run's settings, open the state database, and keep one page cache for
             // every journal.
@@ -453,8 +453,10 @@ fn main() {
                 .collect();
             let fixture_filter = std::env::var("CONSTANTINOPLE_BENCH_FIXTURE").ok();
             let mode_filter = std::env::var("CONSTANTINOPLE_BENCH_MODE").ok();
-            let strategy =
-                Rayon::new(NonZeroUsize::new(workers).expect("worker count")).expect("rayon pool");
+            let strategy = Rayon::new(ThreadPoolBuilder::new(
+                NonZeroUsize::new(workers).expect("worker count"),
+            ))
+            .expect("rayon pool");
             let cache = CacheRef::new(
                 paged::page_size(BLOB_PAGE_SIZE),
                 NonZeroUsize::new(cache_pages).expect("cache pages"),
@@ -468,11 +470,14 @@ fn main() {
 
             // Seed and durably commit every account, so each iteration starts from the same
             // state.
-            let mut batch = db.new_batches().await;
+            let mut batch = Db::new_batches(&db.readers())
+                .await
+                .expect("open databases");
             for index in 0..ACCOUNTS {
                 batch = batch.write(
                     key(index),
                     Some(Account {
+                        signing: Default::default(),
                         balance: 1_000_000,
                         nonce: Nonce::default(),
                         tx_count: 0,
@@ -480,8 +485,9 @@ fn main() {
                 );
             }
             let merkleized = batch.merkleize().await.expect("seed merkleize");
-            db.apply(merkleized).await;
-            assert!(db.finalize().await.durable().await);
+            let db = db.apply(merkleized).await;
+            let (db, _, barrier) = db.finalize().await;
+            assert!(barrier.durable().await);
 
             for &n in &counts {
                 for fixture in Fixture::ALL {
@@ -500,7 +506,9 @@ fn main() {
                         let mut stages = Stages::new(VERIFY_STAGES);
                         let mut outcome = None;
                         for iter in 0..(warmup + iters) {
-                            let batch = db.new_batches().await;
+                            let batch = Db::new_batches(&db.readers())
+                                .await
+                                .expect("open databases");
                             let (times, writes, root) = verify(batch, &body, &strategy).await;
                             match &outcome {
                                 None => outcome = Some((writes, root)),
@@ -528,7 +536,9 @@ fn main() {
                         let mut stages = Stages::new(PROPOSE_STAGES);
                         let mut outcome = None;
                         for iter in 0..(warmup + iters) {
-                            let batch = db.new_batches().await;
+                            let batch = Db::new_batches(&db.readers())
+                                .await
+                                .expect("open databases");
                             let (times, accepted, root) =
                                 propose(batch, &candidates, &strategy).await;
                             assert_eq!(accepted, n, "every candidate must apply");

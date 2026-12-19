@@ -43,7 +43,6 @@ fi
 
 # The generated protobuf code is checked in, so the QMDB package skips its buf step.
 (cd "$dest/qmdb/ts" && npm ci && npm run build:wasm && npm run build:ts)
-(cd "$dest/simplex/ts" && npm ci && npm run build)
 
 rm -rf "$dest/target"
 echo "$rev" > "$dest/.built-rev"

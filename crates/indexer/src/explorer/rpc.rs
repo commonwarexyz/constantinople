@@ -63,12 +63,27 @@ impl proto::ExplorerService for Service {
         connectrpc::Response::ok(transaction(&self.explorer, request.to_owned_message()).await?)
     }
 
+    async fn get_epoch_handoffs(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, proto::GetEpochHandoffsRequest>,
+    ) -> ServiceResult<proto::GetEpochHandoffsResponse> {
+        let certificates = self
+            .explorer
+            .epoch_handoffs(request.first_epoch, request.count)
+            .await?;
+        connectrpc::Response::ok(proto::GetEpochHandoffsResponse {
+            certificates,
+            ..Default::default()
+        })
+    }
+
     async fn search(
         &self,
         _ctx: RequestContext,
         request: ServiceRequest<'_, proto::SearchRequest>,
     ) -> ServiceResult<proto::SearchResponse> {
-        let value = fixed_bytes::<32>(&request.value)?;
+        let value = fixed_bytes::<32>(request.value)?;
         connectrpc::Response::ok(self.explorer.search(value).await?)
     }
 
@@ -90,7 +105,7 @@ impl proto::ExplorerService for Service {
     ) -> ServiceResult<proto::SubmitTransactionResponse> {
         connectrpc::Response::ok(
             self.submission
-                .submit(Bytes::copy_from_slice(&request.batch))
+                .submit(Bytes::copy_from_slice(request.batch))
                 .await?,
         )
     }

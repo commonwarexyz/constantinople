@@ -118,9 +118,14 @@ impl<P: PublicKey> ExitCondition<P, ValidatorState> for RestartRecoveryComplete 
                 return Ok(false);
             }
 
+            // Replay can finish as the old epoch's counters retire. Process a
+            // new parent and child so the active voters exercise a handoff.
+            //
+            //     archived tip 255 -> parent 256 -> child 257
+            let target = recovered_finalized + 2;
             let mut recovered = 0;
             for state in states {
-                if state.processed_height().await >= recovered_finalized {
+                if state.processed_height().await >= target {
                     recovered += 1;
                 }
             }

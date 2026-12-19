@@ -32,7 +32,7 @@ const verified: VerifiedTransactionBundle = {
         value: 1n, nonce: 0n, location: 120n, index: 0,
     },
     target: {
-        height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: new Uint8Array(32),
+        epoch: 0n, superRoot: '00'.repeat(32), height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: new Uint8Array(32),
         stateRoot: new Uint8Array(32), stateStart: 1n, stateTip: 140n,
         transactionsRoot: new Uint8Array(32), transactionsStart: 1n, transactionsTip: 140n, sequenceNumber: 1n,
     },

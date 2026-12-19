@@ -1,7 +1,6 @@
 //! Async submission engine.
 //!
-//! Each relayer stream submits one batch at a time and advances to the next
-//! pre-signed batch after finalization or drop.
+//! Each stream submits one batch at a time. Transient failures retry the same signed bytes.
 
 use crate::signer::Tx;
 use commonware_codec::Encode;
@@ -125,8 +124,8 @@ impl RelayerSubmitter {
         }
     }
 
-    /// Submits one signed batch until its final outcome is known.
-    pub async fn submit(&self, batch: Vec<Tx>) {
+    /// Returns true only if every payment finalized and the next batch can build on it.
+    pub async fn submit(&self, batch: Vec<Tx>) -> bool {
         let count = batch.len() as u64;
         let body = batch.encode();
         self.stats.record_submitted(count);
@@ -137,7 +136,7 @@ impl RelayerSubmitter {
                 Ok(TxStatus::Finalized { height }) => {
                     self.stats.record_finalized(count);
                     debug!(height, count, "relayed batch finalized");
-                    return;
+                    return true;
                 }
                 Ok(TxStatus::PartiallyFinalized {
                     height,
@@ -148,19 +147,19 @@ impl RelayerSubmitter {
                     self.stats.record_filtered(filtered);
                     info!(
                         height,
-                        included, filtered, "relayed batch partially finalized, advancing"
+                        included, filtered, "relayed batch partially finalized, replacing ring"
                     );
-                    return;
+                    return false;
                 }
                 Ok(TxStatus::Dropped) => {
                     self.stats.record_dropped(count);
-                    debug!(count, "relayed batch dropped, advancing");
-                    return;
+                    debug!(count, "relayed batch dropped, replacing ring");
+                    return false;
                 }
                 Err(error) if is_deterministic(&error) => {
                     self.stats.record_error();
-                    warn!(error = %error, "relayer rejected batch, advancing");
-                    return;
+                    warn!(error = %error, "relayer rejected batch, replacing ring");
+                    return false;
                 }
                 Err(error) => {
                     failures += 1;
@@ -236,7 +235,9 @@ mod tests {
     use crate::{
         accounts::generate_accounts,
         signer::{Tx, sign_batch},
+        submit_presigned_batches,
     };
+    use commonware_codec::Encode as _;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Metrics as RuntimeMetrics, Name, Supervisor,
@@ -250,7 +251,38 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::mpsc,
     };
+
+    #[tokio::test]
+    async fn dropped_batch_discards_the_rest_of_its_ring() {
+        // Accept one batch and drop the next while a third is already queued.
+        let finalized = json_response(r#"{"status":"finalized","height":7}"#);
+        let dropped = json_response(r#"{"status":"dropped"}"#);
+        let (url, requests) =
+            spawn_response_server(vec![finalized.clone(), dropped, finalized]).await;
+        let submitter = RelayerSubmitter::new(url, test_stats(), None);
+        let first = test_batch();
+        let second = test_batch();
+        let replacement = test_batch();
+        let expected = [first.encode(), second.encode(), replacement.encode()];
+
+        // The third request must come from the replacement queue.
+        let presign =
+            Mutex::new([vec![first, second, test_batch()], vec![replacement]].into_iter());
+        let run = submit_presigned_batches(submitter, || {
+            let (tx, rx) = mpsc::channel(3);
+            for batch in presign.lock().unwrap().next().unwrap() {
+                tx.try_send(batch).unwrap();
+            }
+            rx
+        });
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.as_slice(), expected);
+    }
 
     #[tokio::test]
     async fn finalized_batch_advances_without_retrying() {
@@ -261,9 +293,10 @@ mod tests {
         let batch = test_batch();
         let count = batch.len() as u64;
 
-        tokio::time::timeout(Duration::from_secs(1), submitter.submit(batch))
+        let complete = tokio::time::timeout(Duration::from_secs(1), submitter.submit(batch))
             .await
             .expect("finalized batch should complete");
+        assert!(complete);
 
         assert_eq!(stats.totals().finalized, count);
         assert_eq!(stats.totals().errors, 0);
@@ -283,9 +316,11 @@ mod tests {
             let submitter = RelayerSubmitter::new(url, stats.clone(), Some("aa".to_string()));
             let count = test_batch().len() as u64;
 
-            tokio::time::timeout(Duration::from_secs(2), submitter.submit(test_batch()))
-                .await
-                .expect("transient error should be retried");
+            let complete =
+                tokio::time::timeout(Duration::from_secs(2), submitter.submit(test_batch()))
+                    .await
+                    .expect("transient error should be retried");
+            assert!(complete);
 
             let totals = stats.totals();
             assert_eq!(totals.unavailable, unavailable, "{status}");
@@ -303,9 +338,10 @@ mod tests {
         let (url, requests) = spawn_response_server(vec![empty_response("400 Bad Request")]).await;
         let submitter = RelayerSubmitter::new(url, stats.clone(), Some("aa".to_string()));
 
-        tokio::time::timeout(Duration::from_secs(1), submitter.submit(test_batch()))
+        let complete = tokio::time::timeout(Duration::from_secs(1), submitter.submit(test_batch()))
             .await
             .expect("deterministic error should complete");
+        assert!(!complete);
 
         let totals = stats.totals();
         assert_eq!(totals.finalized, 0);
@@ -322,9 +358,10 @@ mod tests {
         let (url, requests) = spawn_response_server(vec![response]).await;
         let submitter = RelayerSubmitter::new(url, stats.clone(), Some("aa".to_string()));
 
-        tokio::time::timeout(Duration::from_secs(1), submitter.submit(test_batch()))
+        let complete = tokio::time::timeout(Duration::from_secs(1), submitter.submit(test_batch()))
             .await
             .expect("partial finalization should complete");
+        assert!(!complete);
 
         let totals = stats.totals();
         assert_eq!(totals.finalized, 3);
@@ -341,9 +378,10 @@ mod tests {
         let submitter = RelayerSubmitter::new(url, stats.clone(), Some("aa".to_string()));
         let count = test_batch().len() as u64;
 
-        tokio::time::timeout(Duration::from_secs(1), submitter.submit(test_batch()))
+        let complete = tokio::time::timeout(Duration::from_secs(1), submitter.submit(test_batch()))
             .await
             .expect("dropped batch should complete");
+        assert!(!complete);
 
         assert_eq!(stats.totals().dropped, count);
         assert_eq!(requests.lock().expect("requests lock").len(), 1);
@@ -386,7 +424,7 @@ mod tests {
     }
 
     fn test_batch() -> Vec<Tx> {
-        let accounts = generate_accounts(4, 10_000);
+        let accounts = generate_accounts(4, &commonware_parallel::Sequential);
         let value = NonZeroU64::new(1).expect("test value is non-zero");
         let mut nonces = vec![0; accounts.len()];
         let mut cursor = 0;
