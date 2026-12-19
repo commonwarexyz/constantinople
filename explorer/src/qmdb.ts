@@ -2,8 +2,10 @@ import { authenticated_header } from './gen/account_wasm/constantinople_account_
 import { initAccountProofWasm } from './wasm.ts';
 
 export const SLOT_COUNT = 8;
-const SLOT_BYTES = 8 + 32;
-export const ACCOUNT_VALUE_BYTES = 32 + (1 + SLOT_COUNT) * SLOT_BYTES;
+const LABEL_BYTES = 16;
+const SLOT_BYTES = 8 + 16;
+const SLOTS_START = 32 + 8 + 32 + LABEL_BYTES;
+export const ACCOUNT_VALUE_BYTES = SLOTS_START + SLOT_COUNT * SLOT_BYTES;
 
 export interface SigningState {
     readonly generation: bigint;
@@ -135,8 +137,14 @@ export function decodeAccountValue(
         generation: readU64Be(value, 32),
         root: value.slice(40, 72),
         slots: Array.from({ length: SLOT_COUNT }, (_, i) => {
-            const offset = 72 + SLOT_BYTES * i;
-            return { step: readU64Be(value, offset), commitment: value.slice(offset + 8, offset + SLOT_BYTES) };
+            const offset = SLOTS_START + SLOT_BYTES * i;
+            const step = readU64Be(value, offset);
+            const commitment = new Uint8Array(32);
+            if (step !== 0n) {
+                commitment.set(value.subarray(SLOTS_START - LABEL_BYTES, SLOTS_START));
+                commitment.set(value.subarray(offset + 8, offset + SLOT_BYTES), LABEL_BYTES);
+            }
+            return { step, commitment };
         }),
     };
 }

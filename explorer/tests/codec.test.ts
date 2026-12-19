@@ -23,7 +23,7 @@ test('a transfer binds the sender, recipient, amount, nonce and one-time opening
     assert.deepEqual(bytes.slice(33, 65), toAccountKey);
     assert.equal(toHex(blake3(bytes.slice(0, 161))), digestHex);
     assert.equal(toHex(verify_transaction(bytes)), digestHex);
-    assert.equal(bytes.length, 834);
+    assert.equal(bytes.length, 562);
 
     // A recovery signature belongs to a different key and replaces the whole generation.
     const reset = wallet.reset();
@@ -35,7 +35,7 @@ test('a transfer binds the sender, recipient, amount, nonce and one-time opening
     restored.free();
     assert.throws(() => wallet.sign(0n, toAccountKey, 1n, 10n));
     const next = wallet.sign(8n, toAccountKey, 1n, 10n);
-    assert.equal(next.length, 706);
+    assert.equal(next.length, 434);
     assert.deepEqual(next.slice(97, 129), bytes.slice(129, 161));
     assert.deepEqual(verify_transaction(next), blake3(next.slice(0, 161)));
     assert.deepEqual(wallet.reset(), reset);

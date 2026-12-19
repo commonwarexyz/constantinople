@@ -31,7 +31,7 @@ const fn account(balance: u64, base: u64, tx_count: u64) -> Account {
         let key = key_use(position);
         signing.slots[key.slot()] = SlotHead {
             step: key.step() + 1,
-            commitment: key.next,
+            public_key: *key.next.last_chunk().unwrap(),
         };
         position += 1;
     }
@@ -197,13 +197,13 @@ impl<'a> Model<'a> {
         let head = &mut sender.signing.slots[key.position as usize % SLOT_COUNT];
         if key.position >= u64::MAX - SLOT_COUNT as u64
             || key.position / SLOT_COUNT as u64 != head.step
-            || (head.step != 0 && head.commitment != key.current)
+            || (head.step != 0 && head.public_key != key.current[16..])
             || !sender.nonce.consume(transfer.nonce)
         {
             return None;
         }
         head.step += 1;
-        head.commitment = key.next;
+        head.public_key.copy_from_slice(&key.next[16..]);
         sender.tx_count = sender.tx_count.checked_add(1)?;
         sender.debits = sender.debits.checked_add(transfer.value)?;
 
@@ -313,6 +313,20 @@ fn slots_advance_independently_and_reset_retires_pending_payments() {
     let mut wrong = next;
     wrong.key.current[0] ^= 1;
     assert!(verify(&empty, &[first, wrong], 42, &Sequential).is_none());
+
+    // Both advanced and unopened slots must keep the generation's label.
+    let mut relabeled = next;
+    relabeled.key.current[0] ^= 1;
+    relabeled.key.next[0] ^= 1;
+    assert!(verify(&empty, &[first, relabeled], 42, &Sequential).is_none());
+    let mut other = independent;
+    other.key.next[0] ^= 1;
+    assert!(verify(&empty, &[first, other], 42, &Sequential).is_none());
+
+    // A matching label cannot authorize a different key.
+    let mut wrong_key = next;
+    wrong_key.key.current[31] ^= 1;
+    assert!(verify(&empty, &[first, wrong_key], 42, &Sequential).is_none());
 
     // A payment that lands before reset still counts. Neither slot survives it.
     let settled = verify(&empty, &[first, reset], 42, &Sequential).unwrap();

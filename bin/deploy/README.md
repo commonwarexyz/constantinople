@@ -152,9 +152,11 @@ locally per submitter. Each submitter waits for its current batch to resolve bef
 Add `--spammer-rayon-threads N` (default `2`) to set the spammer's parallel
 signing thread count in generated local commands and remote `spammer.yaml`.
 
-The spammer starts with fresh wallets. Each wallet has eight signing slots.
-To sign ahead without waiting for earlier payments, a submitter replaces its
-whole ring before a batch would reuse a slot. `--spammer-seed-offset`
+Each submitter starts with a fresh ring of eight-slot wallets. It signs
+ahead but submits one batch at a time. A fully finalized batch lets it
+advance the same wallets. A drop, partial finalization or permanent error
+discards the queued batches and starts a new ring. Transient failures retry
+the same bytes. `--spammer-seed-offset`
 (spammer `--seed-offset`, YAML `seed_offset`) makes batch-size jitter
 reproducible. Wallet keys always come from fresh randomness.
 

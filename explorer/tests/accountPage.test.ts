@@ -9,15 +9,17 @@ const other = '22'.repeat(32);
 
 test('account values bind the balance, nonce, count and eight independent key commitments', () => {
     const encoded = fromHex('010203040506070800000000000000090000000000000010ffffffffffffffff'
-        + '0000000000000002' + 'ee'.repeat(32) + '0000000000000001' + 'ab'.repeat(32) + '00'.repeat(240) + '00000000000000fe' + 'cd'.repeat(32));
+        + '0000000000000002' + 'ee'.repeat(32) + '11'.repeat(16)
+        + '0000000000000001' + 'ab'.repeat(16) + '00'.repeat(144) + '00000000000000fe' + 'cd'.repeat(16));
     const { slots, generation, root, ...account } = decodeAccountValue(encoded);
     assert.deepEqual(account, {
         balance: 0x0102030405060708n, nonce: 9n, nonceBitmap: 16n, txCount: (1n << 64n) - 1n,
     });
     assert.equal(generation, 2n);
     assert.deepEqual(root, fromHex('ee'.repeat(32)));
-    assert.deepEqual(slots[0], { step: 1n, commitment: fromHex('ab'.repeat(32)) });
-    assert.deepEqual(slots[7], { step: 254n, commitment: fromHex('cd'.repeat(32)) });
+    assert.deepEqual(slots[0], { step: 1n, commitment: fromHex('11'.repeat(16) + 'ab'.repeat(16)) });
+    assert.deepEqual(slots[1], { step: 0n, commitment: new Uint8Array(32) });
+    assert.deepEqual(slots[7], { step: 254n, commitment: fromHex('11'.repeat(16) + 'cd'.repeat(16)) });
     for (const length of [0, 24, 32, ACCOUNT_VALUE_BYTES - 1, ACCOUNT_VALUE_BYTES + 1]) {
         assert.throws(() => decodeAccountValue(new Uint8Array(length)), /malformed account proof value/);
     }

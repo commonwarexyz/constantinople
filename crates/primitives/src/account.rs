@@ -164,7 +164,7 @@ impl Read for Nonce {
 #[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
 pub struct SlotHead {
     pub step: u64,
-    pub commitment: [u8; 32],
+    pub public_key: [u8; 16],
 }
 
 /// Independent slots allow transfers to land out of order.
@@ -179,6 +179,8 @@ pub struct SigningState {
     pub generation: u64,
     /// In generation zero the address itself authenticates the root.
     pub root: [u8; 32],
+    /// All slot keys in this generation share the label authenticated by the first opening.
+    pub label: [u8; 16],
     pub slots: [SlotHead; SLOT_COUNT],
 }
 
@@ -186,9 +188,10 @@ impl SigningState {
     pub const INITIAL: Self = Self {
         generation: 0,
         root: [0; 32],
+        label: [0; 16],
         slots: [SlotHead {
             step: 0,
-            commitment: [0; 32],
+            public_key: [0; 16],
         }; SLOT_COUNT],
     };
 
@@ -212,35 +215,42 @@ impl SigningState {
             return true;
         }
 
-        // Only the first opening in a slot uses the generation root.
+        // A first opening binds the label for all eight slots. The step determines whether
+        // a slot is open, since every bit pattern is a valid label or public key.
+        let label = key.label();
+        if label != self.label && self.slots.iter().any(|slot| slot.step != 0) {
+            return false;
+        }
         let head = &mut self.slots[key.slot()];
         let valid = if head.step == 0 {
             authorized
         } else {
-            head.commitment == key.current
+            head.public_key == key.current[label.len()..]
         };
         if !valid || key.step() != head.step || !payment_nonce.is_some_and(|n| nonce.consume(n)) {
             return false;
         }
-        *head = SlotHead {
-            step: key.step() + 1,
-            commitment: key.next,
-        };
+
+        // Install the successor only after all checks, including nonce consumption, succeed.
+        self.label = label;
+        head.step += 1;
+        head.public_key.copy_from_slice(&key.next[label.len()..]);
         true
     }
 }
 
 impl FixedSize for SigningState {
-    const SIZE: usize = (1 + SLOT_COUNT) * (u64::SIZE + 32);
+    const SIZE: usize = u64::SIZE + 32 + 16 + SLOT_COUNT * (u64::SIZE + 16);
 }
 
 impl Write for SigningState {
     fn write(&self, buf: &mut impl BufMut) {
         self.generation.write(buf);
         self.root.write(buf);
+        self.label.write(buf);
         for head in &self.slots {
             head.step.write(buf);
-            head.commitment.write(buf);
+            head.public_key.write(buf);
         }
     }
 }
@@ -251,11 +261,12 @@ impl Read for SigningState {
         let mut state = Self {
             generation: u64::read(buf)?,
             root: <[u8; 32]>::read(buf)?,
+            label: <[u8; 16]>::read(buf)?,
             ..Self::INITIAL
         };
         for head in &mut state.slots {
             head.step = u64::read(buf)?;
-            head.commitment = <[u8; 32]>::read(buf)?;
+            head.public_key = <[u8; 16]>::read(buf)?;
         }
         Ok(state)
     }
@@ -417,7 +428,7 @@ mod tests {
         let mut buf = Vec::with_capacity(Account::SIZE);
         account.write(&mut buf);
         assert_eq!(buf.len(), Account::SIZE);
-        assert_eq!(Account::SIZE, 392);
+        assert_eq!(Account::SIZE, 280);
         assert_eq!(&buf[24..32], &11u64.to_be_bytes());
 
         let decoded = Account::decode(buf).expect("decoding should succeed");

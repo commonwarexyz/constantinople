@@ -248,7 +248,7 @@ EXPLORER_FIXTURE_DIR=/tmp/explorer-fixtures just explorer-test
 
 `just explorer-fixtures` exports `proofBundle.json`, `blockFeed.json`, and
 `transactionActivityProof.json` from the indexer tests of this checkout. CI runs
-the same commands on every pull request and push to `main`. The fixtures use 392-byte account values and 48-byte transaction-history values.
+the same commands on every pull request and push to `main`. The fixtures use 280-byte account values and 48-byte transaction-history values.
 The tests identify incompatible older fixtures and report the affected crypto
 checks as skipped; an explicitly supplied directory must use the matching format.
 

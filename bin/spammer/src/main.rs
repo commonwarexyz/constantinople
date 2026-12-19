@@ -19,7 +19,7 @@ use cli::Cli;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_runtime::{Runner as _, Strategizer as _, Supervisor as _, tokio::telemetry};
 use commonware_utils::NZUsize;
-use constantinople_primitives::{DEFAULT_ACCOUNT_BALANCE, Wallet};
+use constantinople_primitives::DEFAULT_ACCOUNT_BALANCE;
 use core::num::NonZeroU64;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use signer::{Tx, sign_batch};
@@ -206,19 +206,19 @@ async fn run_relayer_mode(
         let account_index =
             u64::try_from(index).expect("submitter count checked during seed selection");
         let account_offset = seed_offset + account_index * u64::from(accounts_count);
-        let accounts = generate_accounts(accounts_count as usize, &strategy);
         let target = relayer_target_for(&relayer_targets, index);
         let submitter = RelayerSubmitter::new(relayer_url.clone(), stats.clone(), target);
         let strategy = strategy.clone();
-        let batches = spawn_presigner(
-            strategy,
-            accounts,
-            value,
-            accounts_jitter,
-            account_offset,
-            presigned_batches,
-        );
-        tokio::spawn(submit_presigned_batches(submitter, batches));
+        tokio::spawn(submit_presigned_batches(submitter, move || {
+            spawn_presigner(
+                strategy.clone(),
+                accounts_count as usize,
+                value,
+                accounts_jitter,
+                account_offset,
+                presigned_batches,
+            )
+        }));
     }
 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -246,7 +246,7 @@ async fn run_relayer_mode(
 
 fn spawn_presigner<St>(
     strategy: St,
-    mut accounts: Vec<Wallet>,
+    accounts_count: usize,
     value: NonZeroU64,
     accounts_jitter: f64,
     account_offset: u64,
@@ -256,26 +256,16 @@ where
     St: commonware_parallel::Strategy + Send + 'static,
 {
     let (sender, receiver) = mpsc::channel(presigned_batches);
-    // Keep the synchronous producer and bounded-channel backpressure off Tokio
-    // worker threads; `sign_batch` uses the shared Rayon strategy for CPU parallelism.
+
+    // Wallet creation, signing and channel backpressure run off the async workers.
     tokio::task::spawn_blocking(move || {
+        let accounts = generate_accounts(accounts_count, &strategy);
         let mut rng = JitterRng::new(account_offset.wrapping_add(1));
         let mut nonces = vec![0; accounts.len()];
         let mut cursor = 0;
 
         loop {
             let batch_size = jittered_batch_size(accounts.len(), accounts_jitter, &mut rng);
-            // A jittered batch can visit a sender twice. Rotate all accounts
-            // together so every recipient belongs to the new ring.
-            let required = batch_size.div_ceil(accounts.len()) as u32;
-            if accounts
-                .iter()
-                .any(|account| account.fresh_slots() < required)
-            {
-                accounts = generate_accounts(accounts.len(), &strategy);
-                nonces.fill(0);
-                cursor = 0;
-            }
             let batch = sign_batch(
                 &strategy,
                 &accounts,
@@ -294,10 +284,15 @@ where
 
 async fn submit_presigned_batches(
     submitter: RelayerSubmitter,
-    mut batches: mpsc::Receiver<Vec<Tx>>,
+    presign: impl Fn() -> mpsc::Receiver<Vec<Tx>>,
 ) {
+    let mut batches = presign();
     while let Some(batch) = batches.recv().await {
-        submitter.submit(batch).await;
+        // Only a fully finalized batch advances every signing slot as expected.
+        // Dropping the receiver discards dependent payments and stops the old signer.
+        if !submitter.submit(batch).await {
+            batches = presign();
+        }
     }
 }
 
@@ -360,8 +355,8 @@ mod tests {
     use super::{
         JitterRng, jittered_batch_size, max_extra_accounts, relayer_target_for, spawn_presigner,
     };
-    use crate::accounts::generate_accounts;
     use commonware_parallel::Sequential;
+    use constantinople_primitives::{SLOT_COUNT, TRANSACTION_NAMESPACE};
     use core::num::NonZeroU64;
     use std::time::Duration;
 
@@ -443,37 +438,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presigner_keeps_one_batch_ready_without_unbounded_local_queue() {
-        let accounts = generate_accounts(3, &commonware_parallel::Sequential);
+    async fn presigner_advances_each_slot_on_the_same_ring() {
+        let mut batches = spawn_presigner(Sequential, 2, NonZeroU64::MIN, 0.0, 1, 2);
+
+        // Open each slot exactly once.
+        let mut first = Vec::new();
+        for position in 0..SLOT_COUNT {
+            let batch = batches.recv().await.unwrap();
+            assert_eq!(batch[0].value().key.position, position as u64);
+            first.push(batch);
+        }
+
+        // Every successor must spend the key its predecessor authorized.
+        for batch in first {
+            let next = batches.recv().await.unwrap();
+            assert_eq!(batch.len(), next.len());
+            for (payment, successor) in batch.iter().zip(next) {
+                let before = payment.value();
+                let after = successor.value();
+                assert_eq!(after.sender(), before.sender());
+                assert_eq!(after.nonce, before.nonce + SLOT_COUNT as u64);
+                assert_eq!(after.key.slot(), before.key.slot());
+                assert_eq!(after.key.current, before.key.next);
+                assert!(successor.verify_signature(TRANSACTION_NAMESPACE));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn presigner_fills_a_bounded_queue() {
         let value = NonZeroU64::new(1).expect("non-zero value");
         let presigned_batches = 4;
-        let mut batches =
-            spawn_presigner(Sequential, accounts, value, 0.0, 1000, presigned_batches);
+        let mut batches = spawn_presigner(Sequential, 3, value, 0.0, 1000, presigned_batches);
 
+        // Take the first batch while the producer signs the next ones.
         let first = batches.recv().await.expect("first batch should be signed");
         assert_eq!(batch_nonces(&first), vec![0, 0, 0]);
 
-        wait_for_presigned_batches(&batches, presigned_batches).await;
-        assert_eq!(batches.len(), presigned_batches);
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(batches.len(), presigned_batches);
-
-        let second = batches.recv().await.expect("second batch should be ready");
-        assert_eq!(batch_nonces(&second), vec![1, 1, 1]);
-    }
-
-    async fn wait_for_presigned_batches(
-        batches: &tokio::sync::mpsc::Receiver<Vec<super::Tx>>,
-        expected: usize,
-    ) {
-        for _ in 0..50 {
-            if batches.len() == expected {
-                return;
+        // Check the capacity directly, independent of how long signing takes.
+        assert_eq!(batches.max_capacity(), presigned_batches);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while batches.len() < presigned_batches {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        panic!("presigner did not fill the local queue");
+        })
+        .await
+        .expect("presigner did not fill the local queue");
+        assert_eq!(batches.len(), presigned_batches);
+
+        let second = batches.try_recv().expect("second batch should be ready");
+        assert_eq!(batch_nonces(&second), vec![1, 1, 1]);
     }
 
     fn batch_nonces(batch: &[super::Tx]) -> Vec<u64> {

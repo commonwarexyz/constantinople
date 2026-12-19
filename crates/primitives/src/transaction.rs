@@ -126,7 +126,7 @@ where
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
         let inner = Sealed::<Transaction<H::Digest>, H>::read(buf)?;
-        let signature = TransactionSignature::read(buf)?;
+        let signature = TransactionSignature::read_cfg(buf, &inner.key.is_reset())?;
         if !signature.matches(&inner) {
             return Err(Error::Invalid(
                 "SignedTransaction",

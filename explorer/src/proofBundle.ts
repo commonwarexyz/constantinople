@@ -31,7 +31,7 @@ const ACCOUNT_OPERATION_BYTES = 1 + 32 + ACCOUNT_VALUE_BYTES;
  * Maximum signed transaction size. Mirrors `Transaction::SIZE + TransactionSignature::MAX_SIZE` in
  * the Rust primitives crate.
  */
-const MAX_TRANSACTION_BYTES = 161 + 16 + 528 + 1 + 4 * 32;
+const MAX_TRANSACTION_BYTES = 161 + 272 + 1 + 4 * 32;
 
 // The block stream and balance reads need only the account and certificate verifier.
 let historyVerifier: Promise<QmdbProofVerifier> | undefined;

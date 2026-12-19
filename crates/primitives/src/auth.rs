@@ -16,10 +16,14 @@
 
 use crate::{AccountKey, Sealable, SignedTransaction, TRANSACTION_NAMESPACE, Transaction};
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, ReadRangeExt, Write};
+use commonware_codec::{
+    Buf, Copying, DecodeExt as _, EncodeSize, Error, FixedSize, Read, ReadExt, ReadRangeExt, Write,
+};
 use commonware_cryptography::{Hasher, Secret, blake3::Digest};
 use commonware_cryptography_blake3::Blake3;
-use commonware_cryptography_wots_c::{Label, PreparedKey, Signature, WotsCBlake3W16};
+use commonware_cryptography_wots_c::{
+    BatchItem, Label, PreparedKey, PublicKey, Signature, WotsCBlake3W256, verify_batch,
+};
 use commonware_parallel::Strategy;
 use commonware_storage::{
     merkle::{Location, Proof, mem::Mem, mmr},
@@ -38,8 +42,9 @@ pub const SLOT_COUNT: usize = 1 << MAX_HEIGHT;
 const STRIDE: u64 = SLOT_COUNT as u64;
 const MAINTENANCE: u64 = u64::MAX;
 const LAST_PAYMENT: u64 = MAINTENANCE - STRIDE - 1;
-type Key = PreparedKey<WotsCBlake3W16>;
-type OneTimeSignature = Signature<WotsCBlake3W16>;
+type Key = PreparedKey<WotsCBlake3W256>;
+type PaymentKey = PublicKey<WotsCBlake3W256>;
+type OneTimeSignature = Signature<WotsCBlake3W256>;
 
 /// Scheme byte followed by the wallet's 32-byte payment address.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -115,7 +120,9 @@ impl fmt::Display for TransactionPublicKey {
 pub struct KeyUse {
     pub generation: u64,
     pub position: u64,
+    /// The generation root for an opening or reset, otherwise the label and current public key.
     pub current: [u8; 32],
+    /// The label and successor public key for a payment, or the next generation root for a reset.
     pub next: [u8; 32],
 }
 
@@ -132,11 +139,22 @@ impl KeyUse {
         self.position == MAINTENANCE
     }
 
+    /// The successor authenticates this payment's label. Resets carry a separate label.
+    pub(crate) const fn label(&self) -> Label {
+        *self
+            .next
+            .first_chunk()
+            .expect("a payment head contains a label")
+    }
+
     pub(crate) fn valid(&self) -> bool {
         (self.position <= LAST_PAYMENT || (self.is_reset() && self.generation != u64::MAX))
             && self.current != [0; 32]
             && self.next != [0; 32]
             && self.current != self.next
+            && (self.is_reset()
+                || self.step() == 0
+                || self.current[..Label::SIZE] == self.next[..Label::SIZE])
     }
 }
 
@@ -233,7 +251,7 @@ impl Wallet {
 
         // Positions may repeat only under independently derived signing seeds.
         let seed = Blake3::hash(&[
-            b"constantinople/wallet/w16/v4",
+            b"constantinople/wallet/w256/v2",
             &[height],
             &generation.to_be_bytes(),
             &master,
@@ -271,12 +289,12 @@ impl Wallet {
         self.public_key.clone()
     }
 
-    /// Fresh slots have no dependency on any earlier payment.
+    /// Slots for which this wallet instance has never reserved a key.
     pub fn fresh_slots(&self) -> u32 {
-        self.tree
-            .leaves()
-            .as_u64()
-            .saturating_sub(self.issued.load(Ordering::Relaxed)) as u32
+        self.reserved[..self.tree.leaves().as_u64() as usize]
+            .iter()
+            .filter(|step| step.load(Ordering::Relaxed) == 0)
+            .count() as u32
     }
 
     pub const fn root(&self) -> Digest {
@@ -287,10 +305,16 @@ impl Wallet {
         if position == MAINTENANCE || position % STRIDE >= self.tree.leaves().as_u64() {
             return None;
         }
-        Some(
-            self.seed
-                .expose(|seed| commitment(seed, self.label, position).0),
-        )
+        Some(self.seed.expose(|seed| {
+            if position < STRIDE {
+                return commitment(seed, self.label, position).0;
+            }
+            let key = Key::public_key_only(seed, self.label, position);
+            let mut head = [0; 32];
+            head[..Label::SIZE].copy_from_slice(&self.label);
+            head[Label::SIZE..].copy_from_slice(&key);
+            head
+        }))
     }
 
     pub(crate) fn sign<H: Hasher>(
@@ -407,10 +431,11 @@ impl Wallet {
                 tx.seal().as_ref(),
             )
         });
+        let maintenance_label = tx.key.is_reset().then_some(self.label);
         SignedTransaction::new_unchecked(
             tx,
             TransactionSignature {
-                label: self.label,
+                maintenance_label,
                 signature,
                 siblings,
             },
@@ -421,17 +446,21 @@ impl Wallet {
 /// A WOTS+C signature and the opening required by this signing position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransactionSignature {
-    label: Label,
+    // A payment carries the label in its signed successor. A reset carries two roots.
+    maintenance_label: Option<Label>,
     signature: OneTimeSignature,
     siblings: Vec<Digest>,
 }
 
 impl TransactionSignature {
-    pub const MIN_SIZE: usize = Label::SIZE + OneTimeSignature::SIZE + 1;
+    pub const MIN_SIZE: usize = OneTimeSignature::SIZE + 1;
     pub const MAX_SIZE: usize = Self::MIN_SIZE + (MAX_HEIGHT as usize + 1) * Digest::SIZE;
 
     pub(crate) fn matches<D: commonware_cryptography::Digest>(&self, tx: &Transaction<D>) -> bool {
-        if !tx.valid_action() || !tx.key.valid() {
+        if !tx.valid_action()
+            || !tx.key.valid()
+            || self.maintenance_label.is_some() != tx.key.is_reset()
+        {
             return false;
         }
         if tx.key.is_reset() {
@@ -443,17 +472,14 @@ impl TransactionSignature {
         }
     }
 
-    fn opening(&self, key: KeyUse, public_key: &[u8]) -> Option<Digest> {
-        let head = leaf(self.label, key.position, public_key);
+    fn opening(&self, key: KeyUse, label: Label, public_key: &[u8]) -> Option<Digest> {
+        let head = leaf(label, key.position, public_key);
         if key.is_reset() {
             return Some(generation_root(
                 key.generation,
                 self.siblings.first()?,
                 &head,
             ));
-        }
-        if key.step() != 0 {
-            return Some(head);
         }
 
         // The last sibling pairs the reconstructed payment tree with its maintenance key.
@@ -475,8 +501,7 @@ impl TransactionSignature {
 }
 
 impl<H: Hasher> SignedTransaction<H> {
-    /// Verify the opening. Settlement checks it against the current generation and slot.
-    pub fn verify_signature(&self, namespace: &[u8]) -> bool {
+    fn check_signer(&self) -> bool {
         let tx = self.value();
         let sig = self.signature();
         let Some(sender) = tx.sender() else {
@@ -493,22 +518,42 @@ impl<H: Hasher> SignedTransaction<H> {
         {
             return false;
         }
+        true
+    }
+
+    /// Verify the opening. Settlement checks it against the current generation and slot.
+    pub fn verify_signature(&self, namespace: &[u8]) -> bool {
+        if !self.check_signer() {
+            return false;
+        }
+
+        // Recover the key at this signing position.
+        let tx = self.value();
+        let sig = self.signature();
+        let label = sig.maintenance_label.unwrap_or_else(|| tx.key.label());
         let Some(public_key) = sig.signature.recover_public_key(
-            sig.label,
+            label,
             tx.key.position,
             namespace,
             self.message_digest().as_ref(),
         ) else {
             return false;
         };
-        sig.opening(tx.key, &public_key)
+
+        // An advanced slot names the key directly. An opening authenticates it under the root.
+        if !tx.key.is_reset() && tx.key.step() != 0 {
+            return tx.key.current[Label::SIZE..] == *public_key;
+        }
+        sig.opening(tx.key, label, &public_key)
             .is_some_and(|root| root.0 == tx.key.current)
     }
 }
 
 impl Write for TransactionSignature {
     fn write(&self, buf: &mut impl BufMut) {
-        self.label.write(buf);
+        if let Some(label) = self.maintenance_label {
+            label.write(buf);
+        }
         self.signature.write(buf);
         self.siblings.write(buf);
     }
@@ -516,18 +561,25 @@ impl Write for TransactionSignature {
 
 impl EncodeSize for TransactionSignature {
     fn encode_size(&self) -> usize {
-        Self::MIN_SIZE + self.siblings.len() * Digest::SIZE
+        Self::MIN_SIZE
+            + self.siblings.len() * Digest::SIZE
+            + usize::from(self.maintenance_label.is_some()) * Label::SIZE
     }
 }
 
 impl Read for TransactionSignature {
-    type Cfg = ();
+    type Cfg = bool;
 
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+    fn read_cfg(buf: &mut impl Buf, reset: &bool) -> Result<Self, Error> {
+        let path = if *reset {
+            1..=1
+        } else {
+            0..=usize::from(MAX_HEIGHT) + 1
+        };
         Ok(Self {
-            label: Label::read(buf)?,
+            maintenance_label: reset.then(|| Label::read(buf)).transpose()?,
             signature: OneTimeSignature::read(buf)?,
-            siblings: Vec::<Digest>::read_range(buf, ..=usize::from(MAX_HEIGHT) + 1)?,
+            siblings: Vec::<Digest>::read_range(buf, path)?,
         })
     }
 }
@@ -538,19 +590,133 @@ pub(crate) fn verify_signatures<T: Sync, H: Hasher>(
     get: impl Fn(&T) -> Option<&SignedTransaction<H>> + Sync + Send,
     strategy: &impl Strategy,
 ) -> bool {
-    strategy.fold(
-        transactions,
-        || true,
-        |valid, tx| valid && get(tx).is_some_and(|tx| tx.verify_signature(namespace)),
-        |left, right| left && right,
+    // Openings recover a key from the signature and authenticate it against the root.
+    // For an advanced slot the signed body already names the key, so independent signatures
+    // can share a batch of hash chains.
+    let verify = |chunk: &[T]| {
+        let mut payments = Vec::with_capacity(chunk.len());
+        for item in chunk {
+            let Some(tx) = get(item) else {
+                return false;
+            };
+            let key = &tx.value().key;
+            if key.is_reset() || key.step() == 0 {
+                if !tx.verify_signature(namespace) {
+                    return false;
+                }
+                continue;
+            }
+            if !tx.check_signer() {
+                return false;
+            }
+            let public_key = PaymentKey::decode(Copying(&key.current[Label::SIZE..]))
+                .expect("a slot holds one fixed-size public key");
+            payments.push((tx, public_key));
+        }
+
+        // Verify the remaining signatures with their own counters, labels and sealed messages.
+        let items: Vec<_> = payments
+            .iter()
+            .map(|(tx, public_key)| {
+                let key = &tx.value().key;
+                BatchItem {
+                    public_key,
+                    label: key.label(),
+                    counter: key.position,
+                    namespace,
+                    message: tx.message_digest().as_ref(),
+                    signature: &tx.signature().signature,
+                }
+            })
+            .collect();
+        verify_batch(&items).into_iter().all(|valid| valid)
+    };
+
+    // Limit temporary chain storage even when the whole input runs on one worker.
+    strategy.run_batches(
+        transactions.len(),
+        commonware_utils::NZUsize!(16),
+        1,
+        |batches| {
+            batches
+                .map_collect_vec(
+                    |ranges| ranges,
+                    |range| transactions[range].chunks(128).all(verify),
+                )
+                .into_iter()
+                .all(|valid| valid)
+        },
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{DecodeExt, Encode};
+    use crate::{LazySignedTransaction, verify_transaction_batch, verify_transactions};
+    use commonware_codec::{Decode, DecodeExt, Encode};
+    use commonware_parallel::Sequential;
     use core::num::NonZeroU64;
+
+    #[test]
+    fn reset_signature_requires_one_sibling() {
+        let wallet = Wallet::new([11; 32], MAX_HEIGHT).unwrap();
+        let reset = wallet.reset().unwrap();
+        let signature = reset.signature();
+        assert_eq!(
+            TransactionSignature::decode_cfg(signature.encode(), &true).unwrap(),
+            *signature
+        );
+
+        // The maintenance key authenticates just the payment root. A full
+        // payment path beside its label would exceed the signature budget.
+        for count in [0, 2, usize::from(MAX_HEIGHT) + 1] {
+            let mut malformed = signature.clone();
+            malformed.siblings.resize(count, Digest([0; 32]));
+            assert!(TransactionSignature::decode_cfg(malformed.encode(), &true).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_batches_authenticate_every_opening_and_slot() {
+        let wallet = Wallet::new([4; 32], MAX_HEIGHT).unwrap();
+        let to = AccountKey::from([8; 32]);
+        let mut payments: Vec<_> = (0..130)
+            .map(|i| wallet.sign_reserved(i, to, NonZeroU64::MIN, i).unwrap())
+            .collect();
+        payments.push(wallet.reset().unwrap());
+
+        // The same batch passes admission and block verification across a chunk boundary.
+        let verify = |batch: &[SignedTransaction<Blake3>], valid| {
+            let lazy: Vec<_> = batch
+                .iter()
+                .map(|tx| LazySignedTransaction::new(tx.clone()))
+                .collect();
+            assert_eq!(
+                verify_transactions(TRANSACTION_NAMESPACE, batch, &Sequential),
+                valid
+            );
+            assert_eq!(
+                verify_transaction_batch(TRANSACTION_NAMESPACE, &lazy, &Sequential),
+                valid
+            );
+        };
+        verify(&payments, true);
+        assert_eq!(payments[0].encode_size(), 562);
+        assert_eq!(payments[8].encode_size(), 434);
+        assert_eq!(payments[130].encode_size(), 482);
+
+        // Preserve the framing and key position while corrupting one witness at a time.
+        for i in [0, 8, 127, 128, 129, 130] {
+            let mut bytes = payments[i].encode().to_vec();
+            let last = bytes.len() - 2;
+            bytes[last] ^= 1;
+            let bad = SignedTransaction::<Blake3>::decode(bytes).unwrap();
+            assert!(!bad.verify_signature(TRANSACTION_NAMESPACE));
+            let good = std::mem::replace(&mut payments[i], bad);
+            verify(&payments, false);
+            payments[i] = good;
+        }
+    }
 
     #[test]
     fn independent_reservations_and_deterministic_reset() {
@@ -563,9 +729,11 @@ mod tests {
         // One slot can advance without waiting for any sibling.
         let first = pay(7).unwrap();
         let next = pay(15).unwrap();
+        assert_eq!(wallet.fresh_slots(), 7);
         assert_eq!(first.value().key.next, next.value().key.current);
         assert_eq!(first.encode_size() - next.encode_size(), 4 * Digest::SIZE);
         assert!(pay(0).is_some());
+        assert_eq!(wallet.fresh_slots(), 6);
         for position in [0, 7, 15, LAST_PAYMENT + 1, u64::MAX] {
             assert!(pay(position).is_none());
         }
@@ -600,18 +768,24 @@ mod tests {
                 payment
             );
 
-            // Mutate the address, amount, nonce, position, both heads, label and signature.
+            // Both heads are signed. The successor starts with the generation label.
             let body = Transaction::<Digest>::SIZE;
+            let next = body - Digest::SIZE;
+            let current = next - Digest::SIZE;
             for byte in [
                 1,
+                33,
                 65,
                 73,
                 88,
                 89,
+                current,
+                current + Label::SIZE,
+                next,
                 body - 1,
                 body,
-                body + Label::SIZE,
-                body + Label::SIZE + 1,
+                body + OneTimeSignature::SIZE - 1,
+                body + OneTimeSignature::SIZE,
                 encoded.len() - 1,
             ] {
                 let mut changed = encoded.to_vec();

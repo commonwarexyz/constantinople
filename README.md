@@ -44,6 +44,14 @@ one slot's WOTS+C key. The maintenance key can reset all eight slots without
 moving funds. The [wallet guide](explorer/README.md#wallet-access-and-recovery)
 covers passkey sign-in and offline recovery.
 
+Wallet payments and consensus votes use WOTS+C W256. Peer streams use
+W256Balanced. See [wallet authorization](crates/primitives/README.md#wallet-authorization)
+for the signed fields and sizes.
+
+Start a new network with fresh keys, empty storage directories and new wallets.
+The W256 key derivation, signed messages, account layout and state journal page
+size are incompatible with the W16 demo. Keep its data separate.
+
 ## Packages
 
 | Package                                               | Description                                                       |
@@ -76,7 +84,7 @@ service details.
 
 See [`deploy/README.md`](./bin/deploy/README.md).
 
-See [`PERFORMANCE.md`](./PERFORMANCE.md) for measurements of the earlier transaction format.
+See [`PERFORMANCE.md`](./PERFORMANCE.md) for the 50-validator US benchmark and earlier results.
 
 ## Contributing
 

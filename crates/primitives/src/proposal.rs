@@ -138,7 +138,15 @@ mod tests {
         assert_eq!(maximum_size.encode_size(), 2);
 
         for pattern in [&transactions[..1], &transactions[1..], &transactions[..]] {
-            for block_budget in [512, 8192, 19232, 19381, MAXIMUM_BLOCK_SIZE] {
+            for block_budget in [
+                512,
+                8192,
+                19232,
+                19381,
+                8_000_000,
+                8 << 20,
+                MAXIMUM_BLOCK_SIZE,
+            ] {
                 let budget = max_transaction_bytes(block_budget).unwrap();
                 let mut filled = 0;
                 let mut body = Vec::new();

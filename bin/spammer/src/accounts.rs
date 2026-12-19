@@ -1,4 +1,4 @@
-//! Each submitter starts a fresh ring before a batch would depend on an earlier payment.
+//! Each submitter keeps its own ring while every payment in it finalizes.
 
 use commonware_parallel::Strategy;
 use constantinople_primitives::Wallet;

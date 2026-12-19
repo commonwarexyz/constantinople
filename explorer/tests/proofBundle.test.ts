@@ -8,7 +8,7 @@ import { blake3, verify_finalization } from '../src/gen/account_wasm/constantino
 import { EpochVerifier } from '../src/epochs.ts';
 import { initWalletWasm } from './wasm.ts';
 import { fromHex, toArrayBuffer, toHex } from '../src/codec.ts';
-import { DEFAULT_ACCOUNT_BALANCE, authenticatedHeader } from '../src/qmdb.ts';
+import { ACCOUNT_VALUE_BYTES, DEFAULT_ACCOUNT_BALANCE, authenticatedHeader } from '../src/qmdb.ts';
 import {
     loadAccountBundle, loadBlockBundle, loadTransactionBundle,
     verifyAccountBundle, verifyBlockBundle, verifyTransactionBundle, verifyTransactionEvidence, proofBundleInput,
@@ -135,7 +135,7 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
         { ...empty(), headers: Array(4097).fill('00') },
         { ...empty(), headers: ['00'.repeat(513)] },
         { ...empty(), transactions: Array(51).fill(rows[0]) },
-        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(835) }] },
+        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(563) }] },
         { ...empty(), transactions: [{ ...rows[0], location: 1 }] },
         ...['-1', '01', '18446744073709551616'].flatMap((value) => [
             { ...empty(), transactions: [{ ...rows[0], senderIndex: value }] },
@@ -149,28 +149,29 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
 });
 
 test('typed proof inputs enforce bounds before certificate verification', () => {
+    const operationBytes = 1 + 32 + ACCOUNT_VALUE_BYTES;
     const mutations: Array<(bundle: ProofBundle) => void> = [
         (bundle) => { bundle.certificate = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.headers = Array.from({ length: 4097 }, () => new Uint8Array(1)); },
         (bundle) => { bundle.headers = [new Uint8Array(513)]; },
         (bundle) => { bundle.sequenceNumber = 1n << 64n; },
         (bundle) => { bundle.transactions = Array(51).fill(bundle.transactions[0]); },
-        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(835); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(563); },
         (bundle) => { bundle.transactions[0]!.body = new Uint8Array(); },
         (bundle) => { bundle.transactions[0]!.index = 0x100000000; },
         (bundle) => { bundle.transactions[0]!.location = -1n; },
         (bundle) => { bundle.transactions[0]!.senderIndex = -1n; },
         (bundle) => { bundle.transactions[0]!.recipientIndex = 1n << 64n; },
         (bundle) => { bundle.account!.writeHeight = -1n; },
-        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(66); },
-        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(64); },
+        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(operationBytes + 1); },
+        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(operationBytes - 1); },
         (bundle) => { bundle.account!.proof = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.transactionsProof = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.nextCursor = { case: 'activityCursor', value: new Uint8Array(25) }; },
     ];
     for (const mutate of mutations) {
         const bundle = rpcBundle({
-            ...empty(), account: { location: '1', proof: '00', writeHeight: '1', encodedOperation: '00'.repeat(425) },
+            ...empty(), account: { location: '1', proof: '00', writeHeight: '1', encodedOperation: '00'.repeat(operationBytes) },
             transactions: [{ location: '1', body: '00', height: '1', index: 0, senderIndex: '0', recipientIndex: '0' }],
         });
         mutate(bundle);
@@ -660,7 +661,7 @@ nativeTest('a first-use slot opening verifies alone and in its block', async () 
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     const wire = fixture.walletBundle;
-    assert.equal(wire.transactions[0]!.body.length / 2, 802);
+    assert.equal(wire.transactions[0]!.body.length / 2, 530);
     const proof = await verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, wire);
     assert.equal(proof.height, 4n);
     const block = await verifyBlockBundle({ ...opts, height: 4n }, fixture.walletBlock);
@@ -671,7 +672,7 @@ nativeTest('a first-use slot opening verifies alone and in its block', async () 
 
     // The largest initial opening has three payment siblings and the maintenance commitment.
     const malformed = structuredClone(wire);
-    malformed.transactions[0]!.body = '00'.repeat(835);
+    malformed.transactions[0]!.body = '00'.repeat(563);
     await assert.rejects(verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, malformed), /oversized signed transaction/);
 });
 

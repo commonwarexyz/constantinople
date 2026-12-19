@@ -63,7 +63,7 @@ use constantinople_primitives::{
 use futures::future::try_join_all;
 use rand::CryptoRng;
 use std::{
-    num::{NonZero, NonZeroU16},
+    num::NonZero,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -75,8 +75,9 @@ const FREEZER_VALUE_COMPRESSION: Option<u8> = None;
 const REPLAY_BUFFER: NonZero<usize> = NZUsize!(8 * 1024 * 1024);
 const WRITE_BUFFER: NonZero<usize> = NZUsize!(1024 * 1024);
 
-/// Each physical page (the logical page and its CRC record) fills exactly one blob page.
-const PAGE_CACHE_PAGE_SIZE: NonZeroU16 = paged::page_size(BLOB_PAGE_SIZE);
+// State writes span many consecutive accounts. A larger page amortizes checksum
+// and cache updates. The page size is part of the journal's on-disk format.
+const STATE_PAGE_SIZE: u32 = 32 * 1024;
 
 const ITEMS_PER_BLOB: NonZero<u64> = NZU64!(1_048_576 * 25);
 const MAX_REPAIR: NonZero<usize> = NZUsize!(200);
@@ -171,11 +172,7 @@ where
     pub transaction_namespace: &'static [u8],
     pub block_codec: BlockCfg,
     pub prunable_items_per_section: NonZero<u64>,
-    /// Capacity in bytes of the state QMDB page cache.
-    ///
-    /// Must hold the state journal's working set: 512 MiB thrashed once the
-    /// live account set passed ~2M (build/verify doubled on ~200k journal
-    /// cache misses/s/node).
+    /// Capacity in bytes of the state QMDB page cache. Size it for the active accounts.
     pub state_page_cache_bytes: usize,
     /// Capacity in bytes of the page cache shared by everything outside state:
     /// the finalized block, finalization, and marshal archives, the transaction
@@ -322,8 +319,9 @@ where
     /// Initializes the full engine stack.
     #[boxed]
     pub async fn new(context: E, config: Config<C, M, B, V, St, I, H, O>) -> Self {
-        let state_page_cache = page_cache("state", config.state_page_cache_bytes);
-        let history_page_cache = page_cache("history", config.history_page_cache_bytes);
+        let state_page_cache = page_cache("state", config.state_page_cache_bytes, STATE_PAGE_SIZE);
+        let history_page_cache =
+            page_cache("history", config.history_page_cache_bytes, BLOB_PAGE_SIZE);
         let epocher = FixedEpocher::new(NZU64!(EPOCH_LENGTH));
         let provider = config.schedule;
 
@@ -719,13 +717,11 @@ where
     }
 }
 
-// Each cache allocates its full capacity up front, so the budgets partition
-// memory. A cache holds the budget divided by the blob page size, because each
-// cached page occupies one blob page.
-fn page_cache(name: &'static str, bytes: usize) -> CacheRef {
+// The byte budget covers whole pages, including their checksum records.
+fn page_cache(name: &'static str, bytes: usize, page_bytes: u32) -> CacheRef {
     CacheRef::new(
-        PAGE_CACHE_PAGE_SIZE,
-        NonZero::new(bytes / BLOB_PAGE_SIZE as usize)
+        paged::page_size(page_bytes),
+        NonZero::new(bytes / page_bytes as usize)
             .unwrap_or_else(|| panic!("{name} page cache must hold at least one page")),
     )
 }

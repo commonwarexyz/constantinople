@@ -43,12 +43,18 @@ pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>
 
 /// Synthetic consecutive slot commitments for settlement without a signature check.
 pub const fn key_use(position: u64) -> crate::KeyUse {
+    // Keep one label as the slot advances to distinct public keys.
+    const fn head(step: u64) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[31] = (step % 255 + 1) as u8;
+        bytes
+    }
     let step = position / crate::SLOT_COUNT as u64;
     crate::KeyUse {
         generation: 0,
         position,
-        current: [(step % 255 + 1) as u8; 32],
-        next: [((step + 1) % 255 + 1) as u8; 32],
+        current: head(step),
+        next: head(step + 1),
     }
 }
 

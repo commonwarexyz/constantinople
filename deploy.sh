@@ -18,7 +18,7 @@ usage() {
     echo "  --bandwidth-weighting <default|vpc-1|ebs-1>" >&2
     echo "                                          default vpc-1 on validators, relayer, and spammer" >&2
     echo "  --max-propose-bytes <bytes>             default 16777216 rotating, 8388608 stable" >&2
-    echo "  --spammer-accounts <count>              default derived from the block cap, 2200 at 16 MiB" >&2
+    echo "  --spammer-accounts <count>              default derived from the block cap, 3300 at 16 MiB" >&2
     echo "  --spammer-submitters <count>            default 500 rotating, 200 stable" >&2
     echo "  --max-pool-bytes <bytes>                default deploy CLI value rotating, 536870912 stable" >&2
     echo "  --storage-size <gib>                    default 300" >&2
@@ -175,9 +175,9 @@ prepare_deployment() {
     fi
 
     # Reserve 512 bytes for the header, proof and count. Each fresh slot
-    # uses 834 bytes. Three more cover the mempool's framing allowance,
+    # uses 562 bytes. Three more cover the mempool's framing allowance,
     # which budgets two bytes per minimum-size transaction.
-    local block_transfers=$(((max_propose_bytes - 512) / 837))
+    local block_transfers=$(((max_propose_bytes - 512) / 565))
     local default_accounts=$((block_transfers / 8 * 10 / 11))
     if ((default_accounts >= 100)); then
         default_accounts=$((default_accounts / 100 * 100))

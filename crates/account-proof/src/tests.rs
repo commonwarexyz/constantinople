@@ -116,7 +116,7 @@ fn inclusion_rejects_wrong_context_and_malformed_encodings() {
         let mut lookup = inclusion(&db, key(10)).await;
         let verified = lookup.verify().unwrap();
         assert_eq!((verified.key, verified.account), (key(10), account(7)));
-        assert_eq!(lookup.operation.len(), 425);
+        assert_eq!(lookup.operation.len(), 313);
         for end in 0..lookup.proof.len() {
             assert!(lookup.verify_bytes(&lookup.proof[..end]).is_err());
         }

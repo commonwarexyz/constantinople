@@ -1164,7 +1164,7 @@ fn assert_lookup_context_rejected(bundle: &Value, key: AccountKey, block: &Fixtu
     let account = &bundle["account"];
     let proof = hex_bytes_dynamic(account["proof"].as_str().unwrap());
     let operation = hex_bytes_dynamic(account["encodedOperation"].as_str().unwrap());
-    assert_eq!(operation.len(), 425);
+    assert_eq!(operation.len(), 313);
     let root = block.block.header.state_root.as_ref();
     let tip = block.block.header.state_range.end() - 1;
     let check = |bytes: &[u8], root: &[u8], key: &[u8], tip, operation: &[u8]| {
