@@ -302,11 +302,9 @@ impl Chain {
             parent_transaction_start = transaction_end;
             let body = (0..count)
                 .map(|_| {
-                    let transaction =
-                        Transaction::<Digest>::new(sender.clone(), sender.clone(), NonZeroU64::MIN)
-                            .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
-                            .unwrap();
-                    transaction
+                    Transaction::<Digest>::new(sender.clone(), sender.clone(), NonZeroU64::MIN)
+                        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+                        .unwrap()
                 })
                 .collect::<Vec<_>>();
             let mut operations = body
