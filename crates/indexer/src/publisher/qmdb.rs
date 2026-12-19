@@ -1871,12 +1871,13 @@ mod tests {
                 )
             };
 
-            let mut first = publisher.enqueue_queued_finalized(upload(1)).await.unwrap();
+            let [first, second, canceled] = [1, 2, 3].map(upload);
+            let mut first = publisher.enqueue_queued_finalized(first).await.unwrap();
             store.wait_for_ingests(2).await;
             first.persisted().await.unwrap();
-            let second = publisher.enqueue_queued_finalized(upload(2)).await.unwrap();
+            let second = publisher.enqueue_queued_finalized(second).await.unwrap();
             {
-                let mut enqueue = pin!(publisher.enqueue_queued_finalized(upload(3)));
+                let mut enqueue = pin!(publisher.enqueue_queued_finalized(canceled));
                 assert!(futures::poll!(enqueue.as_mut()).is_pending());
             }
 
@@ -2076,13 +2077,14 @@ mod tests {
                 upload
             };
 
-            let mut first = publisher.enqueue_queued_finalized(upload(1)).await.unwrap();
+            let [first, second, third, fourth] = [1, 2, 3, 4].map(upload);
+            let mut first = publisher.enqueue_queued_finalized(first).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), store.wait_for_ingests(2))
                 .await
                 .expect("first publication reaches Store");
             first.persisted().await.unwrap();
-            let mut second = publisher.enqueue_queued_finalized(upload(2)).await.unwrap();
-            let mut third = publisher.enqueue_queued_finalized(upload(3)).await.unwrap();
+            let mut second = publisher.enqueue_queued_finalized(second).await.unwrap();
+            let mut third = publisher.enqueue_queued_finalized(third).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 second.persisted().await.unwrap();
                 third.persisted().await.unwrap();
@@ -2104,7 +2106,7 @@ mod tests {
                 assert!(target(&targets, height).await.is_none());
             }
 
-            let mut fourth = publisher.enqueue_queued_finalized(upload(4)).await.unwrap();
+            let mut fourth = publisher.enqueue_queued_finalized(fourth).await.unwrap();
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(25), fourth.persisted())
                     .await
@@ -2227,6 +2229,7 @@ mod tests {
                             queued_range(&transaction_operations, height, height + 1),
                         )
                     };
+                    let [first, second, third] = [1, 2, 3].map(upload);
                     let root =
                         |height| info_span!(parent: None, "indexer.block", height, origin = "test");
                     let first_root = root(1);
@@ -2236,7 +2239,7 @@ mod tests {
                     let third_root_id = third_root.id().unwrap().into_u64();
 
                     let mut first = publisher
-                        .enqueue_queued_finalized(upload(1))
+                        .enqueue_queued_finalized(first)
                         .instrument(first_root.clone())
                         .await
                         .unwrap();
@@ -2246,12 +2249,12 @@ mod tests {
                     first.persisted().await.unwrap();
 
                     let mut second = publisher
-                        .enqueue_queued_finalized(upload(2))
+                        .enqueue_queued_finalized(second)
                         .instrument(second_root.clone())
                         .await
                         .unwrap();
                     let mut third = publisher
-                        .enqueue_queued_finalized(upload(3))
+                        .enqueue_queued_finalized(third)
                         .instrument(third_root.clone())
                         .await
                         .unwrap();
@@ -2624,9 +2627,10 @@ mod tests {
             assert!(publisher.has_durable_range.load(Ordering::Relaxed));
             first.published().await.unwrap();
 
-            let second = publisher.enqueue_queued_finalized(upload(2)).await.unwrap();
+            let [second, third] = [2, 3].map(upload);
+            let second = publisher.enqueue_queued_finalized(second).await.unwrap();
             store.wait_for_ingests(3).await;
-            let mut third = publisher.enqueue_queued_finalized(upload(3)).await.unwrap();
+            let mut third = publisher.enqueue_queued_finalized(third).await.unwrap();
             third.persisted().await.unwrap();
             assert!(target(&targets, 2).await.is_none());
             assert!(target(&targets, 3).await.is_none());
@@ -3600,6 +3604,8 @@ mod tests {
         }
     }
 
+    /// Sign before holding a Store request. The gate holds only one attempt,
+    /// so a timeout during signing would let a retry through.
     fn queued_upload(
         height: u64,
         state: StateFixture,
