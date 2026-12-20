@@ -241,12 +241,14 @@ impl<E: Context> Voter<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Copying, Decode, DecodeExt as _, EncodeSize as _, RangeCfg};
     use commonware_cryptography::Signer as _;
     use commonware_cryptography_blake3::Blake3;
+    use commonware_p2p::{CheckedSender, LimitedSender, Recipients};
     use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
     use commonware_runtime::{
-        Runner as _, Supervisor as _, deterministic,
+        IoBuf, IoBufs, Runner as _, Supervisor as _, deterministic,
         mocks::{DelayedSyncContext, PendingSyncs},
     };
     use commonware_utils::test_rng;
@@ -257,12 +259,45 @@ mod tests {
     };
     use constantinople_primitives::{
         AccountKey, Sealable as _, SignedTransaction, Transaction, TransactionPublicKey,
+        epoch::Identity,
     };
     use futures::FutureExt as _;
     use std::{num::NonZeroU64, pin::pin, sync::OnceLock};
 
     const PROPOSER: Participant = Participant::new(7);
     const VOTER: Participant = Participant::new(13);
+
+    // Record the actual network sends, with no automatic delivery or acknowledgements.
+    type Packet = (Vec<Identity>, IoBuf);
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<commonware_utils::sync::Mutex<Vec<Packet>>>);
+
+    impl LimitedSender for Capture {
+        type Name = Identity;
+        type Checked<'a> = Dispatch;
+        fn check(&mut self, to: Recipients<Identity>) -> Result<Dispatch, std::time::SystemTime> {
+            let names = match to {
+                Recipients::One(peer) => vec![peer],
+                Recipients::Some(peers) => peers,
+                _ => panic!("unexpected broadcast"),
+            };
+            Ok(Dispatch(self.clone(), names))
+        }
+    }
+
+    struct Dispatch(Capture, Vec<Identity>);
+
+    impl CheckedSender for Dispatch {
+        type Name = Identity;
+        fn recipients(&self) -> Vec<Identity> {
+            self.1.clone()
+        }
+        fn send(self, bytes: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
+            self.0.0.lock().push((self.1, bytes.into().coalesce()));
+            Unreliable::new(Feedback::Ok)
+        }
+    }
 
     struct Fixture {
         committee: Arc<Committee>,
@@ -463,15 +498,14 @@ mod tests {
 
     #[test]
     fn collector_replaces_a_misbound_vote_and_charges_the_exact_certificate() {
-        use crate::mac::{Columns, Inbox, Pending, Proposer, QUORUM};
-        use commonware_p2p::utils::mocks::inert_channel;
+        use crate::mac::{Broadcast, Columns, Inbox, Pending, Proposer, QUORUM, RETRY, dispersal};
         use commonware_runtime::{
             telemetry::metrics::{MetricsExt as _, histogram::Buckets},
             tokio as runtime,
         };
-        use commonware_utils::ordered::Set;
+        use commonware_utils::ordered::{Quorum as _, Set};
         use constantinople_auth::approval::Vote;
-        use constantinople_primitives::{LazySignedTransaction, approval, epoch::Identity};
+        use constantinople_primitives::{LazySignedTransaction, approval};
         use futures::poll;
 
         let f = fixture();
@@ -501,7 +535,9 @@ mod tests {
         let identities = (0..VALIDATORS)
             .map(|i| Identity::decode(Copying(&[i as u8; 32])).unwrap())
             .collect::<Vec<_>>();
-        let (sender, _) = inert_channel(&identities);
+        let direct =
+            Broadcast::prepare(upload.clone(), PROPOSER, &f.committee, &Sequential).unwrap();
+        let sender = Capture::default();
         runtime::Runner::default().start(|ctx| async move {
             let exact = tx.encode_size() + approval::MIN_RESERVATION;
             let mut proposer = Proposer {
@@ -522,16 +558,50 @@ mod tests {
                 quorum_duration: ctx.histogram("duration", "Approval time", Buckets::NETWORK),
                 resends: ctx.counter("resends", "Retries"),
                 timeouts: ctx.counter("timeouts", "Timeouts"),
-                column_rejections: ctx.counter("rejections", "Send rejections"),
+                transport: crate::mac::dispersal::Metrics::new(&ctx),
             };
             for budget in [exact - 1, exact] {
                 proposer.transaction_budget = budget;
                 let mut collect = pin!(proposer.authorize(upload.clone()));
                 assert!(poll!(&mut collect).is_pending());
+                let initial = std::mem::take(&mut *proposer.sender.0.lock());
+                assert_eq!(initial.len(), VALIDATORS);
+                assert_eq!(initial[0].0.len(), 7);
+                assert_eq!(initial[0].1.as_ref()[0], dispersal::BODY);
+                assert_eq!(initial[0].1.as_ref()[1], PROPOSER.get() as u8);
+                assert_eq!(&initial[0].1.as_ref()[2..], &direct.common.as_ref()[1..]);
+                for (to, msg) in &initial[1..] {
+                    let [peer] = to.as_slice() else {
+                        panic!("column was shared")
+                    };
+                    let ordinal = proposer.peers.index(peer).unwrap();
+                    assert_ne!(ordinal, PROPOSER);
+                    assert_eq!(msg.as_ref()[0], dispersal::FIELD);
+                    assert_eq!(
+                        &msg.as_ref()[33..],
+                        direct.columns[usize::from(ordinal)].as_ref()
+                    );
+                }
                 for vote in votes.iter().rev() {
                     proposer.pending.deliver(vote.signer, &id, vote.clone());
                 }
                 assert!(poll!(&mut collect).is_pending(), "only 40 votes verify");
+                if budget == exact {
+                    // Withhold the last needed report. A missing intermediary
+                    // must not be needed to reconstruct the retry.
+                    tokio::time::sleep(RETRY).await;
+                    assert!(poll!(&mut collect).is_pending());
+                    let retries = std::mem::take(&mut *proposer.sender.0.lock());
+                    assert_eq!(retries.len(), VALIDATORS - QUORUM);
+                    for (to, wire) in retries {
+                        let [peer] = to.as_slice() else {
+                            panic!("retry was shared")
+                        };
+                        let i = usize::from(proposer.peers.index(peer).unwrap());
+                        assert!(i >= QUORUM);
+                        assert_eq!(wire.as_ref(), direct.message(i).coalesce().as_ref());
+                    }
+                }
                 proposer
                     .pending
                     .deliver(replacement.signer, &id, replacement.clone());

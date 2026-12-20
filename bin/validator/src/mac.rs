@@ -5,6 +5,7 @@
 //! authenticates the requester by the peer channel, never by a claimed ordinal.
 //! A quorum's reports travel with the selected transactions in the proposal.
 
+mod dispersal;
 mod voter;
 
 use crate::run::CriticalTask;
@@ -325,7 +326,7 @@ struct Proposer<S, St> {
     quorum_duration: Histogram,
     resends: Counter,
     timeouts: Counter,
-    column_rejections: Counter,
+    transport: dispersal::Metrics,
 }
 
 impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
@@ -353,6 +354,13 @@ impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
         let mut received = 0u64;
         let started = Instant::now();
         let deadline = started + WAIT;
+        let field_prefix = dispersal::distribute(
+            me,
+            batch.common.slice(1..),
+            &self.peers,
+            &mut sender,
+            &self.transport,
+        );
         let mut first = true;
         while Instant::now() < deadline {
             for (index, peer) in self.peers.iter().enumerate() {
@@ -362,17 +370,19 @@ impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
                 if !first {
                     self.resends.inc();
                 }
-                let wire = batch.message(index);
                 if index == usize::from(me) {
                     // Apply exactly the same decoder and first-score rule locally.
-                    let mut bytes = wire.coalesce();
+                    let mut bytes = batch.message(index).coalesce();
                     bytes.advance(1);
                     self.inbox.submit(me, bytes);
-                } else if sender
-                    .send(Recipients::One(peer.clone()), wire, false)
-                    .is_empty()
-                {
-                    self.column_rejections.inc();
+                } else {
+                    let wire = if first {
+                        [field_prefix.clone(), batch.columns[index].clone()].into()
+                    } else {
+                        batch.message(index)
+                    };
+                    self.transport
+                        .send(&mut sender, Recipients::One(peer.clone()), wire, false);
                 }
             }
             first = false;
@@ -431,7 +441,11 @@ async fn receive(
     peers: Set<Identity>,
     pending: Pending,
     inbox: Arc<Inbox>,
+    me: Participant,
+    mut sender: impl Sender<Name = Identity>,
+    transport: dispersal::Metrics,
 ) {
+    let mut parts = dispersal::Parts::default();
     while let Ok((peer, mut bytes)) = receiver.recv().await {
         let Some(peer) = peers.index(&peer) else {
             continue;
@@ -443,6 +457,14 @@ async fn receive(
                 // voter data per position, plus two bounded length prefixes.
                 if bytes.remaining() <= MAX_BATCH * (Transaction::MIN_SIZE + 12) + 10 {
                     inbox.submit(peer, bytes);
+                }
+            }
+            Ok(kind @ (dispersal::BODY | dispersal::FIELD)) => {
+                if let Some(joined) = parts.receive(me, peer, kind, bytes, &transport) {
+                    inbox.submit(
+                        joined.proposer,
+                        joined.deliver(me, &peers, &mut sender, &transport),
+                    );
                 }
             }
             Ok(RESPONSE) => {
@@ -607,6 +629,7 @@ where
         ),
     });
     let pending = Pending::default();
+    let transport = dispersal::Metrics::new(&context);
     let collector = Arc::new(Proposer {
         me,
         peers: peers.clone(),
@@ -617,10 +640,7 @@ where
         strategy: strategy.clone(),
         limit: Semaphore::new(MAX_IN_FLIGHT),
         transaction_budget,
-        column_rejections: context.counter(
-            "column_send_rejected",
-            "MAC columns refused by the network sender",
-        ),
+        transport: transport.clone(),
         quorum_duration: context.histogram(
             "quorum_duration",
             "Seconds from column dispatch to 41 valid reports",
@@ -660,10 +680,18 @@ where
         me,
         peers: peers.clone(),
         pending: pending.clone(),
-        sender,
+        sender: sender.clone(),
     };
     // Peer dispatch must stay responsive while a voter is scoring or syncing.
-    let reader = tokio::spawn(receive(receiver, peers, pending, inbox.clone()));
+    let reader = tokio::spawn(receive(
+        receiver,
+        peers,
+        pending,
+        inbox.clone(),
+        me,
+        sender,
+        transport,
+    ));
     let writer = tokio::spawn(responder.run(inbox));
     let task = Box::pin(async move {
         tokio::select! {
