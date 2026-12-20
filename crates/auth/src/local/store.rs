@@ -90,10 +90,21 @@ impl Read for Decision {
     }
 }
 
+// Bound the size of each individual table growth by splitting on the first
+// digest byte. Admission still processes every account in strict input order.
+const SHARDS: usize = 256;
+
+fn index<K, V>(records: u64) -> Result<Vec<HashMap<K, V>>, Error> {
+    let size = usize::try_from(records).map_err(|_| Error::SizeOverflow)?;
+    Ok((0..SHARDS)
+        .map(|_| HashMap::with_capacity(size.div_ceil(SHARDS)))
+        .collect())
+}
+
 /// Pins each accepted envelope and retires an account on its first fresh rejection.
 pub struct AdmissionLog<E: Context> {
     journal: Option<Journal<E, Decision>>,
-    accepted: HashMap<[u8; 32], blake3::Hash>,
+    accepted: Vec<HashMap<[u8; 32], blake3::Hash>>,
     retired: HashSet<PublicKey>,
 }
 
@@ -102,10 +113,10 @@ impl<E: Context> AdmissionLog<E> {
     pub async fn init(context: E, config: VerdictsConfig) -> Result<Self, Error> {
         let buffer = config.replay_buffer;
         let journal = Journal::init(context, config).await?;
-        let mut accepted = HashMap::new();
+        let mut accepted = index(journal.size())?;
         let mut retired = HashSet::new();
         replay(&journal, buffer, |decision| match decision {
-            Decision::Accepted { digest, commitment } => accepted
+            Decision::Accepted { digest, commitment } => accepted[usize::from(digest[0])]
                 .insert(digest, blake3::Hash::from_bytes(commitment))
                 .is_none(),
             Decision::Retired(user) => retired.insert(user),
@@ -152,7 +163,7 @@ impl<E: Context> AdmissionLog<E> {
         let mut grant = true;
         for check in checks {
             let commitment = blake3::Hash::from_bytes(check.commitment);
-            match self.accepted.entry(check.digest) {
+            match self.accepted[usize::from(check.digest[0])].entry(check.digest) {
                 // Exact retries survive retirement. Conflicts never retire the user.
                 Entry::Occupied(pin) => grant &= *pin.get() == commitment,
                 Entry::Vacant(_) if self.retired.contains(&check.user) => grant = false,
@@ -200,10 +211,6 @@ impl<D: Digest> Read for Score<D> {
     }
 }
 
-/// Split by the first digest byte so independent lookups, insertions and
-/// table growth can run on the same workers as the score computations.
-const SHARDS: usize = 256;
-
 /// The first score for every eligible transaction, including full scores.
 /// The digest binds the designated proposer. The index grows with the number
 /// of distinct digests and retains no tags or block data.
@@ -217,10 +224,7 @@ impl<E: Context, D: Digest> Scores<E, D> {
     pub async fn init(context: E, config: VerdictsConfig) -> Result<Self, Error> {
         let buffer = config.replay_buffer;
         let journal = Journal::init(context, config).await?;
-        let size = usize::try_from(journal.size()).map_err(|_| Error::SizeOverflow)?;
-        let mut scores: Vec<_> = (0..SHARDS)
-            .map(|_| HashMap::with_capacity(size.div_ceil(SHARDS)))
-            .collect();
+        let mut scores = index(journal.size())?;
         replay(&journal, buffer, |Score(digest, score): Score<D>| {
             scores[usize::from(digest[0])]
                 .insert(digest, score)
@@ -368,6 +372,35 @@ mod tests {
             commitment: [commitment; 32],
             passes,
         }
+    }
+
+    #[test]
+    fn admission_replays_full_digest_pins_across_all_shards() {
+        let mut cfg = config();
+        cfg.items_per_blob = NZU64!(512);
+        let ((), checkpoint) =
+            deterministic::Runner::default().start_and_recover(|ctx| async move {
+                let mut log = AdmissionLog::init(ctx.child("log"), cfg).await.unwrap();
+                let mut checks: Vec<_> =
+                    (0..=u8::MAX).rev().map(|i| check(1, i, i, true)).collect();
+                let mut same_prefix = check(1, 0, 17, true);
+                same_prefix.digest[31] = 11;
+                checks.push(same_prefix);
+                assert!(log.commit(checks).await.unwrap());
+                assert!(!log.commit(vec![check(1, 0, 19, false)]).await.unwrap());
+            });
+        deterministic::Runner::from(checkpoint).start(|ctx| async move {
+            let mut cfg = config();
+            cfg.items_per_blob = NZU64!(512);
+            let mut log = AdmissionLog::init(ctx.child("log"), cfg).await.unwrap();
+            let mut retries: Vec<_> = (0..=u8::MAX).map(|i| check(1, i, i, false)).collect();
+            let mut same_prefix = check(1, 0, 17, false);
+            same_prefix.digest[31] = 11;
+            retries.push(same_prefix);
+            assert!(log.commit(retries).await.unwrap());
+            assert_eq!(log.accepted[0].len(), 2);
+            assert!(log.accepted[1..].iter().all(|table| table.len() == 1));
+        });
     }
 
     #[test]
