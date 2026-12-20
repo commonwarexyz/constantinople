@@ -14,7 +14,9 @@ build revision out cpu="znver5" peering="default" admission="default":
     exit 1
   fi
   mkdir "$out/source"
-  git archive "$ref" | tar -x -C "$out/source"
+  # Commit timestamps can predate a cached crate from a different checkout.
+  # Use extraction times so Cargo rebuilds every local crate in a shared target.
+  git archive "$ref" | tar -xm -C "$out/source"
   patch -s -d "$out/source" -p1 --fuzz=0 < benchmarks/mac/measurement.patch
   case "$4" in
     default) ;;
