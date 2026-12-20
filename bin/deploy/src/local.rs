@@ -406,9 +406,10 @@ fn local_run_commands(
             local.explorer_indexer_port,
         ));
         commands.push(format!(
-            "VITE_INDEXER_URL=http://127.0.0.1:{} VITE_SIMPLEX_VERIFICATION_MATERIAL={} npm --prefix explorer run dev -- --port {EXPLORER_PORT} --strictPort",
+            "VITE_INDEXER_URL=http://127.0.0.1:{} VITE_SIMPLEX_VERIFICATION_MATERIAL={} VITE_SIMPLEX_CONSENSUS_DOMAIN={} npm --prefix explorer run dev -- --port {EXPLORER_PORT} --strictPort",
             local.explorer_indexer_port,
             simplex_verification_material,
+            if args.coded_macs { "coded-mac" } else { "consensus" },
         ));
     }
 
@@ -1067,9 +1068,23 @@ mod tests {
             .expect("explorer dev server command should be present");
         assert!(explorer_cmd.contains("VITE_SIMPLEX_VERIFICATION_MATERIAL=abcdef"));
         assert!(explorer_cmd.contains("VITE_INDEXER_URL=http://127.0.0.1:18092"));
-        assert_eq!(explorer_cmd.matches("VITE_").count(), 2);
+        assert!(explorer_cmd.contains("VITE_SIMPLEX_CONSENSUS_DOMAIN=consensus "));
+        assert_eq!(explorer_cmd.matches("VITE_").count(), 3);
         assert!(explorer_cmd.contains("run dev"));
         assert!(explorer_cmd.contains("-- --port 5173 --strictPort"));
+
+        args.coded_macs = true;
+        let coded = local_run_commands(
+            Path::new("/tmp/configs"),
+            &args,
+            local_args(&args),
+            &[],
+            TEST_SIMPLEX_VERIFICATION_MATERIAL,
+        )
+        .unwrap();
+        assert!(coded.iter().any(|cmd| {
+            cmd.contains("VITE_SIMPLEX_CONSENSUS_DOMAIN=coded-mac npm --prefix explorer")
+        }));
     }
 
     #[test]

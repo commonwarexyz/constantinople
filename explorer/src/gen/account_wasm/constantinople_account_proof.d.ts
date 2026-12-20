@@ -25,6 +25,11 @@ export function certificate_epoch(bytes: Uint8Array): bigint;
 export function checkpoint_epoch(bytes: Uint8Array): bigint;
 
 /**
+ * Opt-in for coded MAC deployments. Use it for every epoch of such a deployment.
+ */
+export function verify_coded_mac_finalization(checkpoint: Uint8Array, bytes: Uint8Array): any;
+
+/**
  * Authenticate one fixed account update, returning `{location, key, value}` and throwing on
  * failure.
  */
@@ -50,6 +55,7 @@ export interface InitOutput {
     readonly signingwallet_recovery_key: (a: number) => [number, number];
     readonly signingwallet_reset: (a: number) => [number, number, number, number];
     readonly signingwallet_sign: (a: number, b: bigint, c: number, d: number, e: bigint) => [number, number, number, number];
+    readonly verify_coded_mac_finalization: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly verify_current_account_lookup: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number, i: number) => [number, number, number];
     readonly verify_finalization: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly verify_transaction: (a: number, b: number) => [number, number, number];

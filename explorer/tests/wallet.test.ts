@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { toHex, verifyTransaction } from '../src/codec.ts';
 import { SLOT_COUNT } from '../src/qmdb.ts';
+import { deploymentMaterial } from '../src/deployment.ts';
 import { openWallet, recoveryCode, reservePosition, slotStatuses } from '../src/wallet.ts';
 import { Vault, type Journal } from '../src/vault.ts';
 import { initWalletWasm } from './wasm.ts';
@@ -190,4 +191,27 @@ test('a delayed tab snapshot cannot undo a reservation, signature or verified su
     receive(other);
     assert.equal(w.signingSlots()[next].status, 'reserved');
     assert.equal(w.signingSlots().filter((slot) => slot.status === 'ready').length, SLOT_COUNT - 1);
+});
+
+test('a coded MAC deployment has its own recovery codes, wallet keys and vault', async (t) => {
+    await initWalletWasm();
+    const genesis = '00'.repeat(44);
+    const coded = deploymentMaterial(genesis, 'coded-mac');
+    const vaults: string[] = [];
+    t.mock.method(Vault, 'create', async (network: string) => {
+        vaults.push(network);
+        throw new Error('vault reached');
+    });
+    const open = (network: string, code: string) => openWallet(
+        { simplexVerificationMaterial: network, indexerUrl: '' }, { kind: 'create', code }, new AbortController().signal,
+    );
+
+    // The checksum is the start of the derived key, so a code from one domain fails in the other.
+    const plain = await recoveryCode(genesis);
+    const pinned = await recoveryCode(coded);
+    await assert.rejects(open(coded, plain), /Check the recovery code and network/);
+    await assert.rejects(open(genesis, pinned), /Check the recovery code and network/);
+    await assert.rejects(open(genesis, plain), /vault reached/);
+    await assert.rejects(open(coded, pinned), /vault reached/);
+    assert.deepEqual(vaults, [genesis, coded]);
 });

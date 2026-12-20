@@ -27,6 +27,32 @@ overlapping requests from the same checkpoint. Each verifies its own target.
 A historical receipt may need handoffs from genesis when the cookie covers
 a newer epoch. Treat the application origin and checkpoint cookie as trusted.
 
+### Coded MAC deployments
+
+Validators started with `--coded-macs` vote in a separate signing domain. A
+checkpoint does not say which domain it belongs to, so a coded MAC build also
+sets `VITE_SIMPLEX_CONSENSUS_DOMAIN=coded-mac` next to its checkpoint:
+
+```sh
+VITE_SIMPLEX_VERIFICATION_MATERIAL=$SIMPLEX_VERIFICATION_MATERIAL \
+VITE_SIMPLEX_CONSENSUS_DOMAIN=coded-mac \
+npm --prefix explorer run build
+```
+
+The browser then verifies every finalization and every handoff with
+`verify_coded_mac_finalization`. It never reads the domain from the indexer
+and never retries a rejected proof in the other domain. A build without the
+setting, or with `consensus`, keeps the default verifier and the existing
+cookies, wallets and histories. Any other value stops the app at load.
+
+The domain is part of every cache key. The checkpoint cookie is named
+`constantinople-coded-mac-<genesis>`. Local transaction and account histories,
+saved receipts and the wallet vault are keyed by `coded-mac:<genesis>`.
+Coded MAC wallets derive their keys and recovery codes under their own label,
+so a recovery code works only in the domain that created it. Two separate
+vaults can then never sign with the same one-time slot. Builds for the two
+domains from the same genesis checkpoint never share client state.
+
 ## Wallet access and recovery
 
 The wallet requires a secure origin (HTTPS or localhost), strict IndexedDB
@@ -184,6 +210,7 @@ the verified transaction body and inclusion proof.
 | ------- | ------- | ----- |
 | `VITE_INDEXER_URL` | `http://127.0.0.1:8092` | The `explorer-indexer` origin for all application requests. |
 | `VITE_SIMPLEX_VERIFICATION_MATERIAL` | empty | Hex-encoded Simplex committee verification material. Required for the block feed and all proof verification. |
+| `VITE_SIMPLEX_CONSENSUS_DOMAIN` | empty | `coded-mac` for a `--coded-macs` deployment. Empty or `consensus` keeps the default domain. Any other value fails closed. |
 
 The indexer enables cross-origin requests for the local Vite development server.
 Store credentials stay on the server. The browser runs QMDB and Simplex proof

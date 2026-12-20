@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { ACCOUNT_VALUE_BYTES } from '../src/qmdb.ts';
 
-type FixtureName = 'proofBundle' | 'transactionActivityProof' | 'blockFeed';
+type FixtureName = 'proofBundle' | 'transactionActivityProof' | 'blockFeed' | 'codedMacFeed';
 type RecordValue = Record<string, unknown>;
 
 function record(value: unknown): RecordValue | undefined {
@@ -51,7 +51,8 @@ export function nativeActivityFixtureIssue(value: unknown): string | undefined {
 }
 
 export async function readFixture<T>(name: FixtureName): Promise<T> {
-    const directory = process.env.EXPLORER_FIXTURE_DIR;
+    // The indexer does not export coded MAC finalizations, so they are always checked in.
+    const directory = name === 'codedMacFeed' ? undefined : process.env.EXPLORER_FIXTURE_DIR;
     if (directory !== undefined && !isAbsolute(directory)) throw new Error('EXPLORER_FIXTURE_DIR must be an absolute path');
     const path = directory === undefined ? new URL(`../../tests/fixtures/${name}.json`, import.meta.url) : join(directory, `${name}.json`);
     let value: unknown;

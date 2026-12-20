@@ -692,3 +692,12 @@ test('an already aborted subscription opens no RPC', async (context) => {
         ...options(), signal: controller.signal,
     }).next(), { done: true, value: undefined });
 });
+
+test('a block feed verifies only in its configured domain', async () => {
+    // The default context runs first, so a cache shared across domains would accept the second.
+    await createBlockBatchVerifier(fixture.verificationMaterial).verify(frame(fixture.directBlock));
+    await assert.rejects(
+        createBlockBatchVerifier('coded-mac:' + fixture.verificationMaterial).verify(frame(fixture.directBlock)),
+        /finalization/,
+    );
+});

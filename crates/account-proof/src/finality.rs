@@ -17,7 +17,7 @@ use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Sequential;
 use constantinople_primitives::{
     Header, SealedBlock, SignedTransaction, TRANSACTION_NAMESPACE,
-    epoch::{Checkpoint, EPOCH_LENGTH, Identity, LightVerifier, is_boundary},
+    epoch::{CODED_MAC_NAMESPACE, Checkpoint, EPOCH_LENGTH, Identity, LightVerifier, is_boundary},
 };
 
 /// The commitment carries three digests and the coding parameters. Decoding
@@ -65,13 +65,44 @@ pub fn authenticated_header(bytes: &[u8], digest: &Digest) -> Option<ExecutionHe
     Some(header)
 }
 
+/// The voting domain a deployment signs in.
+///
+/// A checkpoint does not encode its domain, so the client pins it together with its trusted
+/// genesis and keeps it across every handoff. Never take it from a certificate, header or
+/// indexer response, and never retry a rejected proof in another domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Domain {
+    /// Default deployments.
+    Consensus,
+    /// Single-distribution coded MAC deployments.
+    CodedMacs,
+}
+
+impl Domain {
+    fn verifier(self, checkpoint: &Checkpoint) -> Option<LightVerifier> {
+        match self {
+            Self::Consensus => checkpoint.verifier(),
+            Self::CodedMacs => checkpoint.verifier_with_namespace(CODED_MAC_NAMESPACE),
+        }
+    }
+}
+
 /// Verify a Simplex finalization and the full certified header from Exoware.
 pub fn verify_finalization(checkpoint: Checkpoint, bytes: &[u8]) -> Option<Verified> {
+    verify_finalization_in(Domain::Consensus, checkpoint, bytes)
+}
+
+/// Verify a finalization signed in the caller's pinned `domain`.
+pub fn verify_finalization_in(
+    domain: Domain,
+    checkpoint: Checkpoint,
+    bytes: &[u8],
+) -> Option<Verified> {
     // The trusted committee size bounds signature counts and proof paths.
     if bytes.len() > 1024 * 1024 {
         return None;
     }
-    let verifier = checkpoint.verifier()?;
+    let verifier = domain.verifier(&checkpoint)?;
     let mut input = Copying(bytes);
     let proof = Certificate::read_cfg(&mut input, &(checkpoint.participants as usize)).ok()?;
     let round = proof.round();
@@ -117,3 +148,6 @@ pub fn verify_transaction(bytes: &[u8]) -> Option<SignedTransaction<Blake3>> {
     let tx = SignedTransaction::<Blake3>::decode(Copying(bytes)).ok()?;
     tx.verify_signature(TRANSACTION_NAMESPACE).then_some(tx)
 }
+
+#[cfg(test)]
+mod tests;

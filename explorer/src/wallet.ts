@@ -1,4 +1,5 @@
 import { bytesConcat, bytesEqual, encodeTransactionBatch, fromHex, toHex, verifyTransaction } from './codec.ts';
+import { parseDeployment, type Deployment } from './deployment.ts';
 import { blake3, SigningWallet } from './gen/account_wasm/constantinople_account_proof.js';
 import { submitTransactions } from './mempool.ts';
 import { loadAccountBundle, loadTransactionBundle, type VerifiedAccountBundle } from './proofBundle.ts';
@@ -45,10 +46,20 @@ const STRIDE = BigInt(SLOT_COUNT);
 const MAX_U64 = (1n << 64n) - 1n;
 const CONFLICT = 'Signing state differs from this device. Stop using other copies and recover from your code.';
 
+// Coded MAC wallets have their own keys and recovery codes, so their separate
+// vault never shares a one-time slot with a default wallet on the same genesis.
 function derive(code: string, network: string) {
-    if (!/^[0-9a-f]{88}$/.test(network)) throw new Error('Missing network checkpoint.');
-    const input = new TextEncoder().encode('constantinople/wallet/network/v2');
-    return blake3(bytesConcat(input, fromHex(network), fromHex(code)));
+    let deployment: Deployment;
+    try {
+        deployment = parseDeployment(network);
+    } catch {
+        throw new Error('Missing network checkpoint.');
+    }
+    const label = deployment.domain === 'coded-mac'
+        ? 'constantinople/wallet/network/coded-mac/v1'
+        : 'constantinople/wallet/network/v2';
+    const input = new TextEncoder().encode(label);
+    return blake3(bytesConcat(input, fromHex(deployment.genesis), fromHex(code)));
 }
 
 export async function recoveryCode(network: string) {

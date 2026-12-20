@@ -25,5 +25,15 @@ Run native tests through `just test -p constantinople-account-proof`. Web output
 The same module verifies WOTS+C finalizations, authenticated ancestor headers
 and signed transfers. The browser passes a 44-byte checkpoint containing the
 epoch number, super root and voter count. A verified boundary header returns
-the next checkpoint. The wallet export signs a reserved slot only after the
-browser has durably advanced its counter.
+the next checkpoint.
+
+A checkpoint does not name its voting domain. `verify_finalization` keeps the
+default consensus domain. A coded MAC deployment opts in with
+`finality::verify_finalization_in(Domain::CodedMacs, ..)` or the
+`verify_coded_mac_finalization` export, pinned by the client's own
+configuration next to its genesis checkpoint and used for every handoff. Each
+domain rejects the other's certificates. Do not take the domain from the
+network or retry a rejected proof in the other domain.
+
+The wallet export signs a reserved slot only after the browser has durably
+advanced its counter.

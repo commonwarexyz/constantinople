@@ -1,5 +1,8 @@
 import { bytesEqual, fromHex, toHex } from './codec.ts';
-import { certificate_epoch, checkpoint_epoch, verify_finalization } from './gen/account_wasm/constantinople_account_proof.js';
+import type { ConsensusDomain } from './deployment.ts';
+import {
+    certificate_epoch, checkpoint_epoch, verify_coded_mac_finalization, verify_finalization,
+} from './gen/account_wasm/constantinople_account_proof.js';
 import { MAX_FINALIZATION_CERTIFICATE_BYTES, type LatestProofTarget } from './qmdb.ts';
 
 type Target = Omit<LatestProofTarget, 'sequenceNumber'> & { readonly parentDigest: Uint8Array };
@@ -15,11 +18,13 @@ interface HandoffPage {
 const PAGE = 7n;
 const MAX_EPOCH = 65534n;
 
-// The configured genesis scopes the cookie to one network. Only verified
-// successors are cached. Browsers with cookies disabled start at genesis.
-function cookieName(genesis: Uint8Array): string {
+// The configured genesis and domain scope the cookie to one network. The
+// default name is unchanged. Only verified successors are cached. Browsers
+// with cookies disabled start at genesis.
+function cookieName(genesis: Uint8Array, domain: ConsensusDomain): string {
     const prefix = globalThis.location?.protocol === 'https:' ? '__Host-' : '';
-    return `${prefix}constantinople-${toHex(genesis)}`;
+    const scope = domain === 'coded-mac' ? 'coded-mac-' : '';
+    return `${prefix}constantinople-${scope}${toHex(genesis)}`;
 }
 
 function storedCheckpoint(name: string): Uint8Array | undefined {
@@ -45,11 +50,14 @@ export class EpochVerifier {
     private readonly checkpoints = new Map<bigint, Uint8Array>();
     private readonly pending = new Map<bigint, HandoffPage>();
     private readonly cookie: string;
+    private readonly verifyFinalization: typeof verify_finalization;
 
-    constructor(genesis: Uint8Array) {
+    /** The domain comes from deployment configuration and holds for every epoch. */
+    constructor(genesis: Uint8Array, domain: ConsensusDomain = 'consensus') {
         if (checkpoint_epoch(genesis) !== 0n) throw new Error('expected the genesis checkpoint');
         this.checkpoints.set(0n, genesis.slice());
-        this.cookie = cookieName(genesis);
+        this.verifyFinalization = domain === 'coded-mac' ? verify_coded_mac_finalization : verify_finalization;
+        this.cookie = cookieName(genesis, domain);
         const latest = storedCheckpoint(this.cookie);
         if (latest && bytesEqual(latest.slice(40), genesis.slice(40))) {
             this.checkpoints.set(checkpoint_epoch(latest), latest);
@@ -75,7 +83,7 @@ export class EpochVerifier {
             signal?.throwIfAborted();
             for (const proof of proofs) {
                 if (!proof.length || proof.length > MAX_FINALIZATION_CERTIFICATE_BYTES) throw new Error('invalid boundary proof size');
-                const boundary = verify_finalization(trust, proof) as Header;
+                const boundary = this.verifyFinalization(trust, proof) as Header;
                 if (!boundary.nextEpoch) throw new Error('expected a signed epoch boundary');
                 trust = boundary.nextEpoch;
                 learned.push(trust);
@@ -85,7 +93,7 @@ export class EpochVerifier {
 
         // The signed header carries the only successor we accept. No call to
         // the indexer is needed when we already hold the target's checkpoint.
-        const { nextEpoch, ...target } = verify_finalization(trust, bytes) as Header;
+        const { nextEpoch, ...target } = this.verifyFinalization(trust, bytes) as Header;
         if (nextEpoch) learned.push(nextEpoch);
         signal?.throwIfAborted();
         for (const checkpoint of learned) {

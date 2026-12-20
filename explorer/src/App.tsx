@@ -18,6 +18,7 @@ import {
     parseU64,
     toHex,
 } from './codec';
+import { deploymentMaterial } from './deployment';
 import { submittedTransactionHistoryKey } from './historyKey';
 import { AccountHistorySession, accountHistoryContextKey } from './accountHistory';
 import { readStoredHistory } from './historyStorage';
@@ -99,7 +100,11 @@ type Status =
     | { kind: 'error'; message: string };
 
 const indexerUrl = import.meta.env.VITE_INDEXER_URL ?? 'http://127.0.0.1:8092';
-const simplexVerificationMaterial = (import.meta.env.VITE_SIMPLEX_VERIFICATION_MATERIAL ?? '').trim().toLowerCase();
+// The voting domain is pinned at build time with the checkpoint. A bad value stops the app.
+const simplexVerificationMaterial = deploymentMaterial(
+    import.meta.env.VITE_SIMPLEX_VERIFICATION_MATERIAL ?? '',
+    import.meta.env.VITE_SIMPLEX_CONSENSUS_DOMAIN,
+);
 const walletNetwork = { indexerUrl, simplexVerificationMaterial };
 
 type AccountProofState =

@@ -1,6 +1,7 @@
 import { accountHistoryPage } from './accountPage.ts';
 import type { QmdbProofVerifier } from '@exowarexyz/qmdb';
 import { initAccountProofWasm, verifyCurrentAccount } from './accountProof.ts';
+import { parseDeployment } from './deployment.ts';
 import { EpochVerifier } from './epochs.ts';
 import { createExplorerClient } from './rpc.ts';
 import { forgetReceipt, readReceipt, saveReceipt } from './receipts.ts';
@@ -612,14 +613,13 @@ function parseEnvelope(raw: unknown, pageSize: number): Envelope {
 }
 
 function certificateContext(material: string, indexerUrl: string): Promise<CertificateContext> {
-    const genesis = material.trim().toLowerCase();
-    if (!/^[0-9a-f]{88}$/.test(genesis)) throw new Error('invalid Simplex verification material');
-    const key = JSON.stringify([genesis, indexerUrl.replace(/\/+$/, '')]);
+    const { genesis, domain } = parseDeployment(material.trim().toLowerCase());
+    const key = JSON.stringify([domain, genesis, indexerUrl.replace(/\/+$/, '')]);
     let pending = certificateInitializations.get(key);
 
     // Retry failed initialization and bound the number of retained contexts.
     if (!pending) {
-        pending = initAccountProofWasm().then(() => ({ verifier: new EpochVerifier(fromHex(genesis)) }));
+        pending = initAccountProofWasm().then(() => ({ verifier: new EpochVerifier(fromHex(genesis), domain) }));
         certificateInitializations.set(key, pending);
         pending.catch(() => { if (certificateInitializations.get(key) === pending) certificateInitializations.delete(key); });
         if (certificateInitializations.size > 4) certificateInitializations.delete(certificateInitializations.keys().next().value!);

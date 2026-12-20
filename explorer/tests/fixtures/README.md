@@ -59,6 +59,15 @@ fixtures. `blockFeed.json` carries certified header chains; feed tests derive
 expected block digests by independently hashing the raw headers rather than
 pinning roots that change with the history format.
 
+`codedMacFeed.json` is always read from the checked-in files, because the
+indexer export does not produce it. It holds a four-member coded MAC genesis
+checkpoint and finalizations at heights 255, 256, 511 and 512, signed in the
+namespace named by its `namespace` field. The headers are synthetic and bound
+to their signed commitments; the block bodies do not exist. Regenerate it
+with `just coded-mac-fixture explorer/tests/fixtures` whenever
+`CODED_MAC_NAMESPACE` changes. The exporter verifies every certificate against
+the expected checkpoint and checks rejection in the default domain.
+
 The native account tests run the application-specific fixed account WASM verifier;
 they reject changed request keys, another account's operation, root replay,
 malformed proofs and missing or truncated operations.

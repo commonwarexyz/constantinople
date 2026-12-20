@@ -92,7 +92,13 @@ assert_excludes --local-mac "${GENERATE_ARGS[@]}"
 assert_excludes --spammer-mode "${GENERATE_ARGS[@]}"
 assert_excludes --spammer-seed-offset "${GENERATE_ARGS[@]}"
 
+prepare_case --mac --coded-macs
+assert_contains --coded-macs "${GENERATE_ARGS[@]}"
+assert_equal coded-mac "$SIMPLEX_CONSENSUS_DOMAIN" "coded explorer domain"
+
 prepare_case --spammer-mode macs --spammer-seed-offset 74123
+assert_excludes --coded-macs "${GENERATE_ARGS[@]}"
+assert_equal consensus "$SIMPLEX_CONSENSUS_DOMAIN" "default explorer domain"
 assert_pair --spammer-mode macs "${GENERATE_ARGS[@]}"
 assert_pair --spammer-seed-offset 74123 "${GENERATE_ARGS[@]}"
 assert_excludes --indexer "${GENERATE_ARGS[@]}"

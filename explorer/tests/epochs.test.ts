@@ -3,18 +3,24 @@ import test, { type TestContext } from 'node:test';
 
 import { fromHex, toHex } from '../src/codec.ts';
 import { EpochVerifier } from '../src/epochs.ts';
-import { verify_finalization } from '../src/gen/account_wasm/constantinople_account_proof.js';
+import { verify_coded_mac_finalization, verify_finalization } from '../src/gen/account_wasm/constantinople_account_proof.js';
 import { readFixture } from './fixtureSource.ts';
 import { initWalletWasm } from './wasm.ts';
 
 let genesis: Uint8Array;
 let last0: Uint8Array, first1: Uint8Array, last1: Uint8Array, first2: Uint8Array;
+let codedGenesis: Uint8Array;
+let coded: Uint8Array[];
 
 test.before(async () => {
     await initWalletWasm();
-    const fixture = await readFixture<{ verificationMaterial: string; transitions: string[] }>('blockFeed');
+    type Feed = { verificationMaterial: string; transitions: string[] };
+    const fixture = await readFixture<Feed>('blockFeed');
     genesis = fromHex(fixture.verificationMaterial);
     [last0, first1, last1, first2] = fixture.transitions.map(fromHex);
+    const codedFixture = await readFixture<Feed>('codedMacFeed');
+    codedGenesis = fromHex(codedFixture.verificationMaterial);
+    coded = codedFixture.transitions.map(fromHex);
 });
 
 function cookies(t: TestContext) {
@@ -135,4 +141,57 @@ test('canceling the first reader leaves a shared handoff live for the second', a
     finish();
     assert.equal((await other).epoch, 1n);
     await assert.rejects(verifier.verify(first2, async () => []), /incomplete/);
+});
+
+test('a coded MAC pin follows its own handoffs under a separate cookie', async (t) => {
+    const entry = cookies(t);
+    const [codedLast0, , codedLast1, codedFirst2] = coded;
+    const target = await new EpochVerifier(codedGenesis, 'coded-mac').verify(codedFirst2, async (first, count) => {
+        assert.equal(first, 0n);
+        assert.equal(count, 2);
+        return [codedLast0, codedLast1];
+    });
+    assert.equal(target.epoch, 2n);
+    assert.equal(target.height, 512n);
+    const next = verify_coded_mac_finalization(codedGenesis, codedLast0).nextEpoch;
+    const latest = verify_coded_mac_finalization(next, codedLast1).nextEpoch;
+    assert.equal(target.superRoot, toHex(latest.slice(8, 40)));
+    const name = '__Host-constantinople-coded-mac-' + toHex(codedGenesis);
+    assert.ok(entry().startsWith(name + '=' + toHex(latest) + ';'));
+
+    // A reload in the same domain resumes from its cookie.
+    assert.deepEqual(await new EpochVerifier(codedGenesis, 'coded-mac').verify(codedFirst2, noFetch), target);
+
+    // The default domain neither reads that cookie nor accepts a coded proof.
+    let loads = 0;
+    await assert.rejects(new EpochVerifier(codedGenesis).verify(codedFirst2, async (first, count) => {
+        loads++;
+        assert.equal(first, 0n);
+        assert.equal(count, 2);
+        return [codedLast0, codedLast1];
+    }), /finalization/);
+    assert.equal(loads, 1);
+    assert.throws(() => verify_finalization(codedGenesis, codedLast0), /finalization/);
+    assert.ok(entry().startsWith(name + '='));
+});
+
+test('a coded MAC pin rejects default proofs and ignores the default cookie', async (t) => {
+    const entry = cookies(t);
+    await new EpochVerifier(genesis).verify(last0, noFetch);
+    const stored = entry();
+    assert.ok(stored.startsWith('__Host-constantinople-' + toHex(genesis) + '='));
+
+    // Without the default checkpoint it must start again at genesis.
+    let loads = 0;
+    const pinned = new EpochVerifier(genesis, 'coded-mac');
+    await assert.rejects(pinned.verify(first1, async (first, count) => {
+        loads++;
+        assert.equal(first, 0n);
+        assert.equal(count, 1);
+        return [last0];
+    }), /finalization/);
+    assert.equal(loads, 1);
+    await assert.rejects(pinned.verify(last0, noFetch), /finalization/);
+    assert.throws(() => verify_coded_mac_finalization(genesis, last0), /finalization/);
+    assert.equal(entry(), stored);
 });

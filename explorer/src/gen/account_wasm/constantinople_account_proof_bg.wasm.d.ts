@@ -13,6 +13,7 @@ export const signingwallet_public_key: (a: number) => [number, number];
 export const signingwallet_recovery_key: (a: number) => [number, number];
 export const signingwallet_reset: (a: number) => [number, number, number, number];
 export const signingwallet_sign: (a: number, b: bigint, c: number, d: number, e: bigint) => [number, number, number, number];
+export const verify_coded_mac_finalization: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const verify_current_account_lookup: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number, i: number) => [number, number, number];
 export const verify_finalization: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const verify_transaction: (a: number, b: number) => [number, number, number];

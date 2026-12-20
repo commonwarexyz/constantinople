@@ -84,6 +84,16 @@ explorer-fixtures out:
     test -s "$out/$name.json" || { echo "missing $out/$name.json" >&2; exit 1; }
   done
 
+# Export the two domain-pinned browser handoffs with real native certificates.
+coded-mac-fixture out:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p "$1"
+  out="$(cd "$1" && pwd)"
+  EXPLORER_CODED_MAC_FEED_PATH="$out/codedMacFeed.json" \
+    cargo test --locked -p constantinople-account-proof --lib export_coded_mac_feed -- --ignored
+  test -s "$out/codedMacFeed.json"
+
 # Test the native fixed-account proof verifier.
 account-proof-test *args='':
   cargo test -p constantinople-account-proof $@

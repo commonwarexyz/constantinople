@@ -289,7 +289,9 @@ The printed `mprocs` command adds three services:
   with a one-second timeout and a one-second interval.
 - Vite listens on `5173`, with `VITE_INDEXER_URL` pointing at `explorer-indexer`
   and `VITE_SIMPLEX_VERIFICATION_MATERIAL` holding the committee verification
-  material. No Store credentials or internal service URLs are sent to the browser.
+  material. The command pins `VITE_SIMPLEX_CONSENSUS_DOMAIN` to `coded-mac`
+  for `--coded-macs` and to `consensus` otherwise. No Store credentials or
+  internal service URLs are sent to the browser.
 
 The API is `constantinople.explorer.v1.ExplorerService`. Its unary methods are
 `GetAccount`, `GetBlock`, `GetTransaction`, `Search`, and `SubmitTransaction`;
@@ -638,7 +640,7 @@ binaries. Store credentials remain in the generated service configuration.
   --indexer-url https://explorer.example.com
 ```
 
-The script exports `VITE_INDEXER_URL` and
+The script exports `VITE_INDEXER_URL`, `VITE_SIMPLEX_CONSENSUS_DOMAIN` and
 `VITE_SIMPLEX_VERIFICATION_MATERIAL` to the local Vite process. With a managed
 server it resolves the `explorer-indexer` host IP and port `8092`; with
 `--indexer-url` it uses that URL verbatim. The managed Store's Intel binary is
@@ -655,9 +657,14 @@ INDEXER_IP=$(yq -r '.hosts[] | select(.name=="explorer-indexer") | .ip' "$HOSTS"
 SIMPLEX_VERIFICATION_MATERIAL=$(tr -d '[:space:]' < deploy/simplex-verification-material.hex)
 
 VITE_INDEXER_URL=http://$INDEXER_IP:8092 \
+VITE_SIMPLEX_CONSENSUS_DOMAIN=consensus \
 VITE_SIMPLEX_VERIFICATION_MATERIAL=$SIMPLEX_VERIFICATION_MATERIAL \
 npm --prefix explorer run dev
 ```
+
+For a deployment generated with `--coded-macs`, replace `consensus` with
+`coded-mac` above. Pin this value with the trusted genesis material. A
+different domain selects separate wallet keys, receipts and checkpoints.
 
 For an external explorer service, use its URL as `VITE_INDEXER_URL`. Search,
 verified account and transaction pages, block streaming, and wallet submission

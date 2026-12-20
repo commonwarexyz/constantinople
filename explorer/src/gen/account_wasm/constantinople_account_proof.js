@@ -160,6 +160,24 @@ export function checkpoint_epoch(bytes) {
 }
 
 /**
+ * Opt-in for coded MAC deployments. Use it for every epoch of such a deployment.
+ * @param {Uint8Array} checkpoint
+ * @param {Uint8Array} bytes
+ * @returns {any}
+ */
+export function verify_coded_mac_finalization(checkpoint, bytes) {
+    const ptr0 = passArray8ToWasm0(checkpoint, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.verify_coded_mac_finalization(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Authenticate one fixed account update, returning `{location, key, value}` and throwing on
  * failure.
  * @param {Uint8Array} proof

@@ -247,7 +247,9 @@ prepare_deployment() {
     if [ -n "$MAC" ]; then
         GENERATE_ARGS+=(--mac)
     fi
+    SIMPLEX_CONSENSUS_DOMAIN=consensus
     if [ -n "$CODED_MACS" ]; then
+        SIMPLEX_CONSENSUS_DOMAIN=coded-mac
         GENERATE_ARGS+=(--coded-macs)
     fi
     if [ -n "$LOCAL_MAC" ]; then
@@ -371,6 +373,7 @@ main() {
     SIMPLEX_VERIFICATION_MATERIAL=$(tr -d '[:space:]' < deploy/simplex-verification-material.hex)
 
     VITE_INDEXER_URL="$EXPLORER_INDEXER_URL" \
+    VITE_SIMPLEX_CONSENSUS_DOMAIN="$SIMPLEX_CONSENSUS_DOMAIN" \
     VITE_SIMPLEX_VERIFICATION_MATERIAL=$SIMPLEX_VERIFICATION_MATERIAL \
     npm --prefix explorer run dev
 }

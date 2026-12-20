@@ -63,9 +63,23 @@ pub fn checkpoint_epoch(bytes: &[u8]) -> Result<u64, JsValue> {
 
 #[wasm_bindgen]
 pub fn verify_finalization(checkpoint: &[u8], bytes: &[u8]) -> Result<JsValue, JsValue> {
+    finalization(finality::Domain::Consensus, checkpoint, bytes)
+}
+
+/// Opt-in for coded MAC deployments. Use it for every epoch of such a deployment.
+#[wasm_bindgen]
+pub fn verify_coded_mac_finalization(checkpoint: &[u8], bytes: &[u8]) -> Result<JsValue, JsValue> {
+    finalization(finality::Domain::CodedMacs, checkpoint, bytes)
+}
+
+fn finalization(
+    domain: finality::Domain,
+    checkpoint: &[u8],
+    bytes: &[u8],
+) -> Result<JsValue, JsValue> {
     let trust =
         Checkpoint::decode(Copying(checkpoint)).map_err(|_| invalid("invalid epoch checkpoint"))?;
-    let verified = finality::verify_finalization(trust, bytes)
+    let verified = finality::verify_finalization_in(domain, trust, bytes)
         .ok_or_else(|| invalid("invalid finalization or certified header"))?;
     let result = header_object(&verified.header)?;
     Reflect::set(
