@@ -2,10 +2,11 @@
 
 This experiment adds short tags and local admission to the WOTS+C transfer
 stack. Both modes use 50 primaries and tolerate up to nine faults. The
-client submits a homogeneous batch to one proposer. Before the batch can
-enter the pool, the proposer sends each voter the ordered transactions
-and that voter's column. The signed reports form an [`approval::Certificate`]
-with exactly 41 distinct signers in increasing roster order.
+client submits a homogeneous batch to one proposer. The signed reports
+form an [`approval::Certificate`] with exactly 41 distinct signers in
+increasing roster order. Each voter alone receives its private column.
+
+## Pre-proposal reports
 
 These reports are separate from Simplex votes. Each report uses an independent
 FN-DSA-512 key and binds the deployment, proposer, mode, original batch length,
@@ -14,15 +15,51 @@ ahead of its turn. The application checks that the elected leader matches the
 certificate, reconstructs the exact input order after filtering, and verifies
 every retained transaction against the certificate in the same block. This
 adds a round before proposal and lets a stable leader keep building blocks
-while previous ones certify. The proposer sends the transaction list to
-49 peers on top of normal coded block broadcast. Leader egress is part of
-the cost of this variant.
+while previous ones certify. Seven primaries each forward the common
+transaction list to six others. A retry sends the full request directly.
+The consensus block carries a second copy of the surviving transactions
+and a certificate for every retained batch.
+
+## Single coded distribution
+
+Generate a fresh deployment with `--coded-macs` and at least one MAC mode.
+All participants must use the same roster, report keys, enabled modes and
+voting namespace. Never move a signing tree between deployments. The
+ordinary candidate verifier rejects bare MAC payments.
+
+In this mode admission attaches private fields to the in-memory rows. The
+proposer runs ordinary transfer selection first and erasure-codes the
+resulting block once. It sends each voter only that voter's fields for
+the surviving rows. Each voter reconstructs the full proposal, checks the
+leader and local designations, and computes one report per nonempty MAC
+mode in body order. The signed subject also binds the full coding
+commitment, including the round, parent and ordered body. A voter
+multicasts its report after the local decision is durable. The block
+contains neither private fields nor these reports.
+
+The leader can send its own proposal vote immediately. A follower's
+Notarize vote requires the assigned shard and a verified quorum approving
+every MAC position. Missing data leaves the decision pending. A
+notarization contains 34 votes and at least 24 honest follower checks
+after allowing nine faulty validators and one self-proposal. Certification
+therefore needs no volatile report cache. It keeps Marshal's ordinary
+execution, parent and durable availability checks. The already-certified
+boundary re-proposal follows Marshal's own boundary test. Speculative
+work in a stable term is limited to authenticated proposals extending
+the voter's current verification window.
+
+A bad client tag can cost a proposal its view. After a nullification of
+its own pending coded proposal, a proposer switches to pre-proposal
+reports for the lifetime of its process. Peers validate either complete
+format independently of their own switch. A block with any attached
+proof requires full detached evidence for every MAC row.
 
 A finalized block authenticates the header, including the account state and
 ordered transaction history roots. As with WOTS+C, replay can trust finality
 for authorization and reconstruct the effects without consulting any voter.
-The detached proof bytes are absent from the header digest. Every candidate
-requires valid evidence before voting.
+The header digest omits detached proof bytes. Replay recomputes state and
+ordered history commitments independently of the approval format. As in
+the base stack, loss of a body before certification can cost a view.
 
 ## Short tags
 

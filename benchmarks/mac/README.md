@@ -3,16 +3,28 @@
 The control is `95feeac` on `pq-stable-leader`. Run it independently of
 the two MAC modes. All three use Simplex with WOTS+C votes and the same
 50 primary validators. Simplex needs 34 votes. The two MAC workloads also
-require 41 signed reports per batch, collected before proposal, so they
+require 41 signed reports per authorization decision, so they
 assume at most nine faulty primaries. The control tolerates 16.
 
 The [published measurements](../../PERFORMANCE.md#post-quantum-transfers-on-50-us-validators)
 used an earlier payment encoding and dependency revisions. Remeasure the
 control in the same experiment. On this revision, a steady WOTS+C payment
-occupies 412 bytes including framing. A MAC payment occupies 82 bytes plus
-its share of the approval certificate. The same proposer also sends each
-of the other 49 primaries the 81-byte message and that voter's column.
-This traffic and time spent collecting approvals belong in the comparison.
+occupies 412 bytes including framing. A MAC payment occupies 82 bytes.
+Record the transport and revision for each point.
+
+| Transport | Common payment bytes | Approval unit |
+| --- | --- | --- |
+| Direct, `19038d7` | 49 direct copies plus coded proposal | Client batch with an in-block certificate |
+| Seven forwarders, `d2eea18` | 7 direct copies, 42 forwarded, then coded proposal | Same |
+| Tuned, `878db36` | Same seven forwarders | Same, with local verification reuse and admission changes |
+| `--coded-macs` | One erasure-coded proposal | One quorum per MAC mode per block |
+
+Measure the stable leader's total outbound bytes per applied payment and
+the mean per voting validator separately. The rotating voters share both
+roles. For rotating runs use the explicit proposer transport counters to
+isolate the cost of sending requests or columns. Keep those application
+payload bytes distinct from interface totals, which include framing,
+retransmission, gossip and consensus traffic.
 
 ## Matched builds
 
@@ -42,8 +54,12 @@ processes. The patch starts their peer networks and waits before calling
 empty `benchmark.start` in every process's working directory at the same
 scheduled instant. The wait times out after 15 minutes. Use a new directory
 for each run. This keeps empty blocks from consuming the voting epoch while
-peer connections are still forming. Both builds keep their normal connection
-timers, election rules and consensus pipeline.
+peer connections are still forming. The default build preserves the network
+timers. For repeated cold starts, the optional fourth build argument
+`fast` enables `peering.patch` on barrier-controlled remote deployments.
+It sets the retry cooldown to 10 seconds and dial spacing to 250 ms. Record
+the profile on every comparison. Both timers govern connection attempts.
+Every measurement requires all 51 nodes to have all 50 peers.
 
 ## Fleet and load
 
@@ -62,6 +78,11 @@ after all nodes connect and apply blocks. Use the default signatures workload
 on the control. Select `--spammer-mode macs` or `--spammer-mode local-macs`
 on the integrated build. Provision all 50 issuers and use the generated
 roster order and URLs. Never reuse MAC keys after discarding the journals.
+To measure single distribution, pass `--coded-macs` at generation and
+check `mac_coded_approved_total` on every primary. Flag any fallback to
+pre-proposal collection. Compare the stable setting with one optimistic
+view using the same offered work and record the distribution of concurrent
+report groups in `mac_coded_concurrency`.
 
 | Setting | Stable | Rotating |
 | --- | --- | --- |

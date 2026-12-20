@@ -1,0 +1,14 @@
+--- a/bin/validator/src/run.rs
++++ b/bin/validator/src/run.rs
+@@ -278,1 +278,11 @@
++        // Optional benchmark bootstrap profile. All measurements start only
++        // after the entire mesh is connected and discard any incomplete mesh.
++        let p2p_config = if deployer_managed && std::env::var_os("CONSTANTINOPLE_BENCHMARK_BARRIER").is_some() {
++            let mut cfg = p2p_config;
++            cfg.peer_connection_cooldown = Duration::from_secs(10);
++            cfg.dial_frequency = NZDuration!(Duration::from_millis(250));
++            cfg
++        } else {
++            p2p_config
++        };
+         let quota = channel_quota(max_peers_per_set, p2p_config.tracked_peer_sets);
