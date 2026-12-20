@@ -59,3 +59,21 @@ index 15cfa3c..36993c8 100644
 -pub const EPOCH_LENGTH: u64 = 256;
 +pub const EPOCH_LENGTH: u64 = 27_000;
  /// Keep a full committee's votes and signer paths inside a 1 MiB proof.
+--- a/bin/validator/src/run.rs
++++ b/bin/validator/src/run.rs
+@@ -466,2 +466,15 @@
+             };
++        // Let all P2P sessions connect before consuming a finite voting epoch.
++        // This opt-in gate exists only in the two matched benchmark builds.
++        if std::env::var_os("CONSTANTINOPLE_BENCHMARK_BARRIER").is_some() {
++            let start = std::path::Path::new("benchmark.start");
++            info!("waiting for the benchmark start signal");
++            tokio::time::timeout(Duration::from_secs(900), async {
++                while !start.exists() {
++                    tokio::time::sleep(Duration::from_millis(100)).await;
++                }
++            })
++            .await
++            .expect("benchmark start signal timed out");
++        }
+         let engine_handle = engine.start(channels, reporter);

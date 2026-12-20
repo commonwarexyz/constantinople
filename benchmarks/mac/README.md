@@ -36,6 +36,15 @@ the application time in Unix microseconds, height, epoch, view, header time
 in Unix milliseconds, applied row count, encoded block bytes, block digest
 and leader identity. The generated workloads contain payments only.
 
+On the fleet, set `CONSTANTINOPLE_BENCHMARK_BARRIER=1` on all 51 committee
+processes. The patch starts their peer networks and waits before calling
+`engine.start`. After all 51 report 50 peer connections each, create an
+empty `benchmark.start` in every process's working directory at the same
+scheduled instant. The wait times out after 15 minutes. Use a new directory
+for each run. This keeps empty blocks from consuming the voting epoch while
+peer connections are still forming. Both builds keep their normal connection
+timers, election rules and consensus pipeline.
+
 ## Fleet and load
 
 Use 25 voting validators in Northern Virginia and 25 in Oregon. Put a
