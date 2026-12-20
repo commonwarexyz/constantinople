@@ -41,6 +41,7 @@ pub const UPLOAD_BITS: u32 = 128;
 
 const FAULTS: usize = VALIDATORS - QUORUM;
 const SELECTOR_BITS: usize = 20;
+const BASIS_DOMAIN: &[u8; 33] = b"constantinople local-mac v1 basis";
 const XOF_GROUP: usize = 16 * blake3::BLOCK_LEN / 32;
 type Word = [u8; 32];
 
@@ -181,9 +182,7 @@ impl Context {
 
     /// Both parties reproduce the same A and 20 independent choice bits s.
     fn basis(&self, root: &Word, issuer: usize, words: &mut [Word]) -> u32 {
-        let mut output = self
-            .expand(root, b"constantinople local-mac v1 basis", issuer)
-            .finalize_xof();
+        let mut output = self.expand(root, BASIS_DOMAIN, issuer).finalize_xof();
         output.fill(words.as_flattened_mut());
         let mut bytes = [0; 4];
         if let Some(next) = words.get(SELECTOR_BITS) {
@@ -202,6 +201,8 @@ pub struct Node {
     network: Network,
     me: Participant,
     keys: NodeKeys,
+    // One secret chaining value per issuer, shared across accounts.
+    basis: Zeroizing<[[u32; 8]; VALIDATORS]>,
 }
 
 impl Node {
@@ -213,7 +214,16 @@ impl Node {
             keys.incoming[i] == keys.outgoing[i],
             "wrong local MAC key assignment"
         );
-        Self { network, me, keys }
+        let mut basis = Zeroizing::new([[0; 8]; VALIDATORS]);
+        for (cv, root) in basis.iter_mut().zip(&keys.incoming) {
+            *cv = hash::basis_prefix(root, &network);
+        }
+        Self {
+            network,
+            me,
+            keys,
+            basis,
+        }
     }
 
     /// The local participant in consensus order.
@@ -264,20 +274,22 @@ impl Node {
         let Some(mut frame) = Frame::new(&context, message) else {
             return false;
         };
-        // A full group is faster on the 16-way Unix x86-64 backend.
-        // Other backends still read just the 20 basis words and selector.
+        // Pad the 644-byte output to whole 64-byte blocks. A full group is
+        // faster on the 16-way Unix x86-64 backend.
         let mut scratch = Zeroizing::new([[0; 32]; XOF_GROUP]);
         let count = if cfg!(all(unix, target_arch = "x86_64"))
             && blake3::platform::Platform::detect().simd_degree() == 16
         {
             XOF_GROUP
         } else {
-            SELECTOR_BITS
+            SELECTOR_BITS + 2
         };
         let words = &mut scratch[..count];
+        let mut tail = hash::basis_tail(&context);
         let mut failures = 0;
         for (issuer, field) in fields.as_bytes().as_chunks::<16>().0.iter().enumerate() {
-            let s = context.basis(&self.keys.incoming[issuer], issuer, words);
+            tail[1] = issuer as u8;
+            let s = frame.basis(&self.basis[issuer], &tail, words);
             let choices = code::choices(s);
             let known = frame.known(issuer, &words[..SELECTOR_BITS], choices);
             let packed = u128::from_le_bytes(*field);

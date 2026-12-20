@@ -6,7 +6,9 @@
 //! The platform API lets the library hash 32 such endings in parallel. The
 //! one-shot implementation in the tests defines the same byte layout.
 
-use super::{Context, Credential, MESSAGE_BYTES, SELECTOR_BITS, Word, code::ROWS};
+use super::{
+    BASIS_DOMAIN, Context, Credential, MESSAGE_BYTES, Network, SELECTOR_BITS, Word, code::ROWS,
+};
 use blake3::{IncrementCounter, platform::Platform};
 use zeroize::Zeroize;
 
@@ -32,7 +34,43 @@ impl Drop for Frame {
     }
 }
 
+// The reference keyed XOF input is the 33-byte basis domain, network
+// (32), issuer (1), proposer (1) and account (32). The first compression
+// uses only deployment state. Keep Context::basis as the issuer's oracle.
+pub(super) fn basis_prefix(root: &Word, network: &Network) -> [u32; 8] {
+    let mut cv = std::array::from_fn(|i| {
+        u32::from_le_bytes(root[4 * i..4 * i + 4].try_into().expect("four bytes"))
+    });
+    let mut block = [0u8; 64];
+    block[..33].copy_from_slice(BASIS_DOMAIN);
+    block[33..].copy_from_slice(&network.as_bytes()[..31]);
+    Platform::detect().compress_in_place(&mut cv, &block, 64, 0, KEYED_HASH | CHUNK_START);
+    cv
+}
+
+// The caller supplies the issuer byte immediately before evaluation.
+pub(super) fn basis_tail(context: &Context) -> [u8; 64] {
+    let mut tail = [0u8; 64];
+    tail[0] = context.network.as_bytes()[31];
+    tail[2] = context.proposer.get() as u8;
+    tail[3..35].copy_from_slice(context.user.as_ref());
+    tail
+}
+
 impl Frame {
+    pub(super) fn basis(&self, prefix: &[u32; 8], tail: &[u8; 64], words: &mut [Word]) -> u32 {
+        self.platform.xof_many(
+            prefix,
+            tail,
+            35,
+            0,
+            KEYED_HASH | CHUNK_END | ROOT,
+            words.as_flattened_mut(),
+        );
+        let bytes = words[SELECTOR_BITS][..4].try_into().expect("four bytes");
+        u32::from_le_bytes(bytes) & ((1 << SELECTOR_BITS) - 1)
+    }
+
     pub(super) fn new(context: &Context, message: &[u8]) -> Option<Self> {
         let mut bytes = [0; 128];
         bytes[..12].copy_from_slice(b"CT-LMAC-v1\0\0");
@@ -120,8 +158,36 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::Network;
     use commonware_utils::Participant;
+
+    #[test]
+    fn cached_basis_matches_reference_xof() {
+        for test in 0..5u8 {
+            let context = Context {
+                network: Network(std::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ test)),
+                proposer: Participant::new(u32::from(test) * 12),
+                user: [test ^ 0x42; 32].into(),
+            };
+            let mut frame = Frame::new(&context, &[]).unwrap();
+            let mut tail = basis_tail(&context);
+            for issuer in 0..super::super::VALIDATORS {
+                tail[1] = issuer as u8;
+                let root = std::array::from_fn(|i| (issuer as u8) ^ (i as u8) ^ test);
+                let prefix = basis_prefix(&root, &context.network);
+                let mut expected = [[0; 32]; 32];
+                let selector = context.basis(&root, issuer, &mut expected);
+                for backend in [Platform::portable(), Platform::detect()] {
+                    frame.platform = backend;
+                    for count in [SELECTOR_BITS + 2, 32] {
+                        let mut got = [[0x71; 32]; 32];
+                        let s = frame.basis(&prefix, &tail, &mut got[..count]);
+                        assert_eq!(s, selector);
+                        assert_eq!(&got[..count], &expected[..count]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn batched_endings_match_full_blake3_inputs() {
