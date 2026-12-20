@@ -30,6 +30,7 @@ use futures::{
     FutureExt as _,
     future::{BoxFuture, Shared},
 };
+use rand::CryptoRng;
 use std::{
     collections::VecDeque,
     sync::{
@@ -227,9 +228,11 @@ impl<E, H: Hasher, P: PublicKey, V: EpochConfig, A: Clone> Clone for Gated<E, H,
     }
 }
 
-impl<E: Spawner + Clock, H: Hasher, P: PublicKey, V: EpochConfig, A> Gated<E, H, P, V, A> {
+impl<E: Spawner + Clock + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig, A>
+    Gated<E, H, P, V, A>
+{
     pub(crate) fn new(
-        context: E,
+        mut context: E,
         inner: A,
         service: Option<MacGate<H, P>>,
         proposals: Proposals<H, P>,
@@ -238,6 +241,8 @@ impl<E: Spawner + Clock, H: Hasher, P: PublicKey, V: EpochConfig, A> Gated<E, H,
         terms: Terms,
     ) -> Self {
         let active = service.map(|service| {
+            let mut seed = [0u8; 32];
+            context.fill_bytes(&mut seed);
             let limit = 2
                 * (usize::try_from(terms.optimistic_views().get())
                     .unwrap()
@@ -259,6 +264,7 @@ impl<E: Spawner + Clock, H: Hasher, P: PublicKey, V: EpochConfig, A> Gated<E, H,
                 Arc::new(move |round, leader, payload| {
                     drop(launch.start(round, leader, payload, None));
                 }),
+                seed,
             );
             Active { worker, prefetch }
         });

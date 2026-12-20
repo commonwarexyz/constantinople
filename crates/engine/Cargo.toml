@@ -42,7 +42,7 @@ commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-cryptography-blake3.workspace = true
 
 # Other
-rand.workspace = true
+rand = { workspace = true, features = ["std_rng"] }
 bytes.workspace = true
 futures.workspace = true
 tracing.workspace = true
