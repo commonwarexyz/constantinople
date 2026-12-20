@@ -462,6 +462,105 @@ mod tests {
     }
 
     #[test]
+    fn collector_replaces_a_misbound_vote_and_charges_the_exact_certificate() {
+        use crate::mac::{Columns, Inbox, Pending, Proposer, QUORUM};
+        use commonware_p2p::utils::mocks::inert_channel;
+        use commonware_runtime::{
+            telemetry::metrics::{MetricsExt as _, histogram::Buckets},
+            tokio as runtime,
+        };
+        use commonware_utils::ordered::Set;
+        use constantinople_auth::approval::Vote;
+        use constantinople_primitives::{LazySignedTransaction, approval, epoch::Identity};
+        use futures::poll;
+
+        let f = fixture();
+        let tx = f.transaction(true, 1);
+        let upload = vec![(tx.clone(), f.local_fields(&tx))];
+        let id = subject(
+            f.committee.network(),
+            PROPOSER,
+            true,
+            &[tx.message_digest().0],
+        );
+        // One peer replies with a real signature for a different batch.
+        // The other eight absent peers need never respond.
+        let mut votes = (0..=QUORUM)
+            .map(|i| {
+                let key = Secret::decode(Copying(&[i as u8; 32])).unwrap();
+                let signed = if i == QUORUM - 1 { &[0; 32] } else { &id };
+                Vote::sign(
+                    &key,
+                    Participant::from_usize(i),
+                    signed,
+                    Report::scored(&[CAP]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let replacement = votes.pop().unwrap();
+        let identities = (0..VALIDATORS)
+            .map(|i| Identity::decode(Copying(&[i as u8; 32])).unwrap())
+            .collect::<Vec<_>>();
+        let (sender, _) = inert_channel(&identities);
+        runtime::Runner::default().start(|ctx| async move {
+            let exact = tx.encode_size() + approval::MIN_RESERVATION;
+            let mut proposer = Proposer {
+                me: PROPOSER,
+                peers: Set::from_iter_dedup(identities),
+                sender,
+                committee: f.committee.clone(),
+                pending: Pending::default(),
+                inbox: Arc::new(Inbox {
+                    columns: commonware_utils::sync::Mutex::new(Columns::new(4)),
+                    available: Default::default(),
+                    depth: ctx.gauge("depth", "Queue size"),
+                    dropped: ctx.counter("dropped", "Queue drops"),
+                }),
+                strategy: Sequential,
+                limit: tokio::sync::Semaphore::new(1),
+                transaction_budget: exact,
+                quorum_duration: ctx.histogram("duration", "Approval time", Buckets::NETWORK),
+                resends: ctx.counter("resends", "Retries"),
+                timeouts: ctx.counter("timeouts", "Timeouts"),
+                column_rejections: ctx.counter("rejections", "Send rejections"),
+            };
+            for budget in [exact - 1, exact] {
+                proposer.transaction_budget = budget;
+                let mut collect = pin!(proposer.authorize(upload.clone()));
+                assert!(poll!(&mut collect).is_pending());
+                for vote in votes.iter().rev() {
+                    proposer.pending.deliver(vote.signer, &id, vote.clone());
+                }
+                assert!(poll!(&mut collect).is_pending(), "only 40 votes verify");
+                proposer
+                    .pending
+                    .deliver(replacement.signer, &id, replacement.clone());
+                let result = collect.await;
+                if budget < exact {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                    );
+                } else {
+                    let mut body = result
+                        .unwrap()
+                        .into_iter()
+                        .map(LazySignedTransaction::new)
+                        .collect::<Vec<_>>();
+                    assert!(approval::attach(&mut body));
+                    assert!(approval::verify(
+                        TRANSACTION_NAMESPACE,
+                        &body,
+                        &f.committee,
+                        PROPOSER,
+                        &Sequential
+                    ));
+                }
+            }
+        });
+    }
+
+    #[test]
     fn local_group_syncs_first_scores_once_and_recovers_them() {
         let f = fixture();
         let build = || {

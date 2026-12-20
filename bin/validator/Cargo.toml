@@ -57,6 +57,7 @@ futures.workspace = true
 
 [dev-dependencies]
 constantinople-primitives = { workspace = true, features = ["test-utils"] }
+commonware-p2p = { workspace = true, features = ["mocks"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
 
 [[bin]]
