@@ -136,5 +136,8 @@ python3 benchmarks/mac/applied.py "$LOGS" --start "$UNIX_SECONDS" \
 ```
 
 Header-to-application latency begins after proposal execution. It excludes
-client queueing, enrollment and pre-proposal collection. Keep this latency
-separate from the client's time to confirmation.
+client queueing, enrollment and pre-proposal collection. Coded report
+collection falls inside this interval. Keep this latency separate from
+the client's time to confirmation. Block percentiles include empty blocks.
+The payment-weighted means weight each height by its applied payment count
+and separately track the mean voter, slowest voter and relayer.
