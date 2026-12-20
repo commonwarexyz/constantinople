@@ -1,0 +1,15 @@
+--- a/crates/mempool/src/webserver/local.rs
++++ b/crates/mempool/src/webserver/local.rs
+@@ -22,2 +22,3 @@
+-/// Leave room for the five concurrent ingress jobs and for arrivals during a sync.
+-const PENDING_BATCHES: usize = 8;
++/// Capacity experiment with eight ingress permits. Preserve the original group limit.
++const PENDING_BATCHES: usize = 16;
++const COMMIT_BATCHES: usize = 8;
+@@ -63,4 +64,4 @@
+         let _writer = tokio::spawn(async move {
+-            let mut group = Vec::with_capacity(PENDING_BATCHES);
+-            while requests.recv_many(&mut group, PENDING_BATCHES).await != 0 {
++            let mut group = Vec::with_capacity(COMMIT_BATCHES);
++            while requests.recv_many(&mut group, COMMIT_BATCHES).await != 0 {
+                 // Drain only requests already waiting. Cancellation drops the

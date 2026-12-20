@@ -61,6 +61,12 @@ It sets the retry cooldown to 10 seconds and dial spacing to 250 ms. Record
 the profile on every comparison. Both timers govern connection attempts.
 Every measurement requires all 51 nodes to have all 50 peers.
 
+The separate admission experiment uses the fifth build argument `wide`
+and sets `ingress_permits: 8` in all validator YAMLs. It keeps 20 ingress
+threads, increases the local journal queue from 8 to 16 batches, and
+keeps the limit of 8 batches per durability barrier. Report this point
+separately from the matched five-permit, eight-slot control.
+
 ## Fleet and load
 
 Use 25 voting validators in Northern Virginia and 25 in Oregon. Put a

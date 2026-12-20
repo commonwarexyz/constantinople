@@ -3,7 +3,7 @@ set working-directory := "../.."
 set positional-arguments
 
 # Use a fresh source tree and the exact same measurement changes on either revision.
-build revision out cpu="znver5" peering="default":
+build revision out cpu="znver5" peering="default" admission="default":
   #!/usr/bin/env bash
   set -euo pipefail
   ref=$(git rev-parse --verify "$1^{commit}")
@@ -21,6 +21,11 @@ build revision out cpu="znver5" peering="default":
     fast) patch -s -d "$out/source" -p1 --fuzz=0 < benchmarks/mac/peering.patch ;;
     *) echo "Unknown peer startup profile $4" >&2; exit 1 ;;
   esac
+  case "$5" in
+    default) ;;
+    wide) patch -s -d "$out/source" -p1 --fuzz=0 < benchmarks/mac/admission.patch ;;
+    *) echo "Unknown admission profile $5" >&2; exit 1 ;;
+  esac
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$out/target}"
   mkdir -p "$CARGO_TARGET_DIR"
   CARGO_TARGET_DIR=$(realpath "$CARGO_TARGET_DIR")
@@ -29,6 +34,7 @@ build revision out cpu="znver5" peering="default":
     echo "$ref"
     rustc -Vv
     if [[ "$4" == fast ]]; then sha256sum benchmarks/mac/peering.patch; fi
+    if [[ "$5" == wide ]]; then sha256sum benchmarks/mac/admission.patch; fi
     echo "$RUSTFLAGS"
     sha256sum benchmarks/mac/measurement.patch
   } > "$out/provenance"
