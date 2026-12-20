@@ -202,6 +202,23 @@ X25519 and FN-DSA keys, and each local voter its own roster-bound setup.
 Relayers only receive public MAC material. Never restart a primary with
 retained signing keys and a fresh or rolled-back data directory.
 
+For a local MAC primary, `local_mac_admission_slots` controls how many
+requests may reserve space for a journal decision. It defaults to 8 and
+accepts a positive 16-bit integer. A request reserves a slot before it
+waits for an ingress permit. The single writer releases the slot when it
+takes the request and commits at most eight batches per sync. A larger
+queue allows more work in flight without changing how decisions are
+ordered or when the primary can acknowledge them.
+
+To use the wider admission settings from the stable-leader experiment,
+set these fields in each primary's validator YAML before startup.
+
+```yaml
+ingress_rayon_threads: 20
+ingress_permits: 8
+local_mac_admission_slots: 16
+```
+
 The client reads the generated spammer YAML and polls `GET /mac-proposer`.
 With rotating leaders it assigns each stream to one primary. With a stable
 leader it assigns all streams to that proposer. It waits for credentials and

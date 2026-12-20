@@ -16,11 +16,11 @@ use constantinople_auth::{
     },
 };
 use constantinople_primitives::SignedTransaction;
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
-/// Leave room for the five concurrent ingress jobs and for arrivals during a sync.
-const PENDING_BATCHES: usize = 8;
+/// A wider queue must not increase the work behind a single durability barrier.
+const COMMIT_BATCHES: usize = 8;
 
 /// A primary's private setup and the sole writer of its admission log.
 pub struct LocalAdmission {
@@ -48,11 +48,25 @@ struct Commit {
 }
 
 impl LocalAdmission {
+    /// Requests screening, waiting for a permit, or queued at the writer.
+    pub const DEFAULT_SLOTS: NonZeroU16 = commonware_utils::NZU16!(8);
+
     /// Start the writer on the HTTP server's Tokio runtime. Use a recovered log
     /// for this node and generation. A storage failure disables local admission
     /// until recovery, including for previously accepted requests.
-    pub fn new<E: Context>(context: E, node: Arc<Node>, mut log: AdmissionLog<E>) -> Self {
-        let (commits, mut requests) = mpsc::channel::<Commit>(PENDING_BATCHES);
+    pub fn new<E: Context>(context: E, node: Arc<Node>, log: AdmissionLog<E>) -> Self {
+        Self::with_slots(context, node, log, Self::DEFAULT_SLOTS)
+    }
+
+    /// Reserve up to `slots` requests before screening. The writer still takes
+    /// at most eight ready batches per sync, without waiting to fill a group.
+    pub fn with_slots<E: Context>(
+        context: E,
+        node: Arc<Node>,
+        mut log: AdmissionLog<E>,
+        slots: NonZeroU16,
+    ) -> Self {
+        let (commits, mut requests) = mpsc::channel::<Commit>(usize::from(slots.get()));
         let duration = context.histogram(
             "admission_duration",
             "Seconds to commit a group of local MAC admission batches",
@@ -61,8 +75,8 @@ impl LocalAdmission {
         let batches = context.counter("admission_batches", "Local MAC batches durably decided");
         let writer = context.name();
         let _writer = tokio::spawn(async move {
-            let mut group = Vec::with_capacity(PENDING_BATCHES);
-            while requests.recv_many(&mut group, PENDING_BATCHES).await != 0 {
+            let mut group = Vec::with_capacity(COMMIT_BATCHES);
+            while requests.recv_many(&mut group, COMMIT_BATCHES).await != 0 {
                 // Drain only requests already waiting. Cancellation drops the
                 // response receiver but never removes checks from this order.
                 let (checks, replies): (Vec<_>, Vec<_>) = group
@@ -172,7 +186,16 @@ mod tests {
 
     #[test]
     fn queued_batches_share_the_next_write_and_keep_separate_replies() {
-        runtime::Runner::default().start(|context| async move {
+        exercise_queue(None);
+    }
+
+    #[test]
+    fn wider_queue_still_commits_at_most_eight_batches_at_once() {
+        exercise_queue(Some(NZU16!(16)));
+    }
+
+    fn exercise_queue(slots: Option<NonZeroU16>) {
+        runtime::Runner::default().start(move |context| async move {
             let pending = PendingSyncs::default();
             pending.unblock();
             let writer = DelayedSyncContext {
@@ -199,18 +222,21 @@ mod tests {
                 Participant::new(0),
                 NodeKeys::generate(&mut test_rng()).remove(0),
             ));
-            let admission = LocalAdmission::new(writer, node, log);
+            let admission = match slots {
+                Some(n) => LocalAdmission::with_slots(writer, node, log, n),
+                None => LocalAdmission::new(writer, node, log),
+            };
             // Pressure before screening waits for capacity instead of causing
             // a client retry. Cancelling a reservation releases its slot.
-            let mut slots = Vec::new();
-            for _ in 0..PENDING_BATCHES {
-                slots.push(admission.reserve().await.unwrap());
+            let mut held = Vec::new();
+            for _ in 0..slots.map_or(8, NonZeroU16::get) {
+                held.push(admission.reserve().await.unwrap());
             }
             let mut waiting = std::pin::pin!(admission.reserve());
             assert!(futures::poll!(&mut waiting).is_pending());
-            drop(slots.pop());
+            drop(held.pop());
             drop(waiting.await.unwrap());
-            drop(slots);
+            drop(held);
             assert!(has_metric_value(
                 &context.encode(),
                 "reservation_waits_total",
@@ -247,6 +273,13 @@ mod tests {
             let retry = send(1, 1, false);
             let other = send(2, 4, true);
             let extra = send(3, 5, true);
+            // The first sync is still blocked. The wider queue can fit more
+            // than one full group, and all later grants must wait for sync.
+            let overflow: Vec<_> = if slots.is_some() {
+                (6..10).map(|i| send(i, i, true)).collect()
+            } else {
+                Vec::new()
+            };
             assert!(matches!(
                 later.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -264,9 +297,21 @@ mod tests {
                     expected
                 );
             }
+            for receipt in overflow {
+                assert!(tokio::time::timeout(bound, receipt).await.unwrap().unwrap());
+            }
             let metrics = context.encode();
-            assert!(has_metric_value(&metrics, "admission_batches_total", 6));
-            assert!(has_metric_value(&metrics, "admission_duration_count", 2));
+            let (batches, groups) = if slots.is_some() { (10, 3) } else { (6, 2) };
+            assert!(has_metric_value(
+                &metrics,
+                "admission_batches_total",
+                batches
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "admission_duration_count",
+                groups
+            ));
         });
     }
 }

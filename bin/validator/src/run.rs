@@ -171,6 +171,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         leader_optimistic_views,
         ingress_rayon_threads,
         ingress_permits,
+        local_mac_admission_slots,
         mempool_propose_priority,
         propose_skip_final_refill,
         max_pool_bytes,
@@ -243,6 +244,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             leader_optimistic_views,
             ingress_rayon_threads,
             ingress_permits,
+            local_mac_admission_slots = local_mac_admission_slots.get(),
             mempool_propose_priority,
             propose_skip_final_refill,
             "experiment knobs"
@@ -340,6 +342,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                     .expect("missing MAC committee"),
                 partition: decoded.partition_prefix.clone(),
                 key_cache_size: decoded.mac_key_cache,
+                admission_slots: local_mac_admission_slots,
                 transaction_budget,
             };
             let (admission, authorizer, gate, task) = mac::open(

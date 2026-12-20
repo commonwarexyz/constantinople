@@ -69,6 +69,7 @@ pub struct Setup {
     pub committee: Arc<Committee>,
     pub partition: String,
     pub key_cache_size: std::num::NonZeroUsize,
+    pub admission_slots: std::num::NonZeroU16,
     pub transaction_budget: usize,
 }
 
@@ -622,6 +623,7 @@ where
         committee,
         partition,
         key_cache_size,
+        admission_slots,
         transaction_budget,
     } = setup;
     assert_eq!(peers.len(), VALIDATORS);
@@ -653,7 +655,12 @@ where
         )
         .await
         .expect("local admission log must open");
-        Some(LocalAdmission::new(writer, node, log))
+        Some(LocalAdmission::with_slots(
+            writer,
+            node,
+            log,
+            admission_slots,
+        ))
     } else {
         None
     };

@@ -17,7 +17,13 @@ use constantinople_primitives::{
     proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes},
 };
 use serde::Deserialize;
-use std::{fmt, net::SocketAddr, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{
+    fmt,
+    net::SocketAddr,
+    num::{NonZeroU16, NonZeroUsize},
+    path::Path,
+    sync::Arc,
+};
 
 const fn default_mac_key_cache() -> NonZeroUsize {
     NZUsize!(5_000_000)
@@ -197,6 +203,9 @@ pub struct ValidatorConfig {
     /// Ingress batches admitted to verification at once.
     #[serde(default = "default_ingress_permits")]
     pub ingress_permits: usize,
+    /// Concurrent local MAC reservations, independent of the journal sync group size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_mac_admission_slots: Option<NonZeroU16>,
     /// Whether the mempool serves proposal requests ahead of other queued messages and between
     /// bounded slices of block-report bookkeeping.
     #[serde(default)]
@@ -323,6 +332,8 @@ pub struct LoadedConfig {
     pub ingress_rayon_threads: usize,
     /// Ingress batches admitted to verification at once.
     pub ingress_permits: usize,
+    /// Concurrent local MAC reservations, including in-progress screening.
+    pub local_mac_admission_slots: NonZeroU16,
     /// Whether the mempool serves proposal requests ahead of other queued messages.
     pub mempool_propose_priority: bool,
     /// Whether a proposal build ends after a selection round that drops nothing.
@@ -674,6 +685,9 @@ fn decode_with_network(
         leader_optimistic_views: config.leader_optimistic_views,
         ingress_rayon_threads: config.ingress_rayon_threads,
         ingress_permits: config.ingress_permits,
+        local_mac_admission_slots: config
+            .local_mac_admission_slots
+            .unwrap_or(constantinople_mempool::webserver::LocalAdmission::DEFAULT_SLOTS),
         mempool_propose_priority: config.mempool_propose_priority,
         propose_skip_final_refill: config.propose_skip_final_refill,
         state_page_cache_bytes: config.state_page_cache_bytes,
@@ -977,6 +991,7 @@ mod tests {
                 leader_optimistic_views: crate::config::default_leader_optimistic_views(),
                 ingress_rayon_threads: 0,
                 ingress_permits: crate::config::default_ingress_permits(),
+                local_mac_admission_slots: None,
                 mempool_propose_priority: false,
                 propose_skip_final_refill: false,
                 state_page_cache_bytes: default_state_page_cache_bytes(),
@@ -1021,6 +1036,7 @@ mod tests {
                 leader_optimistic_views: crate::config::default_leader_optimistic_views(),
                 ingress_rayon_threads: 0,
                 ingress_permits: crate::config::default_ingress_permits(),
+                local_mac_admission_slots: None,
                 mempool_propose_priority: false,
                 propose_skip_final_refill: false,
                 state_page_cache_bytes: default_state_page_cache_bytes(),
@@ -1058,12 +1074,16 @@ mod tests {
             "report_private_key",
             "primary_report_keys",
             "local_mac_keys",
+            "local_mac_admission_slots",
             "mac_enabled",
             "local_mac_enabled",
         ] {
             assert!(yaml.get(field).is_none());
         }
-        let decoded = super::decode_with_network(
+        let mut invalid = yaml.clone();
+        invalid["local_mac_admission_slots"] = 0.into();
+        assert!(serde_yaml::from_value::<ValidatorConfig>(invalid).is_err());
+        let loaded = super::decode_with_network(
             serde_yaml::from_value(yaml).unwrap(),
             "127.0.0.1:9000".parse().unwrap(),
             cluster.primary_keys,
@@ -1071,8 +1091,9 @@ mod tests {
             |_| "127.0.0.1:9000".parse().unwrap(),
             None,
             false,
-        )
-        .decoded;
+        );
+        assert_eq!(loaded.local_mac_admission_slots.get(), 8);
+        let decoded = loaded.decoded;
         assert!(!decoded.mac_enabled && !decoded.local_mac_enabled);
         assert!(decoded.tag_secret.is_none());
         assert!(decoded.report_secret.is_none());
@@ -1363,6 +1384,7 @@ mod tests {
 
         let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.max_propose_bytes = 1_234_567;
+        config.local_mac_admission_slots = Some(commonware_utils::NZU16!(16));
         config.max_pool_bytes = 9_876_543;
         config.state_page_cache_bytes = 64 * 1024 * 1024;
         config.history_page_cache_bytes = 32 * 1024 * 1024;
@@ -1396,6 +1418,7 @@ mod tests {
         assert_eq!(loaded.http_listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(loaded.metrics_listen, "0.0.0.0:9090".parse().unwrap());
         assert_eq!(loaded.max_propose_bytes, 1_234_567);
+        assert_eq!(loaded.local_mac_admission_slots.get(), 16);
         assert_eq!(loaded.max_pool_bytes, 9_876_543);
         assert_eq!(loaded.state_page_cache_bytes, 64 * 1024 * 1024);
         assert_eq!(loaded.history_page_cache_bytes, 32 * 1024 * 1024);

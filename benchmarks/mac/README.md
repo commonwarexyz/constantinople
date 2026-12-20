@@ -79,6 +79,11 @@ threads, increases the local journal queue from 8 to 16 batches, and
 keeps the limit of 8 batches per durability barrier. Report this point
 separately from the matched five-permit, eight-slot control.
 
+For the historical experiment, apply `wide` to `878db36`. Current
+validators expose the same settings directly in [validator YAML](../../bin/deploy/README.md).
+Use `ingress_permits: 8` and `local_mac_admission_slots: 16` with the same
+20 ingress threads. The historical patch is unnecessary on current builds.
+
 ## Fleet and load
 
 Use 25 voting validators in Northern Virginia and 25 in Oregon. Put a
