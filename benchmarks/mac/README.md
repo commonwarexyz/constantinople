@@ -1,5 +1,9 @@
 # Comparing WOTS+C, short tags and local admission
 
+The [measured results](RESULTS.md) cover 22 three-minute windows on 50
+voters. They include both leader schedules, the load sweep, proposer and
+voter egress, and the admission timings behind the local MAC results.
+
 The control is `95feeac` on `pq-stable-leader`. Run it independently of
 the two MAC modes. All three use Simplex with WOTS+C votes and the same
 50 primary validators. Simplex needs 34 votes. The two MAC workloads also
