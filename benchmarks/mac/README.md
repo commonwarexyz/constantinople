@@ -26,6 +26,13 @@ isolate the cost of sending requests or columns. Keep those application
 payload bytes distinct from interface totals, which include framing,
 retransmission, gossip and consensus traffic.
 
+For relayed batches, `mac_unpaired_drops_total` counts discarded request
+parts at individual voters. A payment can still reach its 41 reports.
+New builds split this total into `mac_unpaired_expired_total`,
+`mac_unpaired_slots_full_total` and `mac_unpaired_bytes_full_total`. The
+entry limit takes precedence when both limits apply. Earlier binaries
+expose only the total, so their samples cannot distinguish these causes.
+
 ## Matched builds
 
 Run these commands from the repository root. The build recipe extracts each

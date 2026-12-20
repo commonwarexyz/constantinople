@@ -53,6 +53,9 @@ pub(super) struct Metrics {
     proposed: Counter,
     forwarded: Counter,
     evicted: Counter,
+    expired: Counter,
+    slots_full: Counter,
+    bytes_full: Counter,
 }
 
 impl Metrics {
@@ -73,6 +76,18 @@ impl Metrics {
             evicted: ctx.counter(
                 "unpaired_drops",
                 "Unpaired MAC request parts discarded before matching",
+            ),
+            expired: ctx.counter(
+                "unpaired_expired",
+                "Stored MAC request parts still unmatched at expiry",
+            ),
+            slots_full: ctx.counter(
+                "unpaired_slots_full",
+                "New MAC request parts refused at the per-peer entry limit",
+            ),
+            bytes_full: ctx.counter(
+                "unpaired_bytes_full",
+                "New MAC request parts refused at the per-peer byte limit with entries available",
             ),
         }
     }
@@ -160,6 +175,7 @@ impl Parts {
         if let Some(Some(half)) = self.entries.remove(&key) {
             usage.bytes -= half.data.len();
             metrics.evicted.inc();
+            metrics.expired.inc();
         }
     }
 
@@ -185,7 +201,14 @@ impl Parts {
             });
         }
         let usage = self.usage.entry(half.peer).or_default();
-        if usage.slots >= PEER_SLOTS || usage.bytes + half.data.len() > PEER_BYTES {
+        // Count exactly one reason, even if both limits are reached.
+        if usage.slots >= PEER_SLOTS {
+            metrics.slots_full.inc();
+            metrics.evicted.inc();
+            return None;
+        }
+        if usage.bytes + half.data.len() > PEER_BYTES {
+            metrics.bytes_full.inc();
             metrics.evicted.inc();
             return None;
         }
@@ -419,6 +442,8 @@ mod tests {
             }
             assert_eq!(parts.entries.len(), PEER_SLOTS + 1);
             assert_eq!(parts.usage[&part(1)].bytes, PEER_SLOTS * 32);
+            assert_eq!(metrics.slots_full.get(), 1);
+            assert_eq!(metrics.bytes_full.get(), 0);
             let big = PEER_BYTES / 4;
             for i in 1..=5 {
                 assert!(
@@ -428,6 +453,9 @@ mod tests {
                 );
             }
             assert_eq!(parts.usage[&part(3)].bytes, PEER_BYTES);
+            assert_eq!(metrics.bytes_full.get(), 1);
+            assert_eq!(metrics.expired.get(), 0);
+            assert_eq!(metrics.evicted.get(), 2);
             assert!(parts.pair(key(0), half(4, true, 64), &metrics).is_some());
             assert_eq!(parts.usage[&part(2)].bytes, 0);
             for (t, _, _) in &mut parts.order {
@@ -437,6 +465,9 @@ mod tests {
             assert_eq!(parts.usage[&part(1)].bytes, 32);
             assert_eq!(parts.usage[&part(3)].bytes, 0);
             assert_eq!(parts.entries.len(), 1);
+            // The paired key's tombstone expired too, without losing a part.
+            assert_eq!(metrics.expired.get(), (PEER_SLOTS + 4) as u64);
+            assert_eq!(metrics.evicted.get(), (PEER_SLOTS + 6) as u64);
         })
     }
 }
