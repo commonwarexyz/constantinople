@@ -1,16 +1,24 @@
 //! Authentication and request bounds for tagged HTTP submissions.
 
-use super::{LocalAdmission, local::Authenticated};
+use super::{
+    LocalAdmission,
+    local::{Authenticated, Slot},
+};
 use axum::{body::Bytes, http::StatusCode};
-use commonware_codec::{Decode, Encode, EncodeSize, FixedSize, RangeCfg, Read};
+use commonware_codec::{Decode, Encode, EncodeSize, FixedSize, RangeCfg, Read, ReadExt};
 use commonware_cryptography::{Hasher, blake3};
 use commonware_parallel::Strategy;
+use commonware_runtime::{
+    Metrics,
+    telemetry::metrics::{Counter, Histogram, MetricsExt as _, histogram::Buckets},
+};
 use commonware_utils::Participant;
 use constantinople_auth::{
     Mac, PrivateKey, SharedKeys, Submission, Tags, approval::MAX_BATCH, local, tag_bits,
 };
 use constantinople_primitives::{
-    SignedTransaction, TRANSACTION_NAMESPACE, Transaction, approval::MIN_RESERVATION,
+    SignedTransaction, TRANSACTION_NAMESPACE, Transaction, TransactionPublicKey,
+    approval::MIN_RESERVATION,
 };
 use std::{num::NonZeroUsize, sync::Arc};
 use tokio::sync::{Semaphore, oneshot};
@@ -41,14 +49,72 @@ pub(super) struct Admitted<H: Hasher> {
     pub receipt: Option<oneshot::Receiver<bool>>,
 }
 
+pub(super) struct Timings {
+    pub ingress_wait: Histogram,
+    pub authenticate: Histogram,
+    pub receipt: Histogram,
+    pub to_pool: Histogram,
+    pub to_finality: Histogram,
+    pub precheck_full: Counter,
+    pub authorization_unavailable: Counter,
+    pub mailbox_full: Counter,
+    pub pool_refused: Counter,
+}
+
+impl Timings {
+    fn new(context: &impl Metrics) -> Self {
+        Self {
+            ingress_wait: context.histogram(
+                "ingress_wait_duration",
+                "Seconds waiting for a MAC ingress worker permit",
+                Buckets::NETWORK,
+            ),
+            authenticate: context.histogram(
+                "authenticate_duration",
+                "MAC batch decode, channel authentication and screening in seconds",
+                Buckets::NETWORK,
+            ),
+            receipt: context.histogram(
+                "receipt_duration",
+                "Seconds from completed screening until its durable decision",
+                Buckets::NETWORK,
+            ),
+            to_pool: context.histogram(
+                "request_to_pool_duration",
+                "Seconds from a buffered MAC request to pool acceptance",
+                Buckets::NETWORK,
+            ),
+            to_finality: context.histogram(
+                "pool_to_finality_duration",
+                "Seconds from MAC pool acceptance until the applied block report",
+                Buckets::NETWORK,
+            ),
+            precheck_full: context.counter(
+                "precheck_full",
+                "MAC requests refused by the background capacity precheck",
+            ),
+            authorization_unavailable: context.counter(
+                "authorization_unavailable",
+                "MAC requests refused while collecting authenticated reports",
+            ),
+            mailbox_full: context.counter(
+                "mailbox_full",
+                "MAC requests refused before reaching the pool actor",
+            ),
+            pool_refused: context.counter("pool_refused", "MAC batches refused by the pool actor"),
+        }
+    }
+}
+
 pub(super) struct Admitter {
+    pub timings: Timings,
     admission: Admission,
     keys: SharedKeys,
     enrollment: Arc<Semaphore>,
 }
 
 impl Admitter {
-    pub(super) fn new(admission: Admission) -> Arc<Self> {
+    pub(super) fn new(admission: Admission, context: &impl Metrics) -> Arc<Self> {
         assert!(admission.validator.get() < admission.validators);
         if let Some(local) = &admission.local_mac {
             assert_eq!(local.node.me(), admission.validator);
@@ -56,6 +122,7 @@ impl Admitter {
         }
         let keys = SharedKeys::new(admission.secret.clone(), admission.key_cache_size);
         Arc::new(Self {
+            timings: Timings::new(context),
             admission,
             keys,
             enrollment: Arc::new(Semaphore::new(1)),
@@ -74,7 +141,11 @@ impl Admitter {
         )
     }
 
-    pub(super) fn submission_count(&self, body: &[u8], budget: usize) -> Result<usize, StatusCode> {
+    pub(super) fn submission_header(
+        &self,
+        body: &[u8],
+        budget: usize,
+    ) -> Result<(usize, bool), StatusCode> {
         let mut input = commonware_codec::Copying(body);
         let count = usize::read_cfg(&mut input, &RangeCfg::new(1..))
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -89,13 +160,27 @@ impl Admitter {
         if count > input.0.len() / minimum {
             return Err(StatusCode::BAD_REQUEST);
         }
-        Ok(count)
+        // Only classify the first sender here. The worker checks every
+        // authenticated proposer, kind and designation before it screens.
+        Participant::read(&mut input).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let first = TransactionPublicKey::read(&mut input).map_err(|_| StatusCode::BAD_REQUEST)?;
+        Ok((count, first.is_local_mac()))
+    }
+
+    pub(super) async fn reserve_local(&self) -> Result<Slot, StatusCode> {
+        self.admission
+            .local_mac
+            .as_ref()
+            .ok_or(StatusCode::BAD_REQUEST)?
+            .reserve()
+            .await
     }
 
     /// Authenticate the whole batch before screening or recording any local row.
     pub(super) fn admit_all<H: Hasher>(
         &self,
         submissions: Vec<Submission<SignedTransaction<H>>>,
+        slot: Option<Slot>,
         strategy: &impl Strategy,
     ) -> Result<Admitted<H>, StatusCode> {
         let is_local = submissions
@@ -149,7 +234,7 @@ impl Admitter {
                     })
                 },
             )?;
-            Some(local.screen(rows, strategy)?)
+            Some(local.screen(slot.ok_or(StatusCode::BAD_REQUEST)?, rows, strategy))
         } else {
             strategy.try_map_collect_vec(submissions.iter().zip(keys), |(submission, key)| {
                 let key = key.ok_or(StatusCode::BAD_REQUEST)?;

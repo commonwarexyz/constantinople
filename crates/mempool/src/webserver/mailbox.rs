@@ -127,6 +127,18 @@ where
         digests: Vec<H::Digest>,
         transactions: Vec<VerifiedTransaction<H>>,
     ) -> Option<oneshot::Receiver<TxStatus>> {
+        self.try_submit_with_receipt(lane, batch_id, digests, transactions, None)
+    }
+
+    /// Optionally observe admission independently of the later terminal reply.
+    pub(super) fn try_submit_with_receipt(
+        &self,
+        lane: SubmissionLane,
+        batch_id: String,
+        digests: Vec<H::Digest>,
+        transactions: Vec<VerifiedTransaction<H>>,
+        ingest_result: Option<oneshot::Sender<IngestStatus>>,
+    ) -> Option<oneshot::Receiver<TxStatus>> {
         let (result_tx, result_rx) = oneshot::channel();
         self.sender
             .try_send(Message::Submit {
@@ -135,7 +147,7 @@ where
                 digests,
                 transactions,
                 result: Some(result_tx),
-                ingest_result: None,
+                ingest_result,
             })
             .ok()
             .map(|()| result_rx)

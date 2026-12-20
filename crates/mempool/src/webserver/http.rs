@@ -278,27 +278,53 @@ where
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
-    submit_verified_in_lane(&state, batch, lane).await
+    submit_verified_in_lane(&state, batch, lane, None).await
 }
 
 async fn submit_verified_in_lane<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
     state: &AppState<C, P, H, St>,
     batch: VerifiedBatch<H>,
     lane: SubmissionLane,
+    started: Option<std::time::Instant>,
 ) -> (StatusCode, String) {
-    let Some(result_rx) =
-        state
-            .mailbox
-            .try_submit_in_lane(lane, batch.batch_id, batch.digests, batch.transactions)
-    else {
+    let timing = started.zip(state.admitter.as_ref());
+    let (notify, accepted) = timing.map(|_| oneshot::channel()).unzip();
+    let Some(result_rx) = state.mailbox.try_submit_with_receipt(
+        lane,
+        batch.batch_id,
+        batch.digests,
+        batch.transactions,
+        notify,
+    ) else {
+        if let Some((_, a)) = timing {
+            a.timings.mailbox_full.inc();
+        }
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    };
+    let pooled = if let (Some((start, a)), Some(accepted)) = (timing, accepted) {
+        if matches!(accepted.await, Ok(IngestStatus::Accepted)) {
+            a.timings.to_pool.observe(start.elapsed().as_secs_f64());
+            Some((std::time::Instant::now(), a))
+        } else {
+            a.timings.pool_refused.inc();
+            None
+        }
+    } else {
+        None
     };
 
     // A background waiter closed without an answer means the actor holds
     // nothing for it, most often because it refused the batch for lack of
     // room, so the client retries the batch.
     match result_rx.await {
-        Ok(status) => ok_json(&status),
+        Ok(status) => {
+            if let Some((at, a)) = pooled
+                && matches!(&status, super::actor::TxStatus::Finalized { .. })
+            {
+                a.timings.to_finality.observe(at.elapsed().as_secs_f64());
+            }
+            ok_json(&status)
+        }
         Err(_) if lane == SubmissionLane::Background => {
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         }
@@ -334,8 +360,9 @@ async fn submit_tagged_in_lane<C: Digest, P: PublicKey, H: Hasher, St: Strategy>
     body: Bytes,
     lane: SubmissionLane,
 ) -> (StatusCode, String) {
+    let started = std::time::Instant::now();
     match admit_body(state, body, lane).await {
-        Ok(batch) => submit_verified_in_lane(state, batch, lane).await,
+        Ok(batch) => submit_verified_in_lane(state, batch, lane, Some(started)).await,
         Err(status) => (status, String::new()),
     }
 }
@@ -453,13 +480,25 @@ async fn admit_body<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
         .authorizer
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let count = admitter.submission_count(&body, state.max_batch_bytes)?;
+    let (count, local) = admitter.submission_header(&body, state.max_batch_bytes)?;
     // Partial reports can add bytes. Every batch pays at least the
     // all-approval proof, whose size is already known before fanout.
     let transaction_bytes = count * MAC_TRANSACTION_BYTES + MIN_RESERVATION;
+    let timing = &state
+        .admitter
+        .as_ref()
+        .expect("admitter checked above")
+        .timings;
     if lane == SubmissionLane::Background && background_would_wait(state, transaction_bytes) {
+        timing.precheck_full.inc();
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    let slot = if local {
+        Some(admitter.reserve_local().await?)
+    } else {
+        None
+    };
+    let waiting = std::time::Instant::now();
     let permit = state
         .ingress_permits
         .clone()
@@ -468,6 +507,8 @@ async fn admit_body<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let strategy = state.strategy.clone();
     let parent = tracing::Span::current();
+    timing.ingress_wait.observe(waiting.elapsed().as_secs_f64());
+    let now = std::time::Instant::now();
     let (admitted_tx, admitted_rx) = oneshot::channel();
     drop(state.strategy.spawn(body.len(), move |_| {
         let _permit = permit;
@@ -493,7 +534,7 @@ async fn admit_body<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
                 bytes = transaction_bytes.traced(),
             )
             .entered();
-            let admitted = admitter.admit_all(submissions, &strategy)?;
+            let admitted = admitter.admit_all(submissions, slot, &strategy)?;
             Ok::<_, StatusCode>((batch_id, admitted))
         };
         let _ = admitted_tx.send(job());
@@ -501,13 +542,24 @@ async fn admit_body<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
     let (batch_id, admitted) = admitted_rx
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-    if let Some(receipt) = admitted.receipt
-        && !receipt.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
-        return Err(StatusCode::BAD_REQUEST);
+    timing.authenticate.observe(now.elapsed().as_secs_f64());
+    if let Some(receipt) = admitted.receipt {
+        let start = std::time::Instant::now();
+        let granted = receipt.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        timing.receipt.observe(start.elapsed().as_secs_f64());
+        if !granted {
+            return Err(StatusCode::BAD_REQUEST);
+        }
     }
 
-    let transactions = authorizer.authorize(admitted.transactions).await?;
+    let transactions = authorizer
+        .authorize(admitted.transactions)
+        .await
+        .inspect_err(|status| {
+            if *status == StatusCode::SERVICE_UNAVAILABLE {
+                timing.authorization_unavailable.inc();
+            }
+        })?;
     if transactions.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -647,12 +699,13 @@ mod tests {
     }
 
     fn test_router_with_background(
-        _context: impl Metrics,
+        context: impl Metrics,
         max_batch_bytes: usize,
         background_capacity: usize,
         background_bytes: usize,
     ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
         configured_router(
+            &context,
             max_batch_bytes,
             background_capacity,
             background_bytes,
@@ -662,6 +715,7 @@ mod tests {
     }
 
     fn configured_router(
+        context: &impl Metrics,
         max_batch_bytes: usize,
         background_capacity: usize,
         background_bytes: usize,
@@ -678,7 +732,7 @@ mod tests {
             strategy: Sequential,
             account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
             ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
-            admitter: admission.map(Admitter::new),
+            admitter: admission.map(|a| Admitter::new(a, context)),
             authorizer,
         });
 
@@ -855,6 +909,7 @@ mod tests {
             ..admission()
         };
         let (app, receiver) = configured_router(
+            context,
             MIN_RESERVATION + 2 * MAC_TRANSACTION_BYTES,
             usize::MAX,
             0,
@@ -895,12 +950,13 @@ mod tests {
             digests,
             result,
             lane: actual_lane,
-            ingest_result: None,
+            ingest_result: Some(accepted),
             ..
         }) = timeout(TEST_TIMEOUT, receiver.recv()).await.unwrap()
         else {
             panic!("expected a blocking submission");
         };
+        accepted.send(super::IngestStatus::Accepted).unwrap();
         assert_eq!(actual_lane, lane);
         assert_eq!(transactions.len(), expected.len());
         for ((transaction, digest), envelope) in transactions.iter().zip(digests).zip(expected) {
@@ -915,7 +971,7 @@ mod tests {
 
     #[test]
     fn original_mac_routes_authorized_rows_and_refuses_invalid_envelopes() {
-        runtime::Runner::default().start(|_| async move {
+        runtime::Runner::default().start(|context| async move {
             let expected = original_submission(1, VALIDATOR);
             let second = original_submission(2, VALIDATOR);
             let third = original_submission(3, VALIDATOR);
@@ -929,6 +985,7 @@ mod tests {
                 allow(rows)
             });
             let (app, mut receiver) = configured_router(
+                &context,
                 MIN_RESERVATION + 3 * MAC_TRANSACTION_BYTES,
                 MIN_RESERVATION + 3 * MAC_TRANSACTION_BYTES,
                 0,
@@ -965,10 +1022,11 @@ mod tests {
 
     #[test]
     fn mac_requests_bound_chunked_bytes_rows_and_background_budget() {
-        runtime::Runner::default().start(|_| async move {
+        runtime::Runner::default().start(|context| async move {
             let budget = MIN_RESERVATION + MAC_TRANSACTION_BYTES * 2;
             let body = vec![original_submission(1, VALIDATOR); 2].encode();
             let (too_small, mut unused) = configured_router(
+                &context.child("small"),
                 budget - 1,
                 usize::MAX,
                 0,
@@ -992,6 +1050,7 @@ mod tests {
                 ),
             );
             let (app, mut receiver) = configured_router(
+                &context,
                 budget,
                 budget,
                 1,
@@ -1198,8 +1257,9 @@ mod tests {
 
     #[test]
     fn signed_endpoints_require_wots_and_mac_endpoints_require_tagged_transactions() {
-        runtime::Runner::default().start(|_| async move {
+        runtime::Runner::default().start(|context| async move {
             let (app, mut receiver) = configured_router(
+                &context,
                 MIN_RESERVATION + 4096,
                 usize::MAX,
                 0,

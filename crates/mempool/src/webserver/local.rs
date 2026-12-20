@@ -4,7 +4,9 @@ use axum::http::StatusCode;
 use commonware_codec::Encode;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets};
+use commonware_runtime::telemetry::metrics::{
+    Counter, Histogram, MetricsExt as _, histogram::Buckets,
+};
 use commonware_storage::Context;
 use constantinople_auth::{
     PublicKey, Submission,
@@ -24,6 +26,10 @@ const PENDING_BATCHES: usize = 8;
 pub struct LocalAdmission {
     pub(super) node: Arc<Node>,
     commits: mpsc::Sender<Commit>,
+    wait: Histogram,
+    screen_duration: Histogram,
+    pressure: Counter,
+    closed: Counter,
 }
 
 /// A local upload whose channel MAC and designated proposer were verified.
@@ -32,6 +38,9 @@ pub(super) struct Authenticated<'a, H: Hasher> {
     pub user: PublicKey,
     pub digest: [u8; 32],
 }
+
+/// Space for a durable decision, acquired before starting the CPU job.
+pub(super) struct Slot(mpsc::OwnedPermit<Commit>);
 
 struct Commit {
     checks: Vec<Check>,
@@ -50,6 +59,7 @@ impl LocalAdmission {
             Buckets::NETWORK,
         );
         let batches = context.counter("admission_batches", "Local MAC batches durably decided");
+        let writer = context.name();
         let _writer = tokio::spawn(async move {
             let mut group = Vec::with_capacity(PENDING_BATCHES);
             while requests.recv_many(&mut group, PENDING_BATCHES).await != 0 {
@@ -69,27 +79,63 @@ impl LocalAdmission {
                         }
                     }
                     Err(error) => {
-                        tracing::error!(context = %context.name().label, %error, "admission log failed");
+                        tracing::error!(context = %writer.label, %error, "admission log failed");
                         break;
                     }
                 }
             }
         });
-        Self { node, commits }
+        Self {
+            node,
+            commits,
+            wait: context.histogram(
+                "reservation_duration",
+                "Seconds waiting for a local admission writer slot",
+                Buckets::NETWORK,
+            ),
+            screen_duration: context.histogram(
+                "screen_duration",
+                "Seconds screening one local MAC batch across the ingress pool",
+                Buckets::NETWORK,
+            ),
+            pressure: context.counter(
+                "reservation_waits",
+                "Requests queued because all admission slots were busy",
+            ),
+            closed: context.counter(
+                "writer_closed",
+                "Requests refused because the admission writer stopped",
+            ),
+        }
     }
 
-    /// All envelopes in the batch have already been authenticated. Reserve
-    /// space before screening so even a disconnected client cannot interrupt
-    /// the handoff to the log. Only the durable batch verdict is observable.
+    /// Wait asynchronously, without occupying a worker. A disconnect can
+    /// cancel this wait. Once screening starts, the CPU job owns the slot.
+    pub(super) async fn reserve(&self) -> Result<Slot, StatusCode> {
+        let now = std::time::Instant::now();
+        let slot = match self.commits.clone().try_reserve_owned() {
+            Ok(slot) => slot,
+            Err(error) => {
+                self.pressure.inc();
+                error.into_inner().reserve_owned().await.map_err(|_| {
+                    self.closed.inc();
+                    StatusCode::SERVICE_UNAVAILABLE
+                })?
+            }
+        };
+        self.wait.observe(now.elapsed().as_secs_f64());
+        Ok(Slot(slot))
+    }
+
+    /// All envelopes have passed channel authentication. No screening
+    /// verdict leaves the writer until the corresponding log sync completes.
     pub(super) fn screen<H: Hasher>(
         &self,
+        slot: Slot,
         rows: Vec<Authenticated<'_, H>>,
         strategy: &impl Strategy,
-    ) -> Result<oneshot::Receiver<bool>, StatusCode> {
-        let slot = self
-            .commits
-            .try_reserve()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    ) -> oneshot::Receiver<bool> {
+        let now = std::time::Instant::now();
         let checks = strategy.map_collect_vec(rows, |row| Check {
             user: row.user,
             digest: row.digest,
@@ -101,8 +147,9 @@ impl LocalAdmission {
             ),
         });
         let (result, receipt) = oneshot::channel();
-        slot.send(Commit { checks, result });
-        Ok(receipt)
+        slot.0.send(Commit { checks, result });
+        self.screen_duration.observe(now.elapsed().as_secs_f64());
+        receipt
     }
 }
 
@@ -153,6 +200,22 @@ mod tests {
                 NodeKeys::generate(&mut test_rng()).remove(0),
             ));
             let admission = LocalAdmission::new(writer, node, log);
+            // Pressure before screening waits for capacity instead of causing
+            // a client retry. Cancelling a reservation releases its slot.
+            let mut slots = Vec::new();
+            for _ in 0..PENDING_BATCHES {
+                slots.push(admission.reserve().await.unwrap());
+            }
+            let mut waiting = std::pin::pin!(admission.reserve());
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(slots.pop());
+            drop(waiting.await.unwrap());
+            drop(slots);
+            assert!(has_metric_value(
+                &context.encode(),
+                "reservation_waits_total",
+                1
+            ));
             let send = |user, id, passes| {
                 let (result, receipt) = oneshot::channel();
                 let checks = vec![Check {

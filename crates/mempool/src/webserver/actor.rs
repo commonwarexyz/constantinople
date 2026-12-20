@@ -927,7 +927,8 @@ where
         let background_capacity = max_pool_bytes - max_propose_bytes;
         let background_bytes = Arc::new(AtomicUsize::new(0));
         let app_state = Arc::new(http::AppState {
-            admitter: admission.map(Admitter::new),
+            admitter: admission
+                .map(|a| Admitter::new(a, &context.as_present().child("mac_ingress"))),
             authorizer,
             mailbox,
             namespace,
