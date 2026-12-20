@@ -32,10 +32,11 @@ Run these commands from the repository root. The build recipe extracts each
 revision to a fresh directory, applies the same measurement patch and records
 the commit, compiler, flags and binary hashes. The default CPU is AMD Zen 5.
 Use the optional third argument `native` for local testing on another CPU.
-Sequential builds can share a Cargo target directory. Extraction uses fresh
-file timestamps so switching to an older commit also invalidates local
-crates. Give concurrent builds separate target directories to isolate their
-executables and recorded hashes.
+Extraction uses fresh timestamps so switching to an older commit also
+invalidates local crates. With `flock`, recipes sharing `CARGO_TARGET_DIR`
+serialize extraction, compilation and executable capture. Otherwise each
+build uses its own target directory. Use a dedicated benchmark target to
+keep other Cargo invocations separate.
 
 ```sh
 just -f benchmarks/mac/justfile build 95feeac target/control
