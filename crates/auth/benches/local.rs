@@ -49,11 +49,21 @@ fn measure(c: &mut Criterion) {
         b.iter(|| nodes[1].issue(black_box(&request), &keys[1]).unwrap())
     });
 
-    // Same 82-byte message and precomputed digest provided by the transaction layer.
-    let msg = [7; 82];
-    let digest = [8; 32];
+    // The transaction layer supplies the 81-byte payment without the block
+    // frame's length prefix. Use a different nonce for the mismatched field.
+    let mut msg = [0; 81];
+    msg[0] = 0x80; // Local MAC, proposer 0.
+    msg[1..33].copy_from_slice(public.as_ref());
+    msg[33..65].fill(7);
+    msg[72] = 1;
+    let mut other = msg;
+    other[80] = 1;
+    let digest = *blake3::hash(&msg).as_bytes();
     let local = wallet.submit(&keys[0], (), &msg, &digest);
-    let legacy = Submission::new(&keys, proposer, (), &digest);
+    let mut short = msg;
+    short[0] = 2;
+    let short_digest = *blake3::hash(&short).as_bytes();
+    let legacy = Submission::new(&keys, proposer, (), &short_digest);
     let x = local.authenticator.column_fields().get(1).unwrap();
     assert!(nodes[0].screen(public, &msg, &local.authenticator));
     assert_eq!(nodes[1].score(proposer, public, &msg, &x), CAP);
@@ -73,22 +83,22 @@ fn measure(c: &mut Criterion) {
         b.iter(|| nodes[1].score(proposer, public, black_box(&msg), &x))
     });
     c.bench_function("local/voter_mismatch", |b| {
-        b.iter(|| nodes[1].score(proposer, public, black_box(&[9; 82]), &x))
+        b.iter(|| nodes[1].score(proposer, public, black_box(&other), &x))
     });
     c.bench_function("legacy/wallet", |b| {
-        b.iter(|| Submission::new(black_box(&keys), proposer, (), &digest))
+        b.iter(|| Submission::new(black_box(&keys), proposer, (), &short_digest))
     });
     c.bench_function("legacy/proposer", |b| {
         b.iter(|| {
             legacy
-                .admit(proposer, &keys[0], black_box(&digest), VALIDATORS)
+                .admit(proposer, &keys[0], black_box(&short_digest), VALIDATORS)
                 .unwrap()
         })
     });
     let bits = tag_bits(VALIDATORS as u32);
     let expected = legacy.authenticator.get(1).unwrap();
     c.bench_function("legacy/voter", |b| {
-        b.iter(|| keys[1].tag.tag(proposer, black_box(&digest), bits) == expected)
+        b.iter(|| keys[1].tag.tag(proposer, black_box(&short_digest), bits) == expected)
     });
 }
 
