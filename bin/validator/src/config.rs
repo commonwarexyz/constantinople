@@ -888,6 +888,12 @@ mod tests {
 
     impl Cluster {
         fn new(primary_count: u64, secondary_count: u64) -> Self {
+            let mut cluster = Self::without_vote_schedule(primary_count, secondary_count);
+            cluster.vote_schedule_hex = hex(&rosters(&cluster.primary_keys, 1).encode());
+            cluster
+        }
+
+        fn without_vote_schedule(primary_count: u64, secondary_count: u64) -> Self {
             let primary_signers = (0..primary_count)
                 .map(PrivateKey::from_seed)
                 .collect::<Vec<_>>();
@@ -903,13 +909,12 @@ mod tests {
                 .map(Signer::public_key)
                 .collect::<Vec<_>>();
 
-            let vote_schedule = rosters(&primary_keys, 1);
             Self {
                 primary_signers,
                 primary_keys,
                 secondary_signers,
                 secondary_keys,
-                vote_schedule_hex: hex(&vote_schedule.encode()),
+                vote_schedule_hex: String::new(),
             }
         }
 
@@ -1088,7 +1093,9 @@ mod tests {
 
     #[test]
     fn mac_config_binds_secrets_to_the_deployment_and_voter_ordinal() {
-        let cluster = Cluster::new(MAC_VALIDATORS as u64, 1);
+        // decode_mac uses the identity roster directly. Generating two WOTS+C
+        // trees for each of the 50 primaries would test no part of that path.
+        let cluster = Cluster::without_vote_schedule(MAC_VALIDATORS as u64, 1);
         let signer = &cluster.primary_keys[0];
         let mut primary = cluster.primary_keys.clone();
         primary.sort_unstable();
