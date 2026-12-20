@@ -38,7 +38,7 @@ use commonware_runtime::{
 use commonware_storage::{mmr, qmdb::current::proof::OpsRootWitness};
 use commonware_utils::{Participant, ordered::Set};
 use constantinople_auth::{approval::Committee, local::VALIDATORS};
-use constantinople_primitives::SealedBlock;
+use constantinople_primitives::{SealedBlock, approval::Fallback};
 use std::{
     future::Future,
     marker::PhantomData,
@@ -187,7 +187,7 @@ where
     genesis_transactions_target: TransactionHistoryTarget<H::Digest>,
     proposed_transactions: Counter,
     mac: Option<Arc<MacAuthorization<P>>>,
-    coded_macs: Option<Arc<AtomicBool>>,
+    coded_macs: Option<Arc<Fallback>>,
     /// Whether a proposal build ends after a selection round that keeps every candidate.
     skip_final_refill: bool,
     _marker: PhantomData<(E, C, S, I)>,
@@ -286,15 +286,15 @@ where
     ///
     /// Bare MAC candidate verification checks transaction structure, WOTS+C signatures, and
     /// execution. Before signing a Notarize vote for a bare MAC candidate, every non-leader voter
-    /// must use the caller's outer gate to authenticate 41 passing reports for the exact full block.
-    /// The caller also owns durable local signing. The caller may irreversibly set `fallback` to
-    /// build new local proposals with detached certificates. Candidate verification accepts both
-    /// formats throughout the switch.
+    /// must use the caller's outer gate to authenticate 41 passing reports per bare mode for the
+    /// exact full block. The caller also owns durable local signing. The caller may irreversibly
+    /// enable detached certificates for either mode in new local proposals. Candidate verification
+    /// accepts both formats for either mode throughout the switch.
     ///
     /// # Panics
     ///
     /// Panics unless called after [`Self::with_mac`].
-    pub fn with_coded_macs(mut self, fallback: Arc<AtomicBool>) -> Self {
+    pub fn with_coded_macs(mut self, fallback: Arc<Fallback>) -> Self {
         assert!(self.mac.is_some(), "coded MACs require a MAC committee");
         self.coded_macs = Some(fallback);
         self

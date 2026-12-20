@@ -6,6 +6,9 @@
 //! Certification still checks execution and durable availability through
 //! marshal. It must not depend on recovering ephemeral reports after restart.
 
+#[cfg(test)]
+mod tests;
+
 use crate::{
     prefetch::Prefetch,
     types::{EngineActivity, EngineBlock, EngineCommitment, ShardsMailbox},
@@ -23,9 +26,12 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Committable, Digestible, Hasher, PublicKey};
 use commonware_macros::select;
-use commonware_runtime::{Clock, Spawner};
+use commonware_runtime::Spawner;
 use commonware_utils::{channel::oneshot, sync::Mutex};
-use constantinople_primitives::epoch::{EpochConfig, Schedule};
+use constantinople_primitives::{
+    approval::Fallback,
+    epoch::{EpochConfig, Schedule},
+};
 use futures::{
     FutureExt as _,
     future::{BoxFuture, Shared},
@@ -37,7 +43,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 type Decision = Shared<BoxFuture<'static, Option<bool>>>;
@@ -48,7 +53,7 @@ type Check<H, P> = dyn Fn(EngineCommitment<H, P>, EngineBlock<H, P>, bool) -> Bo
 /// The validator's private column and report service. Called once per local
 /// proposal or reconstructed candidate, never from state sync or replay.
 pub struct MacGate<H: Hasher, P: PublicKey> {
-    pub(crate) fallback: Arc<AtomicBool>,
+    pub(crate) fallback: Arc<Fallback>,
     check: Arc<Check<H, P>>,
 }
 
@@ -56,7 +61,7 @@ impl<H: Hasher, P: PublicKey> MacGate<H, P> {
     /// The Boolean argument marks the local block producer. Return Some(true)
     /// only for positive authentication, Some(false) for an invalid proposal,
     /// and None when the network has not supplied enough information.
-    pub fn new<F, Fut>(fallback: Arc<AtomicBool>, check: F) -> Self
+    pub fn new<F, Fut>(fallback: Arc<Fallback>, check: F) -> Self
     where
         F: Fn(EngineCommitment<H, P>, EngineBlock<H, P>, bool) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Option<bool>> + Send + 'static,
@@ -107,6 +112,7 @@ struct Job<H: Hasher, P: PublicKey> {
     round: Round,
     payload: EngineCommitment<H, P>,
     own: bool,
+    incomplete: Arc<AtomicBool>,
     result: Decision,
 }
 
@@ -119,7 +125,7 @@ struct Worker<E, H: Hasher, P: PublicKey> {
     jobs: Mutex<VecDeque<Job<H, P>>>,
 }
 
-impl<E: Spawner + Clock, H: Hasher, P: PublicKey> Worker<E, H, P> {
+impl<E: Spawner, H: Hasher, P: PublicKey> Worker<E, H, P> {
     fn start(
         &self,
         round: Round,
@@ -128,35 +134,38 @@ impl<E: Spawner + Clock, H: Hasher, P: PublicKey> Worker<E, H, P> {
         proposal: Option<EngineBlock<H, P>>,
     ) -> Decision {
         let own = proposal.is_some();
+        let incomplete = Arc::new(AtomicBool::new(false));
         let (mut send, recv) = oneshot::channel();
         let result = recv.map(|value| value.ok().flatten()).boxed().shared();
         {
             let mut jobs = self.jobs.lock();
-            if let Some(job) = jobs
+            if let Some(i) = jobs
                 .iter()
-                .find(|job| job.round == round && job.payload == payload)
+                .position(|j| j.round == round && j.payload == payload)
             {
-                return job.result.clone();
+                let job = &jobs[i];
+                // A speculative subscription may close before the ordinary
+                // verification arrives. A missing result is never a verdict.
+                if (!own || job.own) && !job.incomplete.load(Ordering::Acquire) {
+                    return job.result.clone();
+                }
+                jobs.remove(i);
             }
             if jobs.len() >= self.limit {
                 jobs.pop_front();
             }
-            let own = proposal.as_ref().is_some_and(|b| {
-                b.body
-                    .iter()
-                    .any(|row| row.get().is_some_and(|tx| tx.mac_fields().is_some()))
-            });
             jobs.push_back(Job {
                 round,
                 payload,
                 own,
+                incomplete: incomplete.clone(),
                 result: result.clone(),
             });
         }
 
         let block = (!own).then(|| self.shards.subscribe(payload));
         let check = self.service.check.clone();
-        self.context.child("reports").spawn(move |ctx| async move {
+        self.context.child("reports").spawn(move |_| async move {
             let work = async move {
                 let candidate = if let Some(block) = proposal {
                     block
@@ -179,30 +188,20 @@ impl<E: Spawner + Clock, H: Hasher, P: PublicKey> Worker<E, H, P> {
                 }
                 check(payload, candidate, own).await
             };
-            // A view change may cancel a waiter. The validator's single writer
-            // owns journal commits independently of all these tasks.
+            // A prefetched view can still be live after an arbitrary delay.
+            // Its bounded slot, consensus progress and the actual verify
+            // receiver own its lifetime. Journal commits run independently.
             select! {
                 _ = send.closed() => {},
-                _ = ctx.sleep(Duration::from_secs(8)) => {},
-                verdict = work => { let _ = send.send(verdict); },
+                verdict = work => {
+                    if verdict.is_none() {
+                        incomplete.store(true, Ordering::Release);
+                    }
+                    let _ = send.send(verdict);
+                },
             }
         });
         result
-    }
-
-    fn nullified(&self, round: Round) {
-        // An invalid client tag must not be able to strand every subsequent
-        // term. After our own failed proposal switch to certified admission.
-        // This only affects our own block selection, never peer validity.
-        if self
-            .jobs
-            .lock()
-            .iter()
-            .any(|job| job.own && job.round == round)
-            && !self.service.fallback.swap(true, Ordering::AcqRel)
-        {
-            tracing::warn!(%round, "switching to pre-proposal MAC authorization");
-        }
     }
 }
 
@@ -228,9 +227,7 @@ impl<E, H: Hasher, P: PublicKey, V: EpochConfig, A: Clone> Clone for Gated<E, H,
     }
 }
 
-impl<E: Spawner + Clock + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig, A>
-    Gated<E, H, P, V, A>
-{
+impl<E: Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig, A> Gated<E, H, P, V, A> {
     pub(crate) fn new(
         mut context: E,
         inner: A,
@@ -274,7 +271,7 @@ impl<E: Spawner + Clock + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig, A>
 
 impl<E, H, P, V, A> Automaton for Gated<E, H, P, V, A>
 where
-    E: Spawner + Clock,
+    E: Spawner,
     H: Hasher,
     P: PublicKey,
     V: EpochConfig,
@@ -344,7 +341,7 @@ where
 
 impl<E, H, P, V, A> CertifiableAutomaton for Gated<E, H, P, V, A>
 where
-    E: Spawner + Clock,
+    E: Spawner,
     H: Hasher,
     P: PublicKey,
     V: EpochConfig,
@@ -369,7 +366,7 @@ where
 
 impl<E, H, P, V, A> Relay for Gated<E, H, P, V, A>
 where
-    E: Spawner + Clock,
+    E: Spawner,
     H: Hasher,
     P: PublicKey,
     V: EpochConfig,
@@ -393,7 +390,7 @@ where
 
 impl<E, H, P, V, A> Reporter for Gated<E, H, P, V, A>
 where
-    E: Spawner + Clock,
+    E: Spawner,
     H: Hasher,
     P: PublicKey,
     V: EpochConfig,
@@ -402,11 +399,21 @@ where
     type Activity = EngineActivity<P, V, H>;
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Some(active) = &mut self.active {
-            if let Activity::Nullification(cert) = &activity {
-                active.worker.nullified(cert.round());
-            }
-            if matches!(activity, Activity::Notarize(_)) {
-                let _ = active.prefetch.report(activity.clone());
+            match &activity {
+                Activity::Finalization(cert) => {
+                    active.worker.jobs.lock().retain(|j| j.round > cert.round());
+                }
+                Activity::Nullification(cert) => {
+                    active
+                        .worker
+                        .jobs
+                        .lock()
+                        .retain(|j| j.round != cert.round());
+                }
+                Activity::Notarize(_) => {
+                    let _ = active.prefetch.report(activity.clone());
+                }
+                _ => {}
             }
         }
         self.inner.report(activity)

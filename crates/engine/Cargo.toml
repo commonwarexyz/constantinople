@@ -49,6 +49,7 @@ tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+commonware-p2p = { workspace = true, features = ["mocks"] }
 constantinople-primitives = { workspace = true, features = ["test-utils"] }
 # Workspace
 constantinople-mempool = { workspace = true, features = ["mocks"] }

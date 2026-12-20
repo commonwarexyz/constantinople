@@ -38,10 +38,7 @@ use constantinople_mempool::webserver::{Admission, Authorizer, LocalAdmission};
 use constantinople_primitives::{SignedTransaction, approval, epoch::Identity};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -440,15 +437,15 @@ impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn receive(
+async fn receive<S: Sender<Name = Identity>>(
     mut receiver: impl Receiver<Name = Identity>,
     peers: Set<Identity>,
     pending: Pending,
     inbox: Arc<Inbox>,
     me: Participant,
-    mut sender: impl Sender<Name = Identity>,
+    mut sender: S,
     transport: dispersal::Metrics,
-    router: Option<coded::Router>,
+    network: Option<coded::Network<S>>,
 ) {
     let mut parts = dispersal::Parts::default();
     while let Ok((peer, mut bytes)) = receiver.recv().await {
@@ -456,9 +453,9 @@ async fn receive(
             continue;
         };
         match u8::read(&mut bytes) {
-            Ok(kind @ (coded::COLUMN | coded::REPORT)) => {
-                if let Some(router) = &router {
-                    router.receive(peer, kind, bytes);
+            Ok(kind @ (coded::COLUMN | coded::REPORT | coded::GET_COLUMN | coded::GET_REPORT)) => {
+                if let Some(network) = &network {
+                    network.receive(peer, kind, bytes);
                 }
             }
             Ok(COLUMN) => {
@@ -681,7 +678,7 @@ where
     });
     let pending = Pending::default();
     let transport = dispersal::Metrics::new(&context);
-    let fallback = Arc::new(AtomicBool::new(!coded));
+    let fallback = Arc::new(approval::Fallback::default());
     let (gate, writer) = if coded {
         let (gate, writer) = coded::open(
             &context,
@@ -723,7 +720,10 @@ where
     });
     let authorizer = Authorizer::new(move |rows| {
         let collector = collector.clone();
-        let certified = fallback.load(Ordering::Acquire);
+        let certified = !coded
+            || rows
+                .first()
+                .is_none_or(|(tx, _)| fallback.requires_proof(tx.is_local_mac()));
         async move {
             if certified {
                 return collector.authorize(rows).await;
@@ -768,7 +768,7 @@ where
         me,
         sender,
         transport,
-        writer.as_ref().map(|writer| writer.net.router.clone()),
+        writer.as_ref().map(|writer| writer.net.clone()),
     ));
     let writer = tokio::spawn(responder.run(inbox, writer));
     let task = Box::pin(async move {

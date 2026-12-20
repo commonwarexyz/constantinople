@@ -32,7 +32,7 @@ pub type SuperTree<P = Identity, V = VoteTree> = EpochSuperTree<P, WotsCBlake3W2
 
 /// In this namespace every follower checks a quorum of reports on the
 /// reconstructed payment body before it can notarize a MAC proposal.
-pub const CODED_MAC_NAMESPACE: &[u8] = b"constantinople_CONSENSUS_coded_mac_v1";
+pub const CODED_MAC_NAMESPACE: &[u8] = b"constantinople_CONSENSUS_coded_mac_v2";
 pub const CONSENSUS_NAMESPACE: &[u8] = b"constantinople_CONSENSUS";
 /// Two votes per successful view leave half of the tree for retries and skipped views.
 pub const EPOCH_LENGTH: u64 = 256;

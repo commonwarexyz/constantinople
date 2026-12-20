@@ -30,10 +30,7 @@ use constantinople_primitives::{
 };
 use futures::TryFutureExt as _;
 use rand::{CryptoRng, Rng};
-use std::{
-    future::Future,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{future::Future, sync::Arc};
 use tracing::{Instrument as _, error, info, info_span, warn};
 
 impl<E, H, C, S, P, I, St> Application<E, H, C, S, P, I, St>
@@ -90,10 +87,9 @@ where
             return Ok(None);
         }
 
-        // Hold the admission mode fixed even if fallback starts during a mempool refill.
+        // Hold both admission modes fixed across all mempool refills.
         let mac_mode = match &self.coded_macs {
-            Some(fallback) if fallback.load(Ordering::Acquire) => MacProposalMode::Fallback,
-            Some(_) => MacProposalMode::Coded,
+            Some(fallback) => MacProposalMode::Coded(fallback.snapshot()),
             None if self.mac.is_some() => MacProposalMode::Detached,
             None => MacProposalMode::Disabled,
         };
@@ -166,11 +162,19 @@ where
             let Some(result) = self
                 .strategy
                 .spawn(body.len(), move |strategy| {
-                    if mac_mode == MacProposalMode::Coded {
+                    if let MacProposalMode::Coded(fallback) = mac_mode {
+                        let size = if fallback == approval::FallbackSnapshot::default() {
+                            body_size
+                        } else {
+                            if !fallback.attach(Arc::make_mut(&mut body).as_mut_slice()) {
+                                return None;
+                            }
+                            body.encode_size()
+                        };
                         return approval::verify_coded(
                             namespace, &body, &committee, proposer, &strategy,
                         )
-                        .then_some((body, body_size));
+                        .then_some((body, size));
                     }
                     (approval::attach(Arc::make_mut(&mut body).as_mut_slice())
                         && approval::verify(namespace, &body, &committee, proposer, &strategy))

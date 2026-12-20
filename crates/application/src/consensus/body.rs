@@ -36,21 +36,19 @@ where
                 return Err(MALFORMED_TRANSACTION);
             }
             if let Some((committee, proposer)) = mac {
-                // A proof anywhere requires detached verification of every MAC. A bare body
-                // in a coded deployment gets a structural check before the outer vote gate.
-                let has_proofs = transactions.iter().any(LazySignedTransaction::has_approval);
-                if has_proofs || coded_macs {
-                    let valid = if has_proofs {
-                        approval::verify(namespace, transactions, &committee, proposer, &strategy)
-                    } else {
-                        approval::verify_coded(
-                            namespace,
-                            transactions,
-                            &committee,
-                            proposer,
-                            &strategy,
-                        )
-                    };
+                if coded_macs {
+                    let valid = approval::verify_coded(
+                        namespace,
+                        transactions,
+                        &committee,
+                        proposer,
+                        &strategy,
+                    );
+                    return valid.then_some(()).ok_or(INVALID_APPROVAL);
+                }
+                if transactions.iter().any(LazySignedTransaction::has_approval) {
+                    let valid =
+                        approval::verify(namespace, transactions, &committee, proposer, &strategy);
                     return valid.then_some(()).ok_or(INVALID_APPROVAL);
                 }
             }

@@ -48,11 +48,25 @@ boundary re-proposal follows Marshal's own boundary test. Speculative
 work in a stable term is limited to authenticated proposals extending
 the voter's current verification window.
 
-A bad client tag can cost a proposal its view. After a nullification of
-its own pending coded proposal, a proposer switches to pre-proposal
-reports for the lifetime of its process. Peers validate either complete
-format independently of their own switch. A block with any attached
-proof requires full detached evidence for every MAC row.
+Voters request missing reports from their signers and missing private
+columns from the proposer. A bounded cache serves only the requester's
+column. A canceled wait leaves the journal writer running. A delayed
+prefetch can be retried when the voter reaches that view. Local reports
+use a sparse list of positions and scores when that is smaller than a
+dense vector. Only the coded report decoder accepts this representation.
+
+A bad client tag can cost a proposal its view. When 41 verified reports
+reject a row in its own proposal, the proposer switches that MAC mode to
+pre-proposal reports for the lifetime of its process. A timeout or
+nullification alone leaves the mode unchanged. A proposal takes one
+snapshot for all pool refills. Peers check each mode independently of
+their own setting. For a given mode, all rows must carry complete
+detached evidence as a group or all must pass the coded vote gate.
+
+Use a fresh signing schedule for the coded consensus namespace. Light
+clients pin the same domain alongside the trusted genesis checkpoint and
+keep it through every epoch transition. The checkpoint alone does not
+identify the domain.
 
 A finalized block authenticates the header, including the account state and
 ordered transaction history roots. As with WOTS+C, replay can trust finality

@@ -72,12 +72,11 @@ use std::{future::Future, sync::Arc, time::Duration};
 use tracing::{Instrument as _, info_span};
 
 /// The MAC rows a local proposal can select, fixed across all of its mempool refills.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum MacProposalMode {
     Disabled,
     Detached,
-    Coded,
-    Fallback,
+    Coded(approval::FallbackSnapshot),
 }
 
 pub(super) struct ProposalExecution<E, H, S>
@@ -364,17 +363,18 @@ where
                         let count = candidates.len();
                         // The pool can still hold rows from the other mode. Drop them before
                         // computing the proposal's transfer plan or detached proof reservation.
-                        if matches!(mac_mode, MacProposalMode::Coded | MacProposalMode::Fallback) {
+                        if let MacProposalMode::Coded(fallback) = mac_mode {
+                            let bare_only = fallback == approval::FallbackSnapshot::default();
                             candidates.retain(|lazy| {
                                 !lazy.has_approval()
                                     && lazy.get().is_some_and(|tx| {
                                         !tx.is_mac()
-                                            || match mac_mode {
-                                                MacProposalMode::Coded => tx.mac_fields().is_some(),
-                                                MacProposalMode::Fallback => {
-                                                    tx.has_mac_authorization()
-                                                }
-                                                _ => true,
+                                            || if !bare_only
+                                                && fallback.requires_proof(tx.is_local_mac())
+                                            {
+                                                tx.has_mac_authorization()
+                                            } else {
+                                                tx.mac_fields().is_some()
                                             }
                                     })
                             });
@@ -459,11 +459,7 @@ where
                 move |_: S| {
                     span.in_scope(|| {
                         let applied = selection.apply(&prepared);
-                        let detached = matches!(
-                            mac_mode,
-                            MacProposalMode::Detached | MacProposalMode::Fallback
-                        );
-                        let mut included = if detached {
+                        let mut included = if matches!(mac_mode, MacProposalMode::Detached) {
                             approval::reservation(&candidates)
                         } else {
                             0
@@ -471,6 +467,7 @@ where
                         let mut framed = 0usize;
                         let mut dropped = 0usize;
                         let mut kept_mac = false;
+                        let previous_len = body.len();
                         let mut candidates = candidates.into_iter();
                         for (prepared, &kept) in prepared.into_iter().zip(&applied) {
                             let transaction =
@@ -488,10 +485,14 @@ where
                                 dropped += size;
                                 // A dropped MAC payment becomes a positional hole in the
                                 // group proof. Keep its raw bytes reserved for this refill.
-                                if is_mac && mac_mode != MacProposalMode::Coded {
+                                if is_mac && !matches!(mac_mode, MacProposalMode::Coded(_)) {
                                     included += size;
                                 }
                             }
+                        }
+                        if let MacProposalMode::Coded(fallback) = mac_mode {
+                            // Charge surviving detached groups, including their omitted positions.
+                            included += fallback.reservation(&body[previous_len..]);
                         }
                         (
                             selection, body, accepted, included, framed, dropped, kept_mac,

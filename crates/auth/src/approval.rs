@@ -5,8 +5,8 @@ use crate::{
     local::{Network, QUORUM, VALIDATORS},
     mixed_status,
 };
-use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
+use bytes::{Buf as _, BufMut};
+use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Input, Read, ReadExt, Write};
 use commonware_cryptography::{Signer as _, Verifier as _};
 use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey, PublicKey, Signature};
 use commonware_parallel::Strategy;
@@ -99,13 +99,20 @@ pub struct Vote {
 
 impl Vote {
     /// Upper bound for one honest report in the coded proposal protocol.
+    ///
+    /// Compact sparse partial-score reports are emitted only when strictly smaller
+    /// than the dense five-bit encoding, so this bound remains valid for every form.
     pub fn coded_limit(count: usize) -> usize {
         // Signer, at most three header bytes, five bits per row, signature.
         1 + 3 + (5 * count.min(MAX_ENTRIES)).div_ceil(8) + Signature::<FnDsa512>::SIZE
     }
 
     /// Sign a positive or negative report only after the first decision is durable.
+    ///
+    /// Dense partial-score reports are compacted into the coded-only sparse form
+    /// whenever that encoding is strictly smaller on the wire.
     pub fn sign_coded(secret: &Secret, signer: Participant, id: &Id, report: Report) -> Self {
+        let report = report.into_coded();
         let signature = secret.sign(CODED_VOTE_DOMAIN, &vote_message(signer, id, &report));
         Self {
             signer,
@@ -129,6 +136,23 @@ impl Vote {
             })
     }
 
+    /// Read a coded-block vote, accepting compact sparse partial-score reports
+    /// that the detached [`Vote`] decoder rejects.
+    pub fn read_coded(buf: &mut impl Buf) -> Result<Self, Error> {
+        read_vote(buf, true)
+    }
+
+    /// Decode a complete coded-block vote, rejecting any trailing bytes.
+    pub fn decode_coded(buf: impl Input) -> Result<Self, Error> {
+        let mut buf = buf.into();
+        let vote = Self::read_coded(&mut buf)?;
+        let remaining = buf.remaining();
+        if remaining > 0 {
+            return Err(Error::ExtraData(remaining));
+        }
+        Ok(vote)
+    }
+
     /// Maximum encoded size produced by the report constructors for a supported batch.
     /// A transport with a smaller certificate budget can cap incoming votes at this size.
     pub const MAX_BATCH_ENCODED_SIZE: usize = {
@@ -141,6 +165,7 @@ impl Vote {
 
     /// Signs a report for a batch subject under the given signer ordinal.
     pub fn sign(secret: &Secret, signer: Participant, subject: &Id, report: Report) -> Self {
+        let report = report.into_detached();
         let signature = secret.sign(VOTE_DOMAIN, &vote_message(signer, subject, &report));
         Self {
             signer,
@@ -151,16 +176,17 @@ impl Vote {
 
     /// Verifies this report under the key at its signer ordinal.
     pub fn verify(&self, committee: &Committee, subject: &Id) -> bool {
-        committee
-            .keys
-            .get(usize::from(self.signer))
-            .is_some_and(|key| {
-                key.verify(
-                    VOTE_DOMAIN,
-                    &vote_message(self.signer, subject, &self.report),
-                    &self.signature,
-                )
-            })
+        !self.report.is_coded_only()
+            && committee
+                .keys
+                .get(usize::from(self.signer))
+                .is_some_and(|key| {
+                    key.verify(
+                        VOTE_DOMAIN,
+                        &vote_message(self.signer, subject, &self.report),
+                        &self.signature,
+                    )
+                })
     }
 
     /// Consume an authenticated vote so neither its signer nor its report can
@@ -211,19 +237,28 @@ impl EncodeSize for Vote {
     }
 }
 
+fn read_vote(buf: &mut impl Buf, allow_coded: bool) -> Result<Vote, Error> {
+    let signer = Participant::read(buf)?;
+    if usize::from(signer) >= VALIDATORS {
+        return Err(Error::Invalid("ApprovalVote", "signer out of range"));
+    }
+    let report = if allow_coded {
+        Report::read_coded(buf)?
+    } else {
+        Report::read(buf)?
+    };
+    Ok(Vote {
+        signer,
+        report,
+        signature: Signature::read(buf)?,
+    })
+}
+
 impl Read for Vote {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        let signer = Participant::read(buf)?;
-        if usize::from(signer) >= VALIDATORS {
-            return Err(Error::Invalid("ApprovalVote", "signer out of range"));
-        }
-        Ok(Self {
-            signer,
-            report: Report::read(buf)?,
-            signature: Signature::read(buf)?,
-        })
+        read_vote(buf, false)
     }
 }
 
@@ -670,5 +705,245 @@ mod tests {
             largest_batch_vote.encode_size(),
             Vote::MAX_BATCH_ENCODED_SIZE,
         );
+    }
+
+    #[test]
+    fn coded_vote_compacts_sparse_97k_and_detached_decoder_rejects_it() {
+        let network = test_network(2);
+        let secrets: Vec<_> = (0..VALIDATORS)
+            .map(|signer| Secret::decode(Copying(&[signer as u8; 32])).unwrap())
+            .collect();
+        let keys: Vec<_> = secrets.iter().map(Signer::public_key).collect();
+        let committee = Committee::new(network, keys, true, true).unwrap();
+        let proposer = Participant::new(3);
+        let batch = subject(network, proposer, true, &[[9; 32]]);
+        let id = coded_subject(b"coded sparse commitment", &batch);
+        let signer = Participant::new(5);
+
+        let entries = 97_000;
+        let mut scores = vec![CAP; entries];
+        scores[entries - 1] = 18;
+        let dense_report = Report::scored(&scores);
+        let dense_vote = Vote::sign(&secrets[5], signer, &batch, dense_report.clone());
+        assert_eq!(
+            dense_vote.encode_size(),
+            1 + 3 + (entries * 5).div_ceil(8) + Signature::<FnDsa512>::SIZE
+        );
+        assert_eq!(dense_vote.encode_size(), Vote::coded_limit(entries));
+
+        // Vote::sign_coded transforms the dense report into the coded-only sparse form.
+        let coded = Vote::sign_coded(&secrets[5], signer, &id, dense_report);
+        let encoded = coded.encode();
+        assert_eq!(encoded.len(), coded.encode_size());
+        assert_eq!(encoded.len(), 1 + 8 + Signature::<FnDsa512>::SIZE);
+        assert!(encoded.len() < Vote::coded_limit(entries));
+
+        // Coded decoder roundtrips and verifies; detached decoders reject it.
+        let decoded = Vote::decode_coded(encoded.clone()).unwrap();
+        assert_eq!(decoded, coded);
+        assert!(decoded.verify_coded(&committee, &id));
+        assert!(!decoded.verify(&committee, &id));
+        assert!(Vote::decode(encoded.clone()).is_err());
+        assert!(Report::decode(coded.report.encode()).is_err());
+
+        // Trailing bytes and out-of-range signer fail decode_coded.
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert!(Vote::decode_coded(trailing).is_err());
+        let mut bad_signer = encoded.to_vec();
+        bad_signer[0] = VALIDATORS as u8;
+        assert!(Vote::decode_coded(bad_signer).is_err());
+
+        // Flipping bit 1 of the entry byte turns score 18 into valid score 16,
+        // which still decodes cleanly as sparse but must fail coded verification.
+        let mut tampered = encoded.to_vec();
+        tampered[5] ^= 0x02;
+        let tampered_vote = Vote::decode_coded(tampered).unwrap();
+        assert!(!tampered_vote.verify_coded(&committee, &id));
+
+        // Detached Certificate::decode rejects any vote carrying a coded-only report.
+        let mut cert_votes: Vec<_> = (0..QUORUM)
+            .map(|s| {
+                Vote::sign(
+                    &secrets[s],
+                    Participant::from_usize(s),
+                    &batch,
+                    Report::empty(),
+                )
+            })
+            .collect();
+        cert_votes[5] = coded.clone();
+        let coded_cert = Certificate::new(cert_votes).unwrap();
+        assert!(Certificate::decode(coded_cert.encode()).is_err());
+
+        // Passing a coded sparse report into detached Vote::sign restores exact detached wire.
+        let re_detached = Vote::sign(&secrets[5], signer, &batch, coded.report.clone());
+        assert_eq!(re_detached.encode(), dense_vote.encode());
+        assert_eq!(Vote::decode(re_detached.encode()).unwrap(), dense_vote);
+        assert!(re_detached.verify(&committee, &batch));
+
+        // Even an in-memory VOTE_DOMAIN signature over a coded-only report is rejected by verify.
+        let forged_detached = Vote {
+            signer,
+            report: coded.report,
+            signature: secrets[5].sign(VOTE_DOMAIN, &vote_message(signer, &batch, &decoded.report)),
+        };
+        assert!(!forged_detached.verify(&committee, &batch));
+        assert!(!forged_detached.verify_coded(&committee, &batch));
+        assert!(Vote::decode(forged_detached.encode()).is_err());
+    }
+
+    #[test]
+    fn coded_quorum_reduces_97k_sparse_reports_at_226_threshold() {
+        let network = test_network(3);
+        let secrets: Vec<_> = (0..VALIDATORS)
+            .map(|signer| Secret::decode(Copying(&[signer as u8; 32])).unwrap())
+            .collect();
+        let keys: Vec<_> = secrets.iter().map(Signer::public_key).collect();
+        let committee = Committee::new(network, keys, true, true).unwrap();
+        let proposer = Participant::new(1);
+        let batch = subject(network, proposer, true, &[[4; 32]]);
+        let id = coded_subject(b"coded 97k quorum", &batch);
+
+        let entries = 97_000;
+        let mut one_18 = vec![CAP; entries];
+        one_18[entries - 1] = 18;
+        let report_18 = Report::scored(&one_18);
+
+        // Honest 9-disagreement case: 9 sparse votes + 32 empty votes, all <= coded_limit.
+        let votes: Vec<_> = (0..QUORUM)
+            .map(|s| {
+                let report = if s < 9 {
+                    report_18.clone()
+                } else {
+                    Report::empty()
+                };
+                let vote = Vote::sign_coded(&secrets[s], Participant::from_usize(s), &id, report);
+                assert!(vote.encode_size() < Vote::coded_limit(entries));
+                let decoded = Vote::decode_coded(vote.encode()).unwrap();
+                assert!(decoded.verify_coded(&committee, &id));
+                decoded
+            })
+            .collect();
+        assert!(
+            Certificate::new(votes.clone())
+                .unwrap()
+                .all_approved(true, entries)
+        );
+
+        // Duplicate signer cannot form a quorum.
+        let mut dup = votes;
+        dup[1].signer = dup[0].signer;
+        assert!(Certificate::new(dup).is_none());
+
+        // Exact 226 vs 225 boundary over 97k entries using sparse + rejected reports.
+        let mut reject_last = vec![true; entries];
+        reject_last[entries - 1] = false;
+        let rejected = Report::new(&reject_last);
+        let mut one_17 = vec![CAP; entries];
+        one_17[entries - 1] = 17;
+        let mut one_16 = vec![CAP; entries];
+        one_16[entries - 1] = 16;
+
+        let make_quorum = |score_11: Report| -> Certificate {
+            let votes = (0..QUORUM)
+                .map(|s| {
+                    let report = if s < 11 {
+                        Report::empty()
+                    } else if s == 11 {
+                        score_11.clone()
+                    } else {
+                        rejected.clone()
+                    };
+                    let vote =
+                        Vote::sign_coded(&secrets[s], Participant::from_usize(s), &id, report);
+                    Vote::decode_coded(vote.encode()).unwrap()
+                })
+                .collect();
+            Certificate::new(votes).unwrap()
+        };
+        let mut at_226 = make_quorum(Report::scored(&one_17));
+        assert!(at_226.all_approved(true, entries));
+        assert!(!make_quorum(Report::scored(&one_16)).all_approved(true, entries));
+
+        // Wrong-shape sparse report in slot 0 contributes zero and drops 226 to 207.
+        let mut wrong_len = vec![CAP; entries - 1];
+        wrong_len[0] = 18;
+        at_226.votes[0] = Vote::sign_coded(
+            &secrets[0],
+            Participant::new(0),
+            &id,
+            Report::scored(&wrong_len),
+        );
+        assert!(!at_226.all_approved(true, entries));
+
+        // Short-tag mode: score 18 in sparse reports is NOT a full approval.
+        let small = 10;
+        let mut partial_short = vec![CAP; small];
+        partial_short[0] = 18;
+        let short_votes: Vec<_> = (0..QUORUM)
+            .map(|s| {
+                let report = if s < 18 {
+                    Report::empty()
+                } else {
+                    Report::scored(&partial_short)
+                };
+                let vote = Vote::sign_coded(&secrets[s], Participant::from_usize(s), &id, report);
+                Vote::decode_coded(vote.encode()).unwrap()
+            })
+            .collect();
+        assert!(
+            !Certificate::new(short_votes.clone())
+                .unwrap()
+                .all_approved(false, small)
+        );
+        let mut pass_short = short_votes;
+        pass_short[18] = Vote::sign_coded(&secrets[18], Participant::new(18), &id, Report::empty());
+        assert!(
+            Certificate::new(pass_short)
+                .unwrap()
+                .all_approved(false, small)
+        );
+    }
+
+    #[test]
+    fn coded_limit_bounds_every_canonical_coded_vote_shape() {
+        let secret = Secret::decode(Copying(&[7; 32])).unwrap();
+        let signer = Participant::new(0);
+        let id = [3; 32];
+
+        assert!(
+            Vote::sign_coded(&secret, signer, &id, Report::empty()).encode_size()
+                <= Vote::coded_limit(0)
+        );
+        for count in [1, 2, 3, 4, 10, 1_000, 97_000, MAX_ENTRIES] {
+            let limit = Vote::coded_limit(count);
+            assert!(Vote::sign_coded(&secret, signer, &id, Report::empty()).encode_size() <= limit);
+            let mut one_zero = vec![true; count];
+            one_zero[count - 1] = false;
+            assert!(
+                Vote::sign_coded(&secret, signer, &id, Report::new(&one_zero)).encode_size()
+                    <= limit
+            );
+            assert!(
+                Vote::sign_coded(&secret, signer, &id, Report::new(&vec![false; count]))
+                    .encode_size()
+                    <= limit
+            );
+            let mut one_partial = vec![CAP; count];
+            one_partial[count - 1] = 18;
+            let sparse_vote = Vote::sign_coded(&secret, signer, &id, Report::scored(&one_partial));
+            assert!(sparse_vote.encode_size() <= limit);
+            assert_eq!(
+                Vote::decode_coded(sparse_vote.encode()).unwrap(),
+                sparse_vote
+            );
+            if count <= 1_000 || count == MAX_ENTRIES {
+                let dense_vote =
+                    Vote::sign_coded(&secret, signer, &id, Report::scored(&vec![1; count]));
+                assert_eq!(dense_vote.encode_size(), limit);
+                assert_eq!(Vote::decode_coded(dense_vote.encode()).unwrap(), dense_vote);
+            }
+        }
     }
 }
