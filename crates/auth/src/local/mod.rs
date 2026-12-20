@@ -41,6 +41,7 @@ pub const UPLOAD_BITS: u32 = 128;
 
 const FAULTS: usize = VALIDATORS - QUORUM;
 const SELECTOR_BITS: usize = 20;
+const XOF_GROUP: usize = 16 * blake3::BLOCK_LEN / 32;
 type Word = [u8; 32];
 
 /// Commits to the deployment's immutable roster in consensus participant order.
@@ -185,7 +186,13 @@ impl Context {
             .finalize_xof();
         output.fill(words.as_flattened_mut());
         let mut bytes = [0; 4];
-        output.fill(&mut bytes);
+        if let Some(next) = words.get(SELECTOR_BITS) {
+            // The selector always starts at byte 640, even when the XOF
+            // computed a wider prefix in one vectorized call.
+            bytes.copy_from_slice(&next[..4]);
+        } else {
+            output.fill(&mut bytes);
+        }
         u32::from_le_bytes(bytes) & ((1 << SELECTOR_BITS) - 1)
     }
 }
@@ -257,12 +264,22 @@ impl Node {
         let Some(mut frame) = Frame::new(&context, message) else {
             return false;
         };
-        let mut words = Zeroizing::new([[0; 32]; SELECTOR_BITS]);
+        // A full group is faster on the 16-way Unix x86-64 backend.
+        // Other backends still read just the 20 basis words and selector.
+        let mut scratch = Zeroizing::new([[0; 32]; XOF_GROUP]);
+        let count = if cfg!(all(unix, target_arch = "x86_64"))
+            && blake3::platform::Platform::detect().simd_degree() == 16
+        {
+            XOF_GROUP
+        } else {
+            SELECTOR_BITS
+        };
+        let words = &mut scratch[..count];
         let mut failures = 0;
         for (issuer, field) in fields.as_bytes().as_chunks::<16>().0.iter().enumerate() {
-            let s = context.basis(&self.keys.incoming[issuer], issuer, &mut words[..]);
+            let s = context.basis(&self.keys.incoming[issuer], issuer, words);
             let choices = code::choices(s);
-            let known = frame.known(issuer, &words[..], choices);
+            let known = frame.known(issuer, &words[..SELECTOR_BITS], choices);
             let packed = u128::from_le_bytes(*field);
             let y = (packed >> COLUMN_BITS) as u32;
             let spread = u128::from(choices) * (1 + (1 << 32) + (1 << 64));

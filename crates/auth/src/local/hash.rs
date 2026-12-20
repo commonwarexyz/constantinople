@@ -63,14 +63,15 @@ impl Frame {
             end[0] = issuer as u8;
             end[1] = j as u8;
             end[2] = ((choices >> j) & 1) as u8;
-            end[32..].fill(0);
+            let mut projected = [0u8; 32];
             while row != 0 {
                 let word = &words[row.trailing_zeros() as usize];
-                for (byte, source) in end[32..].iter_mut().zip(word) {
+                for (byte, source) in projected.iter_mut().zip(word) {
                     *byte ^= source;
                 }
                 row &= row - 1;
             }
+            end[32..].copy_from_slice(&projected);
         }
     }
 

@@ -9,6 +9,29 @@ const MESSAGE: [u8; 82] = [0x3a; 82];
 const DIGEST: [u8; 32] = [0x2e; 32];
 const PROPOSER: Participant = Participant::new(17);
 
+#[test]
+fn full_xof_group_preserves_basis_words_and_selector_offset() {
+    let context = Context {
+        network: Network([0x53; 32]),
+        proposer: PROPOSER,
+        user: PrivateKey::from([23; 32]).public_key(),
+    };
+    for issuer in 0..VALIDATORS {
+        let root = [issuer as u8; 32];
+        let mut narrow = [[0; 32]; SELECTOR_BITS];
+        let mut full = [[0; 32]; XOF_GROUP];
+        let expected = context.basis(&root, issuer, &mut narrow);
+        let selector = context.basis(&root, issuer, &mut full);
+        assert_eq!(&full[..SELECTOR_BITS], &narrow);
+        assert_eq!(selector, expected);
+        let bytes = full.as_flattened()[640..644].try_into().unwrap();
+        assert_eq!(
+            selector,
+            u32::from_le_bytes(bytes) & ((1 << SELECTOR_BITS) - 1)
+        );
+    }
+}
+
 struct Fixture {
     nodes: Vec<Node>,
     wallet: Wallet,
