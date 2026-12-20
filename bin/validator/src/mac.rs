@@ -405,9 +405,8 @@ impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
                 let checked = self
                     .strategy
                     .spawn(candidates.len(), move |strategy| {
-                        strategy.map_collect_vec(candidates, |vote| {
-                            vote.verify(&committee, &id).then_some(vote)
-                        })
+                        strategy
+                            .map_collect_vec(candidates, |vote| vote.authenticate(&committee, &id))
                     })
                     .await;
                 votes.extend(checked.into_iter().flatten());
@@ -415,8 +414,7 @@ impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
             if votes.len() == QUORUM {
                 self.quorum_duration
                     .observe(started.elapsed().as_secs_f64());
-                votes.sort_unstable_by_key(|vote| vote.signer);
-                let cert = Certificate::new(votes).expect("one valid vote per identity");
+                let cert = Certificate::from_verified(votes).expect("one valid vote per identity");
                 let cost = batch.transactions.len() * Transaction::MIN_SIZE
                     + approval::full_reservation(&cert);
                 if cost > self.transaction_budget {

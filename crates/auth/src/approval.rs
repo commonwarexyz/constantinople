@@ -120,6 +120,30 @@ impl Vote {
                 )
             })
     }
+
+    /// Consume an authenticated vote so neither its signer nor its report can
+    /// change while the collector waits for the remaining signers.
+    pub fn authenticate(self, committee: &Committee, subject: &Id) -> Option<VerifiedVote> {
+        self.verify(committee, subject).then(|| VerifiedVote {
+            vote: self,
+            check: Check {
+                keys: committee.keys.clone(),
+                subject: *subject,
+            },
+        })
+    }
+}
+
+/// Local verification result. There is deliberately no wire decoder for this type.
+pub struct VerifiedVote {
+    vote: Vote,
+    check: Check,
+}
+
+#[derive(Clone, Debug)]
+struct Check {
+    keys: Arc<[Public]>,
+    subject: Id,
 }
 
 fn vote_message(signer: Participant, subject: &Id, report: &Report) -> Vec<u8> {
@@ -162,10 +186,19 @@ impl Read for Vote {
 }
 
 /// Exactly one quorum of report votes, in strictly increasing signer order.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Certificate {
     votes: Vec<Vote>,
+    checked: Option<Check>,
 }
+
+impl PartialEq for Certificate {
+    fn eq(&self, other: &Self) -> bool {
+        self.votes == other.votes
+    }
+}
+
+impl Eq for Certificate {}
 
 impl Certificate {
     /// Encoded size of a certificate with all empty reports.
@@ -191,7 +224,43 @@ impl Certificate {
         {
             return None;
         }
-        Some(Self { votes })
+        Some(Self {
+            votes,
+            checked: None,
+        })
+    }
+
+    /// Form a quorum only from votes checked for the same subject and key roster.
+    pub fn from_verified(mut votes: Vec<VerifiedVote>) -> Option<Self> {
+        let check = votes.first()?.check.clone();
+        if votes
+            .iter()
+            .any(|v| !Arc::ptr_eq(&v.check.keys, &check.keys) || v.check.subject != check.subject)
+        {
+            return None;
+        }
+        votes.sort_unstable_by_key(|v| v.vote.signer);
+        let mut certificate = Self::new(votes.into_iter().map(|v| v.vote).collect())?;
+        certificate.checked = Some(check);
+        Some(certificate)
+    }
+
+    /// True only for the exact in-memory quorum authenticated by this deployment.
+    /// Decoding a certificate always discards the local verification result.
+    pub fn authenticated_for(
+        &self,
+        committee: &Committee,
+        proposer: Participant,
+        local: bool,
+        digests: &[Id],
+    ) -> bool {
+        self.checked.as_ref().is_some_and(|check| {
+            committee.supports(local)
+                && usize::from(proposer) < VALIDATORS
+                && (1..=MAX_BATCH).contains(&digests.len())
+                && Arc::ptr_eq(&check.keys, &committee.keys)
+                && check.subject == subject(committee.network(), proposer, local, digests)
+        })
     }
 
     /// Authenticates each vote over the original batch and returns its transaction outcomes.
@@ -225,6 +294,11 @@ impl Certificate {
     pub fn outcomes(&self, local: bool, count: usize) -> Vec<bool> {
         if !(1..=MAX_BATCH).contains(&count) {
             return Vec::new();
+        }
+        // The empty report explicitly approves every position. Avoid expanding
+        // the same score vector 41 times on the usual all-approval path.
+        if self.votes.iter().all(|vote| vote.report.is_empty()) {
+            return vec![true; count];
         }
         mixed_status(
             self.votes.iter().map(|vote| &vote.report),
@@ -324,6 +398,44 @@ mod tests {
                 .collect();
             let cert = Certificate::new(votes).unwrap();
             let encoded = cert.encode();
+            let verified = cert
+                .votes
+                .iter()
+                .rev()
+                .cloned()
+                .map(|v| v.authenticate(&committee, &id).unwrap())
+                .collect();
+            let checked = Certificate::from_verified(verified).unwrap();
+            assert_eq!(checked, cert);
+            assert_eq!(checked.encode(), encoded);
+            assert!(checked.authenticated_for(&committee.clone(), proposer, local, &digests));
+            assert!(!checked.authenticated_for(&committee, proposer, !local, &digests));
+            assert!(!checked.authenticated_for(&committee, Participant::new(8), local, &digests));
+            assert!(!checked.authenticated_for(
+                &committee,
+                proposer,
+                local,
+                &[digests[1], digests[0]]
+            ));
+            let mut other = keys.clone();
+            other.swap(0, 1);
+            let other = Committee::new(network, other, true, true).unwrap();
+            assert!(!checked.authenticated_for(&other, proposer, local, &digests));
+            assert!(
+                !Certificate::decode(checked.encode())
+                    .unwrap()
+                    .authenticated_for(&committee, proposer, local, &digests)
+            );
+            let mut mixed: Vec<_> = cert
+                .votes
+                .iter()
+                .cloned()
+                .map(|v| v.authenticate(&committee, &id).unwrap())
+                .collect();
+            mixed[0] = Vote::sign(&secrets[0], Participant::new(0), &[7; 32], Report::empty())
+                .authenticate(&committee, &[7; 32])
+                .unwrap();
+            assert!(Certificate::from_verified(mixed).is_none());
             assert_eq!(encoded.len(), cert.encode_size());
             assert_eq!(Certificate::decode(Copying(&encoded)).unwrap(), cert);
             assert_eq!(cert.outcomes(local, digests.len()), [true, false]);

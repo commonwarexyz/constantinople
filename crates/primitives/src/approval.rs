@@ -354,6 +354,20 @@ fn verify_mixed<H: Hasher>(
                 return None;
             }
         }
+        // Only a locally admitted row can carry this token. Reconstruct the
+        // complete signed order (including the omitted rows) and compare the
+        // exact certificate before reusing the collector's signature checks.
+        // The admission constructor required every original row to pass.
+        if tx.authorization.as_ref().is_some_and(|auth| {
+            auth.batch.certificate == proof.certificate
+                && auth
+                    .batch
+                    .certificate
+                    .authenticated_for(committee, proposer, local, &digests)
+        }) {
+            body = &body[kept..];
+            continue;
+        }
         let outcomes = proof
             .certificate
             .verify(committee, proposer, local, &digests, strategy)?;
@@ -435,9 +449,11 @@ mod tests {
                     &subject,
                     report.clone(),
                 )
+                .authenticate(committee, &subject)
+                .unwrap()
             })
             .collect();
-        Certificate::new(votes).unwrap()
+        Certificate::from_verified(votes).unwrap()
     }
 
     fn mac(local: bool, nonce: u64, proposer: Participant) -> Tx {
