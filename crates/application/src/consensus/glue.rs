@@ -161,10 +161,9 @@ where
 
     /// Processes a block on its parent's state.
     ///
-    /// `verify_child` checks a candidate in full, verifying its signatures alongside its
-    /// execution. Honest voters already accepted a finalized block, so it is only replayed. Its
-    /// parent may not be stored, so the replay takes the transaction-history floor from the
-    /// block's header.
+    /// `verify_child` checks a candidate's authentication and execution. Replay relies on
+    /// consensus finality for authentication and checks execution against the header's state
+    /// and transaction-history commitments.
     async fn process(
         &mut self,
         context: (E, Self::Context),
@@ -177,9 +176,8 @@ where
             return Ok(None);
         };
         let result = match finality {
-            // The parent fetch is passed as a future so verify_child can start
-            // signature verification (which needs only the block body) while the
-            // parent is still in flight.
+            // Pass the parent fetch as a future so verify_child can authenticate
+            // the candidate while the parent is still in flight.
             Finality::Candidate => {
                 self.verify_child(
                     context,

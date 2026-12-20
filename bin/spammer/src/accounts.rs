@@ -1,7 +1,8 @@
 //! Each submitter keeps its own ring while every payment in it finalizes.
 
 use commonware_parallel::Strategy;
-use constantinople_primitives::Wallet;
+use constantinople_auth::{PrivateKey, PublicKey, SharedKey, local::Wallet as LocalWallet};
+use constantinople_primitives::{AccountKey, TRANSACTION_NAMESPACE, TransactionPublicKey, Wallet};
 use rand::{Rng, RngExt};
 
 /// Fresh wallet seeds keep restarts independent even with reproducible batch sizes.
@@ -10,6 +11,47 @@ pub fn generate_accounts(count: usize, strategy: &impl Strategy) -> Vec<Wallet> 
     strategy.map_collect_vec(indices, |_| {
         Wallet::new(commonware_utils::sys_rng().random())
     })
+}
+
+/// The keys one sender shares with the primaries in consensus participant order.
+pub struct TaggedAccount {
+    pub sender: TransactionPublicKey,
+    pub address: AccountKey,
+    pub keys: Vec<SharedKey>,
+}
+
+/// Derives all 50 shared keys once per fresh account, before issuing transactions.
+pub fn generate_tagged_accounts(
+    strategy: &impl Strategy,
+    count: u32,
+    validators: &[PublicKey],
+) -> Vec<TaggedAccount> {
+    strategy.map_collect_vec(0..count, |_| {
+        let secret = PrivateKey::random(&mut commonware_utils::sys_rng());
+        let sender = TransactionPublicKey::x25519(secret.public_key());
+        let address = AccountKey::from_public_key(&sender);
+        let keys = validators
+            .iter()
+            .map(|validator| {
+                secret
+                    .with_validator(TRANSACTION_NAMESPACE, validator)
+                    .expect("validator tag key must not be a low-order point")
+            })
+            .collect();
+        TaggedAccount {
+            sender,
+            address,
+            keys,
+        }
+    })
+}
+
+/// Holds the credentials and channel key for this account's designated proposer.
+pub struct LocalAccount {
+    pub sender: TransactionPublicKey,
+    pub address: AccountKey,
+    pub key: SharedKey,
+    pub wallet: LocalWallet,
 }
 
 /// Selects a seed range large enough for every submitter account.

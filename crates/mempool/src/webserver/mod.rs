@@ -1,6 +1,6 @@
 //! Mempool webserver actor.
 //!
-//! Accepts signed transactions over HTTP, verifies them, and serves
+//! Accepts transactions over HTTP, verifies their authentication, and serves
 //! batches to the consensus layer via [`TransactionSource`](crate::TransactionSource).
 //!
 //! # Architecture
@@ -23,6 +23,15 @@ pub use actor::{Actor, Config, TxStatus};
 
 mod mailbox;
 pub use mailbox::{ActorReceiver, Mailbox};
+
+mod admission;
+pub use admission::{Admission, max_submission_request_bytes};
+
+mod mac;
+pub use mac::Authorizer;
+
+mod local;
+pub use local::LocalAdmission;
 
 mod http;
 pub use http::fetch_account;

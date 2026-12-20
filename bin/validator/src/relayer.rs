@@ -8,11 +8,11 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, HeaderName, Method, StatusCode, header::CONTENT_TYPE},
     routing::{get, post},
 };
 use commonware_actor::Feedback;
-use commonware_codec::{Decode, EncodeSize, RangeCfg};
+use commonware_codec::{Decode, EncodeSize, RangeCfg, Read as _, ReadExt as _};
 use commonware_consensus::{
     Epochable, Reporter, Viewable,
     types::{Epoch, Round, TermLength, View},
@@ -21,8 +21,11 @@ use commonware_cryptography::blake3;
 use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::{from_hex, hex};
 use commonware_parallel::Strategy;
+use commonware_utils::Participant;
 use constantinople_engine::types::EngineActivity;
-use constantinople_mempool::webserver::{AccountReader, TxStatus, fetch_account};
+use constantinople_mempool::webserver::{
+    AccountReader, TxStatus, fetch_account, max_submission_request_bytes,
+};
 use constantinople_primitives::{
     SignedTransaction,
     epoch::{Identity, VoteTree},
@@ -62,29 +65,36 @@ const LEADER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_DECODES: usize = 1;
 
 type Activity = EngineActivity<Identity, VoteTree>;
+const INITIAL_ROUND: Round = Round::new(Epoch::zero(), View::zero());
 
 #[derive(Clone)]
 pub struct Observer {
     current_round: watch::Sender<Round>,
+    certified_round: watch::Sender<Round>,
     term_length: TermLength,
 }
 
 #[derive(Clone)]
 pub struct ViewClock {
     current_round: watch::Sender<Round>,
+    /// The highest round with a notarization, certification or finalization.
+    certified_round: watch::Sender<Round>,
     term_length: TermLength,
 }
 
 impl Observer {
     pub fn new(term_length: TermLength) -> (Self, ViewClock) {
-        let (current_round, _) = watch::channel(Round::new(Epoch::zero(), View::zero()));
+        let (current_round, _) = watch::channel(INITIAL_ROUND);
+        let (certified_round, _) = watch::channel(INITIAL_ROUND);
         (
             Self {
                 current_round: current_round.clone(),
+                certified_round: certified_round.clone(),
                 term_length,
             },
             ViewClock {
                 current_round,
+                certified_round,
                 term_length,
             },
         )
@@ -95,15 +105,53 @@ impl Reporter for Observer {
     type Activity = Activity;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let view = activity_round(&activity, self.term_length);
-        self.current_round.send_if_modified(|current| {
-            if view <= *current {
-                return false;
-            }
-            *current = view;
-            true
-        });
+        if let Some(round) = certified_round(&activity) {
+            advance(&self.certified_round, round);
+        }
+        advance(
+            &self.current_round,
+            activity_round(&activity, self.term_length),
+        );
         Feedback::Ok
+    }
+}
+
+fn advance(clock: &watch::Sender<Round>, round: Round) {
+    clock.send_if_modified(|current| {
+        if round <= *current {
+            return false;
+        }
+        *current = round;
+        true
+    });
+}
+
+/// Simplex reports a certificate only once it is verified or assembled from
+/// verified votes, including one replayed from its journal. A notarized
+/// proposal shows its term's leader proposed and a quorum voted for it. One
+/// vote shows neither.
+fn certified_round(activity: &Activity) -> Option<Round> {
+    matches!(
+        activity,
+        Activity::Notarization(_) | Activity::Certification(_) | Activity::Finalization(_)
+    )
+    .then(|| Round::new(activity.epoch(), activity.view()))
+}
+
+impl ViewClock {
+    /// Returns the term containing the view after `round` once a certificate in
+    /// that term shows its leader making progress.
+    ///
+    /// A term with no certificate yet may belong to a crashed leader that a
+    /// nullification is about to abandon, so a stable stream must not latch it.
+    fn progressing_term(&self, round: Round) -> Option<(Epoch, u64)> {
+        let term = next_term(round, self.term_length);
+        let certified = *self.certified_round.borrow();
+        let certified_term = (
+            certified.epoch(),
+            certified.view().term_index(self.term_length),
+        );
+        (certified_term == term).then_some(term)
     }
 }
 
@@ -122,6 +170,8 @@ fn activity_round(activity: &Activity, term_length: TermLength) -> Round {
 pub struct ServerConfig<St: Strategy> {
     pub listen: SocketAddr,
     pub relayer: RelayerConfig,
+    pub macs: bool,
+    pub local_macs: bool,
     pub account_reader: Arc<OnceLock<Arc<dyn AccountReader>>>,
     /// Proves inclusion from the blocks this node finalized, for the reports it forwards.
     pub inclusion_prover: Option<Arc<dyn InclusionProver>>,
@@ -135,11 +185,14 @@ pub struct ServerConfig<St: Strategy> {
 #[derive(Clone)]
 struct AppState<St: Strategy> {
     leaders: Arc<Vec<Leader>>,
+    macs: bool,
+    local_macs: bool,
     max_batch_bytes: usize,
     account_reader: Arc<OnceLock<Arc<dyn AccountReader>>>,
     inclusion_prover: Option<Arc<dyn InclusionProver>>,
     view_clock: ViewClock,
     http: reqwest::Client,
+    mac_http: reqwest::Client,
     client_response_timeout: Duration,
     leader_response_timeout: Duration,
     strategy: St,
@@ -177,6 +230,8 @@ type Provable = (blake3::Digest, Arc<dyn InclusionProver>);
 pub async fn serve<St: Strategy>(config: ServerConfig<St>) {
     let state = AppState {
         leaders: Arc::new(normalize_leaders(config.relayer.leaders)),
+        macs: config.macs,
+        local_macs: config.local_macs,
         max_batch_bytes: config.max_batch_bytes,
         account_reader: config.account_reader,
         inclusion_prover: config.inclusion_prover,
@@ -185,6 +240,7 @@ pub async fn serve<St: Strategy>(config: ServerConfig<St>) {
             .connect_timeout(LEADER_CONNECT_TIMEOUT)
             .build()
             .expect("relayer HTTP client configuration is valid"),
+        mac_http: mac_http_client(),
         client_response_timeout: CLIENT_RESPONSE_TIMEOUT,
         leader_response_timeout: LEADER_RESPONSE_TIMEOUT,
         strategy: config.strategy,
@@ -200,25 +256,47 @@ pub async fn serve<St: Strategy>(config: ServerConfig<St>) {
         .expect("relayer HTTP server exited");
 }
 
+fn mac_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(LEADER_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("MAC relayer HTTP client configuration is valid")
+}
+
 fn router<St: Strategy>(state: AppState<St>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([CONTENT_TYPE]);
+        .allow_headers([
+            CONTENT_TYPE,
+            HeaderName::from_static(TARGET_LEADER_HEADER),
+            HeaderName::from_static(LEADER_FANOUT_HEADER),
+        ]);
 
-    Router::new()
-        .route("/transactions", post(submit_transactions::<St>))
+    let mut app = Router::new()
+        .route(
+            "/transactions",
+            post(submit_transactions::<St>).layer(DefaultBodyLimit::max(max_request_bytes(
+                state.max_batch_bytes,
+            ))),
+        )
         .route(
             "/account/{public_key}",
             get(fetch_account).with_state(state.account_reader.clone()),
         )
         .route("/health", get(health))
-        .route("/ready", get(ready::<St>))
-        .layer(DefaultBodyLimit::max(max_request_bytes(
-            state.max_batch_bytes,
-        )))
-        .layer(cors)
-        .with_state(state)
+        .route("/ready", get(ready::<St>));
+    if state.macs || state.local_macs {
+        let validators = u32::try_from(state.leaders.len()).expect("validator count fits in u32");
+        let limit =
+            max_submission_request_bytes(state.max_batch_bytes, validators, state.local_macs);
+        app = app.route("/mac-proposer", get(mac_proposer::<St>)).route(
+            "/submissions",
+            post(submit_tagged::<St>).layer(DefaultBodyLimit::max(limit)),
+        );
+    }
+    app.layer(cors).with_state(state)
 }
 
 async fn submit_transactions<St: Strategy>(
@@ -268,6 +346,98 @@ async fn submit_transactions<St: Strategy>(
     submit_to_public_leaders(&state, body, fanout, provable).await
 }
 
+async fn mac_proposer<St: Strategy>(State(state): State<AppState<St>>) -> RelayResponse {
+    if state.leaders.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    }
+    let term_length = state.view_clock.term_length;
+    if term_length == TermLength::ONE {
+        return (StatusCode::OK, "rotating".to_string());
+    }
+    let view = *state.view_clock.current_round.borrow();
+    let Some(term) = state.view_clock.progressing_term(view) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    };
+    let proposer = term_leader_index(term, state.leaders.len());
+    (StatusCode::OK, proposer.to_string())
+}
+
+async fn submit_tagged<St: Strategy>(
+    State(state): State<AppState<St>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> RelayResponse {
+    let Some((proposer, leader)) =
+        named_proposer(&body).and_then(|id| state.leaders.get(id).map(|leader| (id, leader)))
+    else {
+        return (StatusCode::BAD_REQUEST, String::new());
+    };
+    let target = match single_header(&headers, TARGET_LEADER_HEADER) {
+        Ok(target) if target.is_none_or(|id| id.eq_ignore_ascii_case(&leader.public_key)) => target,
+        _ => return (StatusCode::BAD_REQUEST, String::new()),
+    };
+    if !matches!(
+        single_header(&headers, LEADER_FANOUT_HEADER),
+        Ok(None | Some("1"))
+    ) {
+        return (StatusCode::BAD_REQUEST, String::new());
+    }
+
+    let path = if target.is_some() {
+        "/submissions/background"
+    } else {
+        "/submissions"
+    };
+    let term_length = state.view_clock.term_length;
+    if term_length == TermLength::ONE {
+        return forward_reply(&state.mac_http, leader, path, body).await;
+    }
+
+    let mut current_round = state.view_clock.current_round.subscribe();
+    let view = *current_round.borrow_and_update();
+    if view == INITIAL_ROUND {
+        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    }
+    let term = next_term(view, term_length);
+    if term_leader_index(term, state.leaders.len()) != proposer {
+        return (StatusCode::CONFLICT, String::new());
+    }
+    // The named leader's term has not shown progress. Holding the batch there
+    // could strand it with a leader about to be skipped.
+    if state.view_clock.progressing_term(view).is_none() {
+        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    }
+    tokio::select! {
+        biased;
+        _ = current_round.wait_for(|view| next_term(*view, term_length) != term) => {
+            (StatusCode::CONFLICT, String::new())
+        }
+        response = forward_reply(&state.mac_http, leader, path, body) => response,
+    }
+}
+
+/// The validator checks every submission names itself. The relayer only reads
+/// the batch count and the first submission's proposer to select that validator.
+fn named_proposer(body: &Bytes) -> Option<usize> {
+    let mut buf = body.clone();
+    usize::read_cfg(&mut buf, &RangeCfg::new(1..)).ok()?;
+    Participant::read(&mut buf).ok().map(usize::from)
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let all = headers.get_all(name);
+    let mut values = all.iter();
+    let value = values
+        .next()
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| ())?;
+    if values.next().is_some() {
+        return Err(());
+    }
+    Ok(value)
+}
+
 async fn submit_to_pinned_leader<St: Strategy>(
     state: &AppState<St>,
     body: Bytes,
@@ -278,7 +448,7 @@ async fn submit_to_pinned_leader<St: Strategy>(
     };
     let term_length = state.view_clock.term_length;
     if term_length == TermLength::ONE {
-        return submit_background_to_leader(&state.http, named, body).await;
+        return forward_reply(&state.http, named, "/transactions/background", body).await;
     }
 
     // A pinned batch waits on one validator until it resolves. Under a term
@@ -294,7 +464,7 @@ async fn submit_to_pinned_leader<St: Strategy>(
     let term = next_term(view, term_length);
     let leader = next_leaders(&state.leaders, view, term_length, 1).swap_remove(0);
     tokio::select! {
-        response = submit_background_to_leader(&state.http, &leader, body) => response,
+        response = forward_reply(&state.http, &leader, "/transactions/background", body) => response,
         Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => {
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         }
@@ -487,13 +657,14 @@ async fn forward_to_leader(http: &reqwest::Client, leader: &Leader, body: Bytes)
     )
 }
 
-async fn submit_background_to_leader(
+async fn forward_reply(
     http: &reqwest::Client,
     leader: &Leader,
+    path: &str,
     body: Bytes,
-) -> (StatusCode, String) {
+) -> RelayResponse {
     let response = match http
-        .post(format!("{}/transactions/background", leader.url))
+        .post(format!("{}{path}", leader.url))
         .header("content-type", "application/octet-stream")
         .body(body)
         .send()
@@ -524,6 +695,9 @@ fn decode_batch(
     let cfg = (RangeCfg::new(1..=max_transactions), ());
     let transactions = Vec::<SignedTransaction<Blake3>>::decode_cfg(body.clone(), &cfg)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if transactions.iter().any(SignedTransaction::is_mac) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let total_bytes = transactions
         .iter()
         .map(EncodeSize::encode_size)
@@ -550,7 +724,7 @@ fn max_transaction_count(body_len: usize) -> Option<usize> {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    SignedTransaction::<Blake3>::MIN_SIZE
+    SignedTransaction::<Blake3>::WOTS_MIN_SIZE
 }
 
 fn requested_target_leader(headers: &HeaderMap) -> Option<String> {
@@ -608,6 +782,10 @@ const fn next_term(round: Round, term_length: TermLength) -> (Epoch, u64) {
     )
 }
 
+const fn term_leader_index((epoch, term): (Epoch, u64), leaders: usize) -> usize {
+    (epoch.get().wrapping_add(term) % leaders as u64) as usize
+}
+
 /// Follow the same rotation as the unshuffled Simplex round-robin elector.
 fn next_leaders(
     leaders: &[Leader],
@@ -618,8 +796,7 @@ fn next_leaders(
     if leaders.is_empty() {
         return Vec::new();
     }
-    let (epoch, term) = next_term(round, term_length);
-    let first = (epoch.get().wrapping_add(term) % leaders.len() as u64) as usize;
+    let first = term_leader_index(next_term(round, term_length), leaders.len());
     (0..fanout.min(leaders.len()))
         .map(|offset| leaders[(first + offset) % leaders.len()].clone())
         .collect()
@@ -634,14 +811,18 @@ fn leader_by_id<'a>(leaders: &'a [Leader], public_key: &str) -> Option<&'a Leade
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
+    use axum::http::{HeaderValue, header::LOCATION};
     use commonware_codec::Encode as _;
     use commonware_consensus::{
-        simplex::types::Nullification,
+        simplex::types::{
+            Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
+        },
         types::{Epoch, Round},
     };
+    use commonware_cryptography::Digest as _;
+    use constantinople_engine::types::EngineCommitment;
     use constantinople_primitives::{
-        epoch::PrivateKey,
+        epoch::{PrivateKey, VoteScheme},
         fixtures::{Committee, wallet},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -703,6 +884,8 @@ mod tests {
         let (_, view_clock) = Observer::new(TermLength::ONE);
         AppState {
             leaders: Arc::new(leaders),
+            macs: false,
+            local_macs: false,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             account_reader: Arc::new(OnceLock::new()),
             inclusion_prover: None,
@@ -710,6 +893,7 @@ mod tests {
             http: reqwest::Client::builder()
                 .build()
                 .expect("test HTTP client configuration is valid"),
+            mac_http: mac_http_client(),
             client_response_timeout,
             leader_response_timeout,
             strategy: commonware_parallel::Sequential,
@@ -777,11 +961,15 @@ mod tests {
             .collect()
     }
 
-    /// Signals `received` when a background submission arrives and answers it
+    /// Signals `received` when a submission arrives and answers it
     /// as finalized only once `release` is notified.
-    fn held_background_router(received: Arc<Notify>, release: Arc<Notify>) -> Router {
+    fn held_submission_router(
+        path: &'static str,
+        received: Arc<Notify>,
+        release: Arc<Notify>,
+    ) -> Router {
         Router::new().route(
-            "/transactions/background",
+            path,
             post(move || {
                 let received = received.clone();
                 let release = release.clone();
@@ -798,27 +986,334 @@ mod tests {
         Round::new(Epoch::zero(), View::new(view))
     }
 
-    fn nullification(view: u64) -> Activity {
-        let committee = Committee::new(0);
-        let votes = committee
-            .signers
-            .iter()
-            .map(|signer| {
-                commonware_consensus::simplex::types::Nullify::sign::<blake3::Digest>(
-                    signer,
-                    round(view),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
-        Activity::Nullification(
-            Nullification::from_nullifies(
-                &committee.signers[0],
+    type Payload = EngineCommitment<Blake3, Identity>;
+
+    /// Simplex activity signed by a four-member committee for one epoch.
+    struct Activities(Committee);
+
+    impl Activities {
+        fn new(epoch: u64) -> Self {
+            Self(Committee::new(epoch))
+        }
+
+        fn round(&self, view: u64) -> Round {
+            Round::new(Epoch::new(self.0.checkpoint.epoch), View::new(view))
+        }
+
+        fn proposal(&self, view: u64) -> Proposal<Payload> {
+            Proposal::new(self.round(view), View::new(view - 1), Payload::EMPTY)
+        }
+
+        fn notarize(&self, view: u64) -> Activity {
+            Activity::Notarize(Notarize::sign(&self.0.signers[0], self.proposal(view)).unwrap())
+        }
+
+        fn nullify(&self, view: u64) -> Activity {
+            Activity::Nullify(
+                Nullify::sign::<Payload>(&self.0.signers[0], self.round(view)).unwrap(),
+            )
+        }
+
+        fn notarized(&self, view: u64) -> Notarization<VoteScheme, Payload> {
+            let votes = self
+                .0
+                .signers
+                .iter()
+                .map(|signer| Notarize::sign(signer, self.proposal(view)).unwrap())
+                .collect::<Vec<_>>();
+            Notarization::from_notarizes(
+                &self.0.signers[0],
                 commonware_utils::non_empty![@&votes],
                 &commonware_parallel::Sequential,
             )
-            .unwrap(),
-        )
+            .unwrap()
+        }
+
+        fn notarization(&self, view: u64) -> Activity {
+            Activity::Notarization(self.notarized(view))
+        }
+
+        fn certification(&self, view: u64) -> Activity {
+            Activity::Certification(self.notarized(view))
+        }
+
+        fn finalization(&self, view: u64) -> Activity {
+            let votes = self
+                .0
+                .signers
+                .iter()
+                .map(|signer| Finalize::sign(signer, self.proposal(view)).unwrap())
+                .collect::<Vec<_>>();
+            Activity::Finalization(
+                Finalization::from_finalizes(
+                    &self.0.signers[0],
+                    commonware_utils::non_empty![@&votes],
+                    &commonware_parallel::Sequential,
+                )
+                .unwrap(),
+            )
+        }
+
+        fn nullification(&self, view: u64) -> Activity {
+            let votes = self
+                .0
+                .signers
+                .iter()
+                .map(|signer| Nullify::sign::<Payload>(signer, self.round(view)).unwrap())
+                .collect::<Vec<_>>();
+            Activity::Nullification(
+                Nullification::from_nullifies(
+                    &self.0.signers[0],
+                    commonware_utils::non_empty![@&votes],
+                    &commonware_parallel::Sequential,
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    /// The first view of the second stable term.
+    fn second_term_start() -> u64 {
+        View::new(1).term_end(STABLE_TERM).get() + 1
+    }
+
+    // Relaying reads only the batch length and the first proposer's ordinal.
+    fn tagged_batch(proposer: u32) -> Bytes {
+        vec![Participant::new(proposer)].encode()
+    }
+
+    #[tokio::test]
+    async fn mac_routes_are_disabled_in_signature_mode() {
+        let mock = terminal_router(TxStatus::Finalized { height: 7 }, Duration::ZERO, None);
+        let state = test_state(
+            vec![mock_leader("00", spawn_mock_leader(mock).await)],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let url = spawn_mock_leader(router(state)).await;
+        let client = reqwest::Client::new();
+
+        let proposer = client
+            .get(format!("{url}/mac-proposer"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proposer.status(), StatusCode::NOT_FOUND);
+        let tagged = client
+            .post(format!("{url}/submissions"))
+            .body(tagged_batch(0))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tagged.status(), StatusCode::NOT_FOUND);
+
+        let signed = client
+            .post(format!("{url}/transactions"))
+            .body(vec![signed_transfer(1, 0)].encode())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(signed.status(), StatusCode::OK);
+        assert_eq!(
+            signed.json::<TxStatus>().await.unwrap(),
+            TxStatus::Finalized { height: 7 }
+        );
+    }
+
+    #[tokio::test]
+    async fn mac_routes_apply_the_deployment_body_limit() {
+        for local_macs in [false, true] {
+            let (mut leaders, requests) = counted_leaders(1, "/submissions").await;
+            leaders.extend((1..50).map(|ordinal| leader(&format!("{ordinal:02x}"))));
+            let mut state = test_state(leaders, Duration::from_secs(1), Duration::from_secs(1));
+            state.macs = !local_macs;
+            state.local_macs = local_macs;
+            let budget = 81 + constantinople_primitives::approval::MIN_RESERVATION;
+            state.max_batch_bytes = budget;
+            let limit = max_submission_request_bytes(budget, 50, local_macs);
+            let url = spawn_mock_leader(router(state)).await;
+            let client = reqwest::Client::new();
+            for (size, expected) in [
+                (limit, StatusCode::OK),
+                (limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            ] {
+                let mut body = tagged_batch(0).to_vec();
+                body.resize(size, 0);
+                let response = client
+                    .post(format!("{url}/submissions"))
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected);
+            }
+            let response = client
+                .post(format!("{url}/transactions"))
+                .body(vec![0; max_request_bytes(budget) + 1])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(request_counts(&requests), [1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotating_mac_uses_only_the_pinned_proposer_and_rejects_invalid_routing() {
+        let (leaders, requests) = counted_leaders(3, "/submissions/background").await;
+        let mut state = test_state(leaders, Duration::from_secs(1), Duration::from_secs(1));
+        state.macs = true;
+        let url = spawn_mock_leader(router(state)).await;
+        let client = reqwest::Client::new();
+        let proposer = client
+            .get(format!("{url}/mac-proposer"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proposer.status(), StatusCode::OK);
+        assert_eq!(proposer.text().await.unwrap(), "rotating");
+
+        let submit = |headers, body| {
+            client
+                .post(format!("{url}/submissions"))
+                .headers(headers)
+                .body(body)
+                .send()
+        };
+        let response = submit(pinned_headers(), tagged_batch(0)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut unknown = pinned_headers();
+        unknown.insert(TARGET_LEADER_HEADER, HeaderValue::from_static("ff"));
+        let mut duplicate_target = pinned_headers();
+        duplicate_target.append(TARGET_LEADER_HEADER, HeaderValue::from_static("00"));
+        let mut malformed_target = pinned_headers();
+        malformed_target.insert(
+            TARGET_LEADER_HEADER,
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        let mut duplicate_fanout = pinned_headers();
+        duplicate_fanout.append(LEADER_FANOUT_HEADER, HeaderValue::from_static("1"));
+        let mut malformed_fanout = pinned_headers();
+        malformed_fanout.insert(LEADER_FANOUT_HEADER, HeaderValue::from_static("1, 1"));
+        let mut fanout = pinned_headers();
+        fanout.insert(LEADER_FANOUT_HEADER, HeaderValue::from_static("2"));
+        for (headers, body) in [
+            (unknown, tagged_batch(0)),
+            (duplicate_target, tagged_batch(0)),
+            (malformed_target, tagged_batch(0)),
+            (duplicate_fanout, tagged_batch(0)),
+            (malformed_fanout, tagged_batch(0)),
+            (fanout, tagged_batch(0)),
+            (pinned_headers(), tagged_batch(1)),
+            (pinned_headers(), tagged_batch(3)),
+            (pinned_headers(), Bytes::from_static(&[0])),
+        ] {
+            let response = submit(headers, body).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(request_counts(&requests), [1, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn stable_mac_waits_for_progress_and_conflicts_on_term_change() {
+        let activities = Activities::new(0);
+        let (mut leaders, requests) = counted_leaders(3, "/submissions/background").await;
+        let received = Arc::new(Notify::new());
+        let held = held_submission_router(
+            "/submissions/background",
+            received.clone(),
+            Arc::new(Notify::new()),
+        );
+        leaders[1] = mock_leader("01", spawn_mock_leader(held).await);
+        let mut state = test_state(leaders, Duration::from_secs(1), Duration::from_secs(1));
+        let (mut observer, view_clock) = Observer::new(STABLE_TERM);
+        state.view_clock = view_clock;
+        state.macs = true;
+        let url = spawn_mock_leader(router(state)).await;
+        let client = reqwest::Client::new();
+        let get_proposer = || client.get(format!("{url}/mac-proposer")).send();
+        let submit = |proposer, identity| {
+            client
+                .post(format!("{url}/submissions"))
+                .header(TARGET_LEADER_HEADER, identity)
+                .body(tagged_batch(proposer))
+                .send()
+        };
+        assert_eq!(
+            get_proposer().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Votes in term 1 do not show its leader proposing, so neither the
+        // proposer nor a submission naming it is exposed yet.
+        let _ = observer.report(activities.nullify(1));
+        let _ = observer.report(activities.notarize(1));
+        assert_eq!(
+            get_proposer().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            submit(1, "01").await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let _ = observer.report(activities.notarization(1));
+        assert_eq!(get_proposer().await.unwrap().text().await.unwrap(), "1");
+
+        let pending = tokio::spawn(submit(1, "01"));
+        tokio::time::timeout(Duration::from_secs(1), received.notified())
+            .await
+            .expect("pinned stable MAC should reach its proposer through the background lane");
+        let _ = observer.report(activities.nullification(2));
+        let response = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("leaving the term should end the relayer wait")
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        // Term 2 has not shown progress. The old proposer still conflicts
+        // rather than being redirected, and the new one is not exposed.
+        assert_eq!(
+            get_proposer().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            submit(1, "01").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            submit(2, "02").await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(request_counts(&requests), [0, 0, 0]);
+
+        let _ = observer.report(activities.notarization(second_term_start()));
+        assert_eq!(get_proposer().await.unwrap().text().await.unwrap(), "2");
+        assert_eq!(
+            submit(1, "01").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(submit(2, "02").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(request_counts(&requests), [0, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn mac_does_not_follow_an_upstream_redirect() {
+        let (mut leaders, requests) = counted_leaders(2, "/submissions/background").await;
+        let redirect = format!("{}/submissions/background", leaders[1].url);
+        let mock = Router::new().route(
+            "/submissions/background",
+            post(move || async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, redirect)]) }),
+        );
+        leaders[0] = mock_leader("00", spawn_mock_leader(mock).await);
+        let state = test_state(leaders, Duration::from_secs(1), Duration::from_secs(1));
+
+        let response = submit_tagged(State(state), pinned_headers(), tagged_batch(0)).await;
+
+        assert_eq!(response.0, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(request_counts(&requests), [0, 0]);
     }
 
     #[test]
@@ -832,6 +1327,26 @@ mod tests {
         assert_eq!(
             decode_batch(&vec![first].encode(), DEFAULT_MAX_BATCH_BYTES),
             Ok((1, Some(digest)))
+        );
+    }
+
+    #[test]
+    fn signature_batch_rejects_mac_rows_even_when_openings_cover_the_size_bound() {
+        use constantinople_primitives::{
+            AccountKey, Sealable as _, Transaction, TransactionPublicKey,
+        };
+        let sender = TransactionPublicKey::x25519([7; 32].into());
+        let recipient = AccountKey::from_public_key(&sender);
+        let payment = Transaction::mac(sender, recipient, core::num::NonZeroU64::MIN, 0);
+        let mut rows = vec![signed_transfer(1, 0); 4];
+        rows.push(SignedTransaction::new_mac(
+            payment.seal(&mut Blake3::default()),
+        ));
+        let body = rows.encode();
+        assert!(max_transaction_count(body.len()).unwrap() >= rows.len());
+        assert_eq!(
+            decode_batch(&body, DEFAULT_MAX_BATCH_BYTES),
+            Err(StatusCode::BAD_REQUEST)
         );
     }
 
@@ -955,12 +1470,74 @@ mod tests {
     }
 
     #[test]
+    fn stable_term_is_ready_only_after_certified_progress() {
+        let activities = Activities::new(0);
+        let term_two = second_term_start();
+        assert_eq!(View::new(term_two - 1).term_index(STABLE_TERM), 1);
+        assert_eq!(View::new(term_two).term_index(STABLE_TERM), 2);
+
+        let (mut observer, view_clock) = Observer::new(STABLE_TERM);
+        let ready = || view_clock.progressing_term(*view_clock.current_round.borrow());
+        assert_eq!(ready(), None);
+
+        // Votes advance the clock without showing the leader proposing.
+        let _ = observer.report(activities.nullify(1));
+        let _ = observer.report(activities.notarize(1));
+        let _ = observer.report(activities.nullify(2));
+        assert_eq!(*view_clock.current_round.borrow(), round(2));
+        assert_eq!(ready(), None);
+
+        // Term 1 is abandoned before it makes progress. A view can be both
+        // notarized and nullified, and the late notarization does not revive it.
+        let _ = observer.report(activities.nullification(2));
+        let _ = observer.report(activities.notarization(1));
+        assert_eq!(ready(), None);
+
+        // The new term needs a certificate of its own.
+        let _ = observer.report(activities.notarize(term_two));
+        assert_eq!(ready(), None);
+        let _ = observer.report(activities.notarization(term_two));
+        assert_eq!(ready(), Some((Epoch::zero(), 2)));
+        assert_eq!(term_leader_index((Epoch::zero(), 2), 3), 2);
+
+        // A late certificate from the abandoned term does not move readiness back.
+        let _ = observer.report(activities.finalization(1));
+        assert_eq!(ready(), Some((Epoch::zero(), 2)));
+
+        // A new epoch restarts the terms and needs its own certificate.
+        let next_epoch = Activities::new(1);
+        let _ = observer.report(next_epoch.notarize(1));
+        assert_eq!(ready(), None);
+        let _ = observer.report(next_epoch.notarization(1));
+        assert_eq!(ready(), Some((Epoch::new(1), 1)));
+    }
+
+    #[test]
+    fn each_certificate_kind_shows_term_progress() {
+        let activities = Activities::new(0);
+        for certificate in [
+            activities.notarization(3),
+            activities.certification(3),
+            activities.finalization(3),
+        ] {
+            let (mut observer, view_clock) = Observer::new(STABLE_TERM);
+            let ready = || view_clock.progressing_term(*view_clock.current_round.borrow());
+            let _ = observer.report(activities.notarize(3));
+            let _ = observer.report(activities.nullify(4));
+            assert_eq!(ready(), None);
+            let _ = observer.report(certificate);
+            assert_eq!(ready(), Some((Epoch::zero(), 1)));
+        }
+    }
+
+    #[test]
     fn nullification_advances_to_the_next_term_leader() {
         let leaders = vec![leader("00"), leader("01"), leader("02")];
+        let activities = Activities::new(0);
 
         for (term_length, expected) in [(TermLength::ONE, "01"), (STABLE_TERM, "02")] {
             let (mut observer, view_clock) = Observer::new(term_length);
-            let _ = observer.report(nullification(3));
+            let _ = observer.report(activities.nullification(3));
             let view = *view_clock.current_round.borrow();
 
             assert_eq!(
@@ -1091,7 +1668,11 @@ mod tests {
         for nullify in [true, false] {
             let (mut leaders, requests) = counted_leaders(3, "/transactions/background").await;
             let received = Arc::new(Notify::new());
-            let held = held_background_router(received.clone(), Arc::new(Notify::new()));
+            let held = held_submission_router(
+                "/transactions/background",
+                received.clone(),
+                Arc::new(Notify::new()),
+            );
             leaders[1] = mock_leader("01", spawn_mock_leader(held).await);
             let mut state = test_state(
                 leaders,
@@ -1111,7 +1692,7 @@ mod tests {
                 .await
                 .expect("the first-term leader should receive the batch");
             if nullify {
-                let _ = observer.report(nullification(3));
+                let _ = observer.report(Activities::new(0).nullification(3));
             } else {
                 view_clock
                     .current_round
@@ -1138,7 +1719,11 @@ mod tests {
     async fn single_view_terms_do_not_interrupt_a_pinned_batch() {
         let received = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let held = held_background_router(received.clone(), release.clone());
+        let held = held_submission_router(
+            "/transactions/background",
+            received.clone(),
+            release.clone(),
+        );
         let state = test_state(
             vec![mock_leader("00", spawn_mock_leader(held).await)],
             Duration::from_millis(100),

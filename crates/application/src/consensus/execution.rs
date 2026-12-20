@@ -46,7 +46,7 @@
 //! workers.
 
 use super::{
-    MALFORMED_TRANSACTION, Result as Validation, STATIC_INVALID_TRANSACTION,
+    INVALID_APPROVAL, MALFORMED_TRANSACTION, Result as Validation, STATIC_INVALID_TRANSACTION,
     body::PreparedBody,
     db::{self, StateBatch, StateSlots, StateStaged, TransactionBatch, apply_transaction_entries},
     history, invalid, reject_verify,
@@ -64,7 +64,9 @@ use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::Tr
 use commonware_storage::{merkle::Family, mmr, qmdb::chain::Bounds, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
-use constantinople_primitives::{AccountKey, Header, LazySignedTransaction, SignedTransaction};
+use constantinople_primitives::{
+    AccountKey, Header, LazySignedTransaction, SignedTransaction, approval,
+};
 use futures::future::{Either, ready};
 use std::{future::Future, sync::Arc, time::Duration};
 use tracing::{Instrument as _, info_span};
@@ -79,14 +81,15 @@ where
     pub(super) body: Arc<Vec<LazySignedTransaction<H>>>,
     /// The encoded size of `body`.
     pub(super) body_size: usize,
+    pub(super) has_mac: bool,
 }
 
-/// A proposal candidate's transfer, message digest and encoded size, or `None` if it does not
-/// decode or prepare.
+/// A proposal candidate's transfer, message digest, encoded size and MAC flag, or `None` if it
+/// does not decode or prepare.
 ///
 /// A candidate that does not prepare changes no account, so selection applies it without effect
 /// and the proposer leaves it out of the body.
-struct Candidate<D>(Option<(PreparedTransfer, D, usize)>);
+struct Candidate<D>(Option<(PreparedTransfer, D, usize, bool)>);
 
 impl<D> Transfer for Candidate<D> {
     type Key = AccountKey;
@@ -95,7 +98,7 @@ impl<D> Transfer for Candidate<D> {
     fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<TransferAccount>)> {
         self.0
             .iter()
-            .flat_map(|(transfer, _, _)| transfer.changes())
+            .flat_map(|(transfer, _, _, _)| transfer.changes())
     }
 }
 
@@ -229,6 +232,7 @@ where
 pub(super) fn prepare_lazy<H, S>(
     strategy: &S,
     body: &[LazySignedTransaction<H>],
+    allowed: impl Fn(&SignedTransaction<H>) -> bool + Sync,
 ) -> Validation<(Vec<PreparedTransfer>, Vec<H::Digest>)>
 where
     H: Hasher,
@@ -237,6 +241,9 @@ where
     strategy
         .try_map_collect_vec(body, |lazy| {
             let tx = lazy.get().ok_or(MALFORMED_TRANSACTION)?;
+            if !allowed(tx) {
+                return Err(INVALID_APPROVAL);
+            }
             let transfer = executor::prepare_transfer(tx).ok_or(MALFORMED_TRANSACTION)?;
             Ok((transfer, *tx.message_digest()))
         })
@@ -293,6 +300,7 @@ pub(super) async fn execute_proposal<E, C, P, H, S, I>(
     candidates: Vec<LazySignedTransaction<H>>,
     input: &mut I,
     skip_final_refill: bool,
+    mac_enabled: bool,
 ) -> Result<ProposalExecution<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
@@ -308,6 +316,7 @@ where
     let mut body: Vec<LazySignedTransaction<H>> = Vec::new();
     let mut accepted: Vec<(PreparedTransfer, H::Digest)> = Vec::new();
     let mut included_bytes = 0usize;
+    let mut has_mac = false;
 
     // Each accepted transaction adds its length-prefixed encoding to the body's encoded size, so
     // the block's size needs no pass over the body.
@@ -343,9 +352,17 @@ where
                 move |s: S| {
                     let prepared: Vec<Candidate<H::Digest>> = prepare_span.in_scope(|| {
                         s.map_collect_vec(&candidates, |lazy| {
+                            if lazy.has_approval() {
+                                return Candidate(None);
+                            }
                             Candidate(lazy.get().and_then(|tx| {
                                 executor::prepare_transfer(tx).map(|transfer| {
-                                    (transfer, *tx.message_digest(), tx.encode_size())
+                                    (
+                                        transfer,
+                                        *tx.message_digest(),
+                                        tx.encode_size(),
+                                        tx.is_mac(),
+                                    )
                                 })
                             }))
                         })
@@ -396,45 +413,66 @@ where
             dropped = tracing::field::Empty,
         );
         let work_size = prepared.len();
-        let (selection_back, body_back, accepted_back, included_delta, framed_delta, dropped_bytes) =
-            strategy
-                .spawn(work_size, {
-                    let span = select_span.clone();
-                    let mut selection = selection;
-                    let mut body = body;
-                    let mut accepted = accepted;
-                    move |_: S| {
-                        span.in_scope(|| {
-                            let applied = selection.apply(&prepared);
-                            let mut included = 0usize;
-                            let mut framed = 0usize;
-                            let mut dropped = 0usize;
-                            let mut candidates = candidates.into_iter();
-                            for (prepared, &kept) in prepared.into_iter().zip(&applied) {
-                                let transaction =
-                                    candidates.next().expect("one candidate per transaction");
-                                let Candidate(Some((transfer, digest, size))) = prepared else {
-                                    continue;
-                                };
-                                if kept {
+        let (
+            selection_back,
+            body_back,
+            accepted_back,
+            included_delta,
+            framed_delta,
+            dropped_bytes,
+            kept_mac,
+        ) = strategy
+            .spawn(work_size, {
+                let span = select_span.clone();
+                let mut selection = selection;
+                let mut body = body;
+                let mut accepted = accepted;
+                move |_: S| {
+                    span.in_scope(|| {
+                        let applied = selection.apply(&prepared);
+                        let mut included = if mac_enabled {
+                            approval::reservation(&candidates)
+                        } else {
+                            0
+                        };
+                        let mut framed = 0usize;
+                        let mut dropped = 0usize;
+                        let mut kept_mac = false;
+                        let mut candidates = candidates.into_iter();
+                        for (prepared, &kept) in prepared.into_iter().zip(&applied) {
+                            let transaction =
+                                candidates.next().expect("one candidate per transaction");
+                            let Candidate(Some((transfer, digest, size, is_mac))) = prepared else {
+                                continue;
+                            };
+                            if kept {
+                                included += size;
+                                framed += size.encode_size() + size;
+                                kept_mac |= is_mac;
+                                accepted.push((transfer, digest));
+                                body.push(transaction);
+                            } else {
+                                dropped += size;
+                                // A dropped MAC payment becomes a positional hole in the
+                                // group proof. Keep its raw bytes reserved for this refill.
+                                if is_mac {
                                     included += size;
-                                    framed += size.encode_size() + size;
-                                    accepted.push((transfer, digest));
-                                    body.push(transaction);
-                                } else {
-                                    dropped += size;
                                 }
                             }
-                            (selection, body, accepted, included, framed, dropped)
-                        })
-                    }
-                })
-                .await;
+                        }
+                        (
+                            selection, body, accepted, included, framed, dropped, kept_mac,
+                        )
+                    })
+                }
+            })
+            .await;
         selection = selection_back;
         body = body_back;
         accepted = accepted_back;
         included_bytes += included_delta;
         framed_bytes += framed_delta;
+        has_mac |= kept_mac;
         select_span.record("dropped", dropped_bytes.traced());
 
         if clock.current() >= deadline {
@@ -525,6 +563,7 @@ where
         block,
         body: Arc::new(body.await),
         body_size,
+        has_mac,
     })
 }
 
@@ -546,7 +585,7 @@ where
     let work_size = body.len();
     let (transfers, digests) = strategy
         .spawn(work_size, move |s| {
-            prepare_span.in_scope(|| prepare_lazy(&s, body.as_ref().as_slice()))
+            prepare_span.in_scope(|| prepare_lazy(&s, body.as_ref().as_slice(), |_| true))
         })
         .await
         .map_err(invalid)?;

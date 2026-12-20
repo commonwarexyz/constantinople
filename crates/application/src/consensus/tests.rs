@@ -2,7 +2,7 @@ use super::{
     Application, Databases, StateSyncTarget, TransactionHistoryTarget, genesis_block,
     history::parent_transactions_inactivity_floor,
 };
-use commonware_codec::{Encode, EncodeSize as _};
+use commonware_codec::{Decode as _, Encode, EncodeSize as _};
 use commonware_consensus::{
     Handoff,
     simplex::{marshal::ancestry, types::Context as SimplexContext},
@@ -31,11 +31,19 @@ use commonware_storage::{
     qmdb::{current::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
-use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
+use commonware_utils::{
+    NZU16, NZU64, NZUsize, Participant, TryCollect, non_empty_range, ordered::Set,
+};
+use constantinople_auth::{
+    Report,
+    approval::{Certificate, Committee, Id, Secret as ApprovalSecret, Vote, subject},
+    local::{Network, QUORUM, VALIDATORS},
+};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, AccountKey, Block, Header, LazySignedTransaction, Sealable, SealedBlock,
-    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
+    Account, AccountKey, Block, BlockCfg, Header, LazySignedTransaction, Sealable, SealedBlock,
+    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, TransactionPublicKey,
+    Wallet, approval,
     epoch::{Identity, PrivateKey},
     fixtures::{key_use, sized_block_body, wallet},
     proposal::MAXIMUM_BLOCK_SIZE,
@@ -124,6 +132,13 @@ async fn batches(dbs: &TestDbs) -> <TestDbs as DatabaseSet<deterministic::Contex
 }
 
 async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
+    verify_harness_funded(context, &[]).await
+}
+
+async fn verify_harness_funded(
+    context: &deterministic::Context,
+    extra_accounts: &[AccountKey],
+) -> VerifyHarness {
     let cache = CacheRef::new(NZU16!(16), NZUsize!(4096));
     let dbs = TestDbs::init(
         context.child("dbs"),
@@ -141,9 +156,11 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     let alt_sender = wallet(24);
 
     let (mut state_batch, transaction_batch) = batches(&dbs).await;
-    for funded in [&sender, &alt_sender] {
+    let funded =
+        [&sender, &alt_sender].map(|wallet| AccountKey::from_public_key(&wallet.public_key()));
+    for key in funded.into_iter().chain(extra_accounts.iter().copied()) {
         state_batch = state_batch.write(
-            AccountKey::from_public_key(&funded.public_key()),
+            key,
             Some(Account {
                 signing: Default::default(),
                 balance: 1_000_000,
@@ -335,7 +352,7 @@ fn propose_rejects_oversized_transaction_source_output() {
         // The application trusts its transaction source. Supply consecutive
         // affordable debits with unchecked signatures to isolate the size guard.
         let sample = transfer(&sender, &recipient, 1);
-        let count = MAXIMUM_BLOCK_SIZE / SignedTransaction::<Blake3>::MIN_SIZE + 1;
+        let count = MAXIMUM_BLOCK_SIZE / SignedTransaction::<Blake3>::WOTS_MIN_SIZE + 1;
         let transactions = (0..count)
             .map(|position| {
                 let mut payment =
@@ -818,6 +835,249 @@ fn propose_drops_inapplicable_and_refills() {
     });
 }
 
+#[test]
+fn mac_proposal_verifies_received_evidence_and_rejects_missing_or_misbound_evidence() {
+    let participants: Set<_> = (0..VALIDATORS)
+        .map(|seed| PrivateKey::from_seed(seed as u64).public_key())
+        .try_collect()
+        .unwrap();
+    let roster: Vec<_> = participants
+        .iter()
+        .enumerate()
+        .map(|(index, identity)| {
+            let tag_key = constantinople_auth::PrivateKey::from([index as u8; 32]).public_key();
+            (identity.as_ref().try_into().unwrap(), tag_key)
+        })
+        .collect();
+    let network = Network::new(&roster).unwrap();
+    let secrets: Vec<_> = (0..VALIDATORS)
+        .map(|index| ApprovalSecret::from_seed(index as u64))
+        .collect();
+    let keys = secrets.iter().map(|secret| secret.public_key()).collect();
+    let committee = Arc::new(Committee::new(network, keys, true, true).unwrap());
+
+    for local in [false, true] {
+        let participants = participants.clone();
+        let committee = Arc::clone(&committee);
+        let secrets = secrets.clone();
+        deterministic::Runner::default().start(move |context| async move {
+            let leader = PrivateKey::from_seed(21).public_key();
+            let proposer = Participant::from_usize(participants.position(&leader).unwrap());
+            let wrong_leader = participants
+                .iter()
+                .find(|identity| **identity != leader)
+                .cloned()
+                .unwrap();
+            let channel = constantinople_auth::PrivateKey::from([100; 32]).public_key();
+            let mac_sender = if local {
+                TransactionPublicKey::local_mac(channel, proposer)
+            } else {
+                TransactionPublicKey::x25519(channel)
+            };
+            let sender_key = AccountKey::from_public_key(&mac_sender);
+            let VerifyHarness {
+                app,
+                dbs,
+                parent,
+                sender,
+                recipient,
+                ..
+            } = Box::pin(verify_harness_funded(&context, &[sender_key])).await;
+            let mut disabled = app.clone();
+            let mut app = app.with_mac(committee, participants);
+            let consensus_context = SimplexContext {
+                round: Round::new(Epoch::zero(), View::new(1)),
+                leader,
+                parent: (View::zero(), *parent.seal()),
+            };
+            let parent = Arc::new(parent);
+            let recipient_key = AccountKey::from_public_key(&recipient.public_key());
+            let mac = |nonce, value| {
+                let tx = Transaction::mac(
+                    mac_sender.clone(),
+                    recipient_key,
+                    NonZeroU64::new(value).unwrap(),
+                    nonce,
+                );
+                SignedTransaction::new_mac(tx.seal(&mut Blake3::default()))
+            };
+            let keep_first = mac(1, 1);
+            let keep_second = mac(2, 2);
+            let legacy = transfer(&sender, &recipient, 2);
+            // The first approved MAC payment is unaffordable. Its digest must travel in the
+            // evidence while its transfer is omitted, including when a WOTS+C refill follows.
+            let rows = vec![mac(0, 1_000_001), keep_first.clone(), keep_second.clone()];
+            let digests: Vec<Id> = rows
+                .iter()
+                .map(|row| row.message_digest().as_ref().try_into().unwrap())
+                .collect();
+            let subject = subject(network, proposer, local, &digests);
+            let report = if local {
+                Report::scored(&[6, 6, 6])
+            } else {
+                Report::new(&[true, true, true])
+            };
+            let votes = secrets
+                .iter()
+                .take(QUORUM)
+                .enumerate()
+                .map(|(index, secret)| {
+                    Vote::sign(
+                        secret,
+                        Participant::from_usize(index),
+                        &subject,
+                        report.clone(),
+                    )
+                })
+                .collect();
+            let certificate = Certificate::new(votes).unwrap();
+            let approved = approval::authorize(rows, certificate).unwrap();
+            let mut wrong_context = consensus_context.clone();
+            wrong_context.leader = wrong_leader;
+            let mut wrong_input = TestSource::new(vec![approved.clone()]);
+            assert!(
+                app.propose_child(
+                    (
+                        context.child("reject_wrong_proposer"),
+                        wrong_context.clone()
+                    ),
+                    Arc::clone(&parent),
+                    batches(&dbs).await,
+                    &mut wrong_input,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            let mut input = TestSource::new(vec![approved, vec![legacy.clone()]]);
+            let proposed = app
+                .propose_child(
+                    (context.child("propose_mac"), consensus_context.clone()),
+                    Arc::clone(&parent),
+                    batches(&dbs).await,
+                    &mut input,
+                )
+                .await
+                .unwrap()
+                .expect("authorized MAC proposal");
+            assert_eq!(
+                body_digests(&proposed.block),
+                vec![
+                    *keep_first.message_digest(),
+                    *keep_second.message_digest(),
+                    *legacy.message_digest(),
+                ]
+            );
+            assert!(proposed.block.body[0].has_approval());
+            assert!(!proposed.block.body[1].has_approval());
+            assert!(!proposed.block.body[2].has_approval());
+
+            let wire =
+                TestBlock::decode_cfg(proposed.block.encode(), &BlockCfg::default()).unwrap();
+            assert_eq!(wire.encode_size(), proposed.block.encode_size());
+            let verified = app
+                .verify_child(
+                    (context.child("verify_mac"), consensus_context.clone()),
+                    Arc::new(wire.clone()),
+                    std::future::ready(Some(Arc::clone(&parent))),
+                    batches(&dbs).await,
+                )
+                .await
+                .unwrap()
+                .expect("wire approval verifies");
+            let stripped = Block::new(
+                wire.header.clone(),
+                vec![keep_first, keep_second, legacy.clone()],
+                wire.state_sync.clone(),
+            )
+            .seal(&mut Blake3::default());
+            assert_eq!(wire.seal(), stripped.seal());
+            assert_eq!(verified.0.root(), proposed.merkleized.0.root());
+            assert_eq!(verified.1.root(), proposed.merkleized.1.root());
+            for finalized in [&wire, &stripped] {
+                let replayed = app
+                    .apply_block(
+                        (context.child("replay_mac"), consensus_context.clone()),
+                        finalized,
+                        batches(&dbs).await,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("unchanged finalized transactions replay");
+                assert_eq!(replayed.0.root(), verified.0.root());
+                assert_eq!(replayed.1.root(), verified.1.root());
+            }
+
+            // Swap only the amounts assigned to the two MAC nonces. Both versions touch the
+            // same accounts, consume the same nonces, and leave the same balances and counts.
+            // The finalized transaction-history root still commits to the original payments.
+            let altered = vec![mac(1, 2), mac(2, 1), legacy];
+            let (transfers, digests) = super::prepare_signed(&Sequential, &altered).unwrap();
+            let (state, history) = batches(&dbs).await;
+            let different = super::execution::apply_prepared_body(
+                state,
+                history,
+                mmr::Location::new(wire.header.transactions_range.start()),
+                transfers,
+                digests,
+                Sequential,
+            )
+            .await
+            .unwrap();
+            assert_eq!(different.0.root(), verified.0.root());
+            assert_ne!(different.1.root(), verified.1.root());
+            let altered = Block::new(wire.header.clone(), altered, wire.state_sync.clone())
+                .seal(&mut Blake3::default());
+            assert_eq!(altered.seal(), wire.seal());
+            assert!(
+                app.apply_block(
+                    (
+                        context.child("reject_changed_replay"),
+                        consensus_context.clone()
+                    ),
+                    &altered,
+                    batches(&dbs).await,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                disabled
+                    .apply_block(
+                        (context.child("reject_disabled_replay"), consensus_context),
+                        &wire,
+                        batches(&dbs).await,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let mut moved = (*wire).clone();
+            moved.header.context = wrong_context;
+            let moved = moved.seal(&mut Blake3::default());
+            for (enabled, invalid) in [(false, wire), (true, stripped), (true, moved)] {
+                let app = if enabled { &mut app } else { &mut disabled };
+                assert!(
+                    app.verify_child(
+                        (
+                            context.child("reject_approval"),
+                            invalid.header.context.clone()
+                        ),
+                        Arc::new(invalid.clone()),
+                        std::future::ready(Some(Arc::clone(&parent))),
+                        batches(&dbs).await,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+                );
+            }
+        });
+    }
+}
+
 /// A body that keeps every candidate encodes from the buffers its candidates arrived in. A body
 /// that leaves a candidate out encodes from a buffer of its own, so the block does not keep the
 /// dropped candidate's encoding alive.
@@ -859,6 +1119,7 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
                 offered.clone(),
                 &mut TestSource::new(Vec::new()),
                 true,
+                false,
             ))
             .await
             .expect("execution must complete");

@@ -20,6 +20,7 @@ pub use history::TransactionHistoryEntry;
 mod auth;
 pub use auth::{KeyUse, SLOT_COUNT, TransactionPublicKey, TransactionSignature, Wallet};
 
+pub mod approval;
 pub mod epoch;
 
 #[cfg(any(test, feature = "test-utils"))]

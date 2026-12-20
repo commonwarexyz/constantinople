@@ -3,13 +3,15 @@
 //! Generates accounts and submits ring-transfer transactions to the relayer in
 //! a continuous loop.
 //!
-//! Each target gets its own independent account set. A local signer keeps one
-//! batch ready while the submitter has one batch in flight, hiding signing
-//! latency without queueing multiple batches at a proposer.
+//! Each stream has an independent account ring and one batch in flight. A
+//! bounded local queue keeps batches ready while a submission finalizes. MAC
+//! streams fix their proposer before creating the first ring.
 
 mod accounts;
 mod cli;
 mod config;
+mod enroll;
+mod mac;
 mod signer;
 mod submitter;
 
@@ -19,6 +21,7 @@ use cli::Cli;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use commonware_runtime::{Runner as _, Strategizer as _, Supervisor as _, tokio::telemetry};
 use commonware_utils::NZUsize;
+use config::Mode;
 use constantinople_primitives::DEFAULT_ACCOUNT_BALANCE;
 use core::num::NonZeroU64;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -54,6 +57,9 @@ fn main() {
         primary_validators,
         rayon_threads,
         accounts_jitter,
+        mode,
+        primary_tag_keys,
+        enrollment_urls,
     ) = if let Some(config_path) = &cli.config {
         let cfg = config::load_config(config_path);
         let relayer_submitters = if cfg.relayer_submitters == 0 {
@@ -75,6 +81,9 @@ fn main() {
             },
             cfg.rayon_threads,
             cfg.accounts_jitter,
+            cli.mode.unwrap_or(cfg.mode),
+            cfg.primary_tag_keys,
+            config::resolve_named_http_urls(&cfg.enrollment_urls, cli.hosts.as_deref()),
         )
     } else {
         (
@@ -89,6 +98,9 @@ fn main() {
             cli.relayer_targets.clone(),
             cli.rayon_threads,
             cli.accounts_jitter,
+            cli.mode.unwrap_or_default(),
+            cli.tag_keys,
+            cli.enrollment_urls,
         )
     };
     assert!(
@@ -153,8 +165,29 @@ fn main() {
             relayer_targets: primary_validators,
         };
         let stats = Arc::new(Stats::new(context.child("spammer")));
-        run_relayer_mode(config, strategy, stats).await;
+        match mode {
+            Mode::Signatures => run_relayer_mode(config, strategy, stats).await,
+            Mode::Macs | Mode::LocalMacs => {
+                mac::run(
+                    config,
+                    strategy,
+                    stats,
+                    mode,
+                    primary_tag_keys,
+                    enrollment_urls,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("MAC load stopped: {error}"));
+            }
+        }
     });
+}
+
+impl RelayerModeConfig {
+    fn account_offset(&self, index: usize) -> u64 {
+        let index = u64::try_from(index).expect("submitter count checked during seed selection");
+        self.seed_offset + index * u64::from(self.accounts_count)
+    }
 }
 
 struct RelayerModeConfig {
@@ -221,7 +254,11 @@ async fn run_relayer_mode(
         }));
     }
 
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+    log_progress(&stats, start).await;
+}
+
+async fn log_progress(stats: &Stats, start: Instant) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
         interval.tick().await;
         let totals = stats.totals();

@@ -57,6 +57,8 @@ outstanding payment in that generation. The last generation cannot reset.
 
 ## Transaction encoding
 
+### WOTS+C
+
 The sender is the scheme byte `03` followed by the permanent address.
 WOTS+C W256 signs the BLAKE3 digest of the entire message under
 `constantinople-tx/v3`. The payment position is the signature counter.
@@ -76,3 +78,27 @@ later reset                             234         272      506        508
 
 The flag, generation and position determine the length. The block adds
 a two-byte length prefix to each signed transaction.
+
+### MAC payments
+
+An enabled deployment admits two more sender encodings. A short-tag sender
+uses scheme byte `02`. A local sender uses `80` through `b1` for its designated
+proposer ordinal 0 through 49. Both are followed by a 32-byte X25519 public
+key. A domain-separated BLAKE3 hash of this whole sender is the account
+address. Reusing a channel key in another mode or at another designated
+proposer therefore gives a different address.
+
+The payment is 81 bytes. It contains the sender, a 32-byte recipient address,
+an eight-byte positive value and an eight-byte nonce. Its usual block frame
+is 82 bytes. A MAC account uses a 64-position nonce window in the same
+216-byte account value. Receiving a credit leaves the authorization state
+uninitialized. The first accepted debit selects the authorization method.
+
+When a batch is filtered, the first surviving frame carries the original
+count, the omitted positions and their message digests, and the detached
+committee certificate. Each omitted position costs 34 bytes. A certificate
+with 41 all-approval reports costs 27,389 bytes, plus the four-byte proof
+header and the frame prefix expansion. The verifier reconstructs the original
+ordered digests for each certificate and checks that every surviving position
+is approved. A block can mix WOTS+C and multiple certified groups. A digest
+can survive only once. The block limit includes every proof byte.

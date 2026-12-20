@@ -185,6 +185,8 @@ where
     /// [`commonware_consensus::Reporters`]. Passing `None` forwards activity to
     /// marshal only.
     pub simplex_observer: Option<O>,
+    /// Voter keys for detached transaction authentication, in consensus order.
+    pub mac_committee: Option<Arc<constantinople_auth::approval::Committee>>,
     /// Optional hook that observes finalized blocks after local database
     /// application and before state pruning.
     pub finalized_hook: Option<EngineFinalizedHook<H, C::PublicKey>>,
@@ -514,17 +516,22 @@ where
                 peer_provider: config.manager.clone(),
             },
         );
+        let application = Application::new(
+            context.child("application"),
+            config.strategy.clone(),
+            config.genesis_leader.clone(),
+            genesis_parent,
+            config.transaction_namespace,
+            application_state_target,
+            application_transactions_target,
+        )
+        .with_checkpoints(provider.checkpoints());
+        let application = match config.mac_committee {
+            Some(committee) => application.with_mac(committee, provider.participants().clone()),
+            None => application,
+        };
         let application = EngineApplication::new(
-            Application::new(
-                context.child("application"),
-                config.strategy.clone(),
-                config.genesis_leader.clone(),
-                genesis_parent,
-                config.transaction_namespace,
-                application_state_target,
-                application_transactions_target,
-            )
-            .with_checkpoints(provider.checkpoints()),
+            application,
             config.finalized_hook,
             config.finalized_transactions_hook,
         );

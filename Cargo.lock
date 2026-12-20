@@ -1114,6 +1114,7 @@ dependencies = [
  "cipher",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1126,6 +1127,7 @@ dependencies = [
  "chacha20",
  "cipher",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -2150,12 +2152,35 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "constantinople-auth",
  "constantinople-mempool",
  "constantinople-primitives",
  "criterion",
  "futures",
  "rand 0.10.2",
  "tracing",
+]
+
+[[package]]
+name = "constantinople-auth"
+version = "2026.7.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "chacha20poly1305",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
+ "commonware-formatting",
+ "commonware-parallel",
+ "commonware-runtime",
+ "commonware-storage",
+ "commonware-utils",
+ "criterion",
+ "futures",
+ "rand 0.10.2",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -2170,6 +2195,7 @@ dependencies = [
  "commonware-formatting",
  "commonware-math",
  "commonware-utils",
+ "constantinople-auth",
  "constantinople-primitives",
  "http",
  "rand 0.10.2",
@@ -2204,6 +2230,7 @@ dependencies = [
  "commonware-storage",
  "commonware-utils",
  "constantinople-application",
+ "constantinople-auth",
  "constantinople-mempool",
  "constantinople-primitives",
  "futures",
@@ -2289,6 +2316,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "constantinople-auth",
  "constantinople-primitives",
  "criterion",
  "derive_more",
@@ -2321,6 +2349,7 @@ dependencies = [
  "commonware-parallel",
  "commonware-storage",
  "commonware-utils",
+ "constantinople-auth",
  "criterion",
  "derive_more",
  "rand 0.10.2",
@@ -2335,12 +2364,14 @@ dependencies = [
  "clap",
  "commonware-allocator",
  "commonware-codec",
+ "commonware-cryptography",
  "commonware-cryptography-blake3",
  "commonware-deployer",
  "commonware-formatting",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-utils",
+ "constantinople-auth",
  "constantinople-mempool",
  "constantinople-primitives",
  "rand 0.10.2",
@@ -2377,6 +2408,7 @@ dependencies = [
  "commonware-stream-wots-c",
  "commonware-utils",
  "constantinople-application",
+ "constantinople-auth",
  "constantinople-engine",
  "constantinople-indexer",
  "constantinople-mempool",

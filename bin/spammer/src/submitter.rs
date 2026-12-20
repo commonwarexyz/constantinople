@@ -11,7 +11,8 @@ use commonware_runtime::{
 use commonware_utils::sys_rng;
 use constantinople_mempool::webserver::{SubmitError, TxStatus};
 use rand::RngExt as _;
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 struct Metrics {
@@ -105,6 +106,27 @@ impl Stats {
 
 const INITIAL_SUBMIT_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_SUBMIT_ERROR_BACKOFF: Duration = Duration::from_secs(5);
+const MAC_SUBMIT_DEADLINE: Duration = Duration::from_secs(600);
+const MAC_SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+pub enum MacSubmitError {
+    ProposerChanged,
+    Rejected(SubmitError),
+    RetryDeadline,
+}
+
+impl fmt::Display for MacSubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProposerChanged => {
+                f.write_str("relayer returned 409 for the pinned MAC proposer")
+            }
+            Self::Rejected(error) => write!(f, "relayer rejected the MAC batch: {error}"),
+            Self::RetryDeadline => f.write_str("MAC batch acknowledgment deadline expired"),
+        }
+    }
+}
 
 /// Submits batches through a relayer and records each batch outcome.
 pub struct RelayerSubmitter {
@@ -124,19 +146,60 @@ impl RelayerSubmitter {
         }
     }
 
+    pub fn new_mac(url: String, stats: Arc<Stats>, target_leader: String) -> Self {
+        Self {
+            url: url.trim_end_matches('/').to_string(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("HTTP client must build"),
+            stats,
+            target_leader: Some(target_leader),
+        }
+    }
+
     /// Returns true only if every payment finalized and the next batch can build on it.
     pub async fn submit(&self, batch: Vec<Tx>) -> bool {
-        let count = batch.len() as u64;
-        let body = batch.encode();
+        self.submit_batch("/transactions", batch.len() as u64, batch.encode(), None)
+            .await
+            .expect("signature streams have no MAC retry deadline")
+    }
+
+    pub async fn submit_mac(&self, count: u64, body: bytes::Bytes) -> Result<bool, MacSubmitError> {
+        self.submit_batch(
+            "/submissions",
+            count,
+            body,
+            Some(Instant::now() + MAC_SUBMIT_DEADLINE),
+        )
+        .await
+    }
+
+    async fn submit_batch(
+        &self,
+        path: &str,
+        count: u64,
+        body: bytes::Bytes,
+        deadline: Option<Instant>,
+    ) -> Result<bool, MacSubmitError> {
         self.stats.record_submitted(count);
 
-        let mut failures = 0;
+        let mut failures = 0u32;
         loop {
-            match self.submit_encoded(body.clone()).await {
+            let timeout = deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(MAC_SUBMIT_TIMEOUT)
+            });
+            if timeout.is_some_and(|timeout| timeout.is_zero()) {
+                return Err(MacSubmitError::RetryDeadline);
+            }
+            match self.submit_encoded(path, body.clone(), timeout).await {
                 Ok(TxStatus::Finalized { height }) => {
                     self.stats.record_finalized(count);
                     debug!(height, count, "relayed batch finalized");
-                    return true;
+                    return Ok(true);
                 }
                 Ok(TxStatus::PartiallyFinalized {
                     height,
@@ -149,21 +212,32 @@ impl RelayerSubmitter {
                         height,
                         included, filtered, "relayed batch partially finalized, replacing ring"
                     );
-                    return false;
+                    return Ok(false);
                 }
                 Ok(TxStatus::Dropped) => {
                     self.stats.record_dropped(count);
                     debug!(count, "relayed batch dropped, replacing ring");
-                    return false;
+                    return Ok(false);
+                }
+                Err(SubmitError::Unexpected(409)) if deadline.is_some() => {
+                    self.stats.record_error();
+                    return Err(MacSubmitError::ProposerChanged);
+                }
+                Err(error) if deadline.is_some() && is_mac_rejection(&error) => {
+                    self.stats.record_error();
+                    return Err(MacSubmitError::Rejected(error));
                 }
                 Err(error) if is_deterministic(&error) => {
                     self.stats.record_error();
                     warn!(error = %error, "relayer rejected batch, replacing ring");
-                    return false;
+                    return Ok(false);
                 }
                 Err(error) => {
-                    failures += 1;
+                    failures = failures.saturating_add(1);
                     let backoff = retry_backoff(failures);
+                    let backoff = deadline.map_or(backoff, |deadline| {
+                        backoff.min(deadline.saturating_duration_since(Instant::now()))
+                    });
 
                     // A 503 is the relayer or its leader asking for the batch again later, as
                     // a full pool does under sustained load, so it is counted apart from errors
@@ -188,19 +262,34 @@ impl RelayerSubmitter {
         }
     }
 
-    async fn submit_encoded(&self, body: bytes::Bytes) -> Result<TxStatus, SubmitError> {
+    async fn submit_encoded(
+        &self,
+        path: &str,
+        body: bytes::Bytes,
+        timeout: Option<Duration>,
+    ) -> Result<TxStatus, SubmitError> {
         let mut request = self
             .http
-            .post(format!("{}/transactions", self.url))
+            .post(format!("{}{path}", self.url))
             .header("content-type", "application/octet-stream");
         if let Some(target_leader) = &self.target_leader {
             request = request.header("x-constantinople-relayer-target-leader", target_leader);
         }
-        let response = request.body(body).send().await?;
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request
+            .body(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         match response.status().as_u16() {
             200 => {
-                let bytes = response.bytes().await?;
+                let bytes = response
+                    .bytes()
+                    .await
+                    .map_err(reqwest::Error::without_url)?;
                 serde_json::from_slice(&bytes).map_err(SubmitError::InvalidResponse)
             }
             400 => Err(SubmitError::BadRequest),
@@ -219,7 +308,16 @@ const fn is_deterministic(error: &SubmitError) -> bool {
     )
 }
 
-fn retry_backoff(failures: u32) -> Duration {
+fn is_mac_rejection(error: &SubmitError) -> bool {
+    match error {
+        SubmitError::Unexpected(status) => {
+            (300..=499).contains(status) && !matches!(status, 408 | 429)
+        }
+        _ => is_deterministic(error),
+    }
+}
+
+pub fn retry_backoff(failures: u32) -> Duration {
     let exponent = failures.saturating_sub(1).min(6);
     let base = INITIAL_SUBMIT_ERROR_BACKOFF
         .saturating_mul(1 << exponent)
@@ -231,7 +329,7 @@ fn retry_backoff(failures: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{RelayerSubmitter, Stats};
+    use super::{MacSubmitError, RelayerSubmitter, Stats};
     use crate::{
         accounts::generate_accounts,
         signer::{Tx, sign_batch},
@@ -333,6 +431,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mac_backpressure_keeps_the_same_body_and_pinned_target_until_conflict() {
+        let stats = test_stats();
+        let (url, requests) = spawn_response_server_for(
+            vec![
+                empty_response("503 Service Unavailable"),
+                empty_response("409 Conflict"),
+            ],
+            Some("aa"),
+        )
+        .await;
+        let submitter = RelayerSubmitter::new_mac(url, stats.clone(), "aa".to_string());
+        let body = bytes::Bytes::from_static(b"MAC batch body");
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            submitter.submit_mac(1, body.clone()),
+        )
+        .await
+        .expect("MAC retry should terminate on conflict")
+        .expect_err("conflict invalidates the run");
+
+        assert!(matches!(error, MacSubmitError::ProposerChanged));
+        assert_eq!(*requests.lock().unwrap(), [body.to_vec(), body.to_vec()]);
+        assert_eq!(stats.totals().unavailable, 1);
+        assert_eq!(stats.totals().errors, 1);
+        assert_eq!(stats.totals().finalized, 0);
+    }
+
+    #[tokio::test]
     async fn deterministic_error_advances_without_retrying() {
         let stats = test_stats();
         let (url, requests) = spawn_response_server(vec![empty_response("400 Bad Request")]).await;
@@ -431,6 +558,13 @@ mod tests {
     }
 
     async fn spawn_response_server(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        spawn_response_server_for(responses, None).await
+    }
+
+    async fn spawn_response_server_for(
+        responses: Vec<String>,
+        mac_target: Option<&'static str>,
+    ) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("test server should bind");
@@ -444,7 +578,7 @@ mod tests {
                     .accept()
                     .await
                     .expect("test server should accept request");
-                let body = read_request_body(&mut stream).await;
+                let body = read_request_body(&mut stream, mac_target).await;
                 captured.lock().expect("requests lock").push(body);
                 stream
                     .write_all(response.as_bytes())
@@ -456,7 +590,10 @@ mod tests {
         (format!("http://{addr}"), requests)
     }
 
-    async fn read_request_body(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    async fn read_request_body(
+        stream: &mut tokio::net::TcpStream,
+        mac_target: Option<&str>,
+    ) -> Vec<u8> {
         let mut request = Vec::new();
         let mut buffer = [0; 1024];
         let header_end = loop {
@@ -474,6 +611,15 @@ mod tests {
         };
         let headers =
             std::str::from_utf8(&request[..header_end]).expect("request headers are utf8");
+        if let Some(target) = mac_target {
+            assert!(headers.starts_with("POST /submissions HTTP/1.1\r\n"));
+            assert!(headers.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("x-constantinople-relayer-target-leader")
+                        && value.trim() == target
+                })
+            }));
+        }
         let content_length = headers
             .lines()
             .filter_map(|line| line.split_once(':'))

@@ -6,13 +6,22 @@ use commonware_cryptography::Signer;
 use commonware_deployer::aws::Hosts;
 use commonware_formatting::{from_hex, hex};
 use commonware_p2p::Address;
-use commonware_utils::{NZUsize, TryCollect, ordered::Map};
+use commonware_utils::{NZUsize, Participant, TryCollect, ordered::Map};
+use constantinople_auth::{
+    PrivateKey as TagSecret, PublicKey as TagPublicKey,
+    approval::{Committee, Public as ReportPublic, Secret as ReportSecret},
+    local::{Network, Node, NodeKeys},
+};
 use constantinople_primitives::{
     epoch::{Identity, PrivateKey, Schedule, VoteSeed},
     proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes},
 };
 use serde::Deserialize;
-use std::{fmt, net::SocketAddr, num::NonZeroUsize, path::Path};
+use std::{fmt, net::SocketAddr, num::NonZeroUsize, path::Path, sync::Arc};
+
+const fn default_mac_key_cache() -> NonZeroUsize {
+    NZUsize!(5_000_000)
+}
 
 pub(crate) const fn default_rayon_threads() -> usize {
     2
@@ -109,10 +118,34 @@ pub enum StartupModeConfig {
     StateSync,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ValidatorConfig {
     /// Hex-encoded SLH-DSA private key.
     pub private_key: String,
+    /// Whether legacy MAC transactions are enabled throughout the deployment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mac_enabled: bool,
+    /// Number of user channel keys each MAC role keeps in memory.
+    #[serde(default = "default_mac_key_cache")]
+    pub mac_key_cache: NonZeroUsize,
+    /// Whether local MAC transactions are enabled throughout the deployment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_mac_enabled: bool,
+    /// Hex-encoded X25519 secret, present only on MAC-enabled primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_private_key: Option<String>,
+    /// Hex-encoded X25519 public keys in the same order as `primary_validators`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_tag_keys: Vec<String>,
+    /// Hex-encoded FN-DSA report signing seed, present only on MAC-enabled primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_private_key: Option<String>,
+    /// Hex-encoded FN-DSA report verification keys in primary order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_report_keys: Vec<String>,
+    /// Hex-encoded roster digest and private node setup, present on local MAC primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_mac_keys: Option<String>,
     /// Hex-encoded public roots for every voting epoch.
     pub vote_schedule: String,
     /// Hex-encoded private voting seed. Empty on non-voting nodes.
@@ -232,6 +265,19 @@ pub struct DecodedConfig {
     pub signer: PrivateKey,
     /// This validator's SLH-DSA public key.
     pub public_key: Identity,
+    /// Whether legacy MAC transactions are enabled.
+    pub mac_enabled: bool,
+    pub mac_key_cache: NonZeroUsize,
+    /// Whether local MAC transactions are enabled.
+    pub local_mac_enabled: bool,
+    /// X25519 secret of a MAC-enabled primary.
+    pub tag_secret: Option<TagSecret>,
+    /// Report signing key, present only on MAC-enabled primaries.
+    pub report_secret: Option<ReportSecret>,
+    /// MAC report verification committee in voter order.
+    pub mac_committee: Option<Arc<Committee>>,
+    /// Private setup for a local MAC primary.
+    pub local_mac: Option<Arc<Node>>,
     /// Ordered voter roots, bound to the local signing seed on primaries.
     pub schedule: Schedule,
     pub is_primary: bool,
@@ -312,9 +358,169 @@ fn decode_public_key(field_name: &str, hex_str: &str) -> Identity {
     Identity::decode(Copying(&bytes)).expect("failed to decode public key")
 }
 
+fn mac_network(primary: &[Identity], tag_keys: &[TagPublicKey]) -> Network {
+    assert_eq!(
+        tag_keys.len(),
+        primary.len(),
+        "primary_tag_keys must list one key per primary validator",
+    );
+    let roster = primary
+        .iter()
+        .zip(tag_keys)
+        .map(|(identity, tag_key)| {
+            (
+                identity
+                    .as_ref()
+                    .try_into()
+                    .expect("32-byte validator identity"),
+                *tag_key,
+            )
+        })
+        .collect::<Vec<_>>();
+    Network::new(&roster)
+        .expect("MACs require a 50-primary roster in sorted identity order with unique tag keys")
+}
+
+#[derive(Default)]
+struct DecodedMac {
+    tag_secret: Option<TagSecret>,
+    report_secret: Option<ReportSecret>,
+    mac_committee: Option<Arc<Committee>>,
+    local_mac: Option<Arc<Node>>,
+}
+
+fn decode_mac(config: &ValidatorConfig, primary: &[Identity], public_key: &Identity) -> DecodedMac {
+    let enabled = config.mac_enabled || config.local_mac_enabled;
+    assert!(
+        !enabled || config.indexer.is_none(),
+        "the indexer requires WOTS+C transaction signatures and does not support MAC batches",
+    );
+    let ordinal = primary.iter().position(|identity| identity == public_key);
+    assert_eq!(
+        config.tag_private_key.is_some(),
+        enabled && ordinal.is_some(),
+        "tag_private_key must be present exactly on MAC-enabled primaries",
+    );
+    assert_eq!(
+        config.report_private_key.is_some(),
+        enabled && ordinal.is_some(),
+        "report_private_key must be present exactly on MAC-enabled primaries",
+    );
+    assert_eq!(
+        config.local_mac_keys.is_some(),
+        config.local_mac_enabled && ordinal.is_some(),
+        "local_mac_keys must be present exactly on local MAC primaries",
+    );
+    if !enabled {
+        assert!(
+            config.primary_tag_keys.is_empty(),
+            "primary_tag_keys requires an enabled MAC mode",
+        );
+        assert!(
+            config.primary_report_keys.is_empty(),
+            "primary_report_keys requires an enabled MAC mode",
+        );
+        return DecodedMac::default();
+    }
+
+    let primary_tag_keys = config
+        .primary_tag_keys
+        .iter()
+        .map(|encoded| {
+            let bytes = decode_hex("primary_tag_keys", encoded);
+            TagPublicKey::decode(Copying(&bytes)).expect("failed to decode tag key")
+        })
+        .collect::<Vec<_>>();
+    let network = mac_network(primary, &primary_tag_keys);
+    if let Some(relayer) = &config.relayer {
+        let mut leaders = relayer
+            .leaders
+            .iter()
+            .map(|leader| leader.public_key.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        leaders.sort_unstable();
+        assert!(
+            leaders
+                .into_iter()
+                .eq(primary.iter().map(|key| hex(key.as_ref()))),
+            "MAC relayer leaders must list each primary validator exactly once",
+        );
+    }
+    let tag_secret = config.tag_private_key.as_deref().map(|encoded| {
+        let bytes = decode_hex("tag_private_key", encoded);
+        let secret = TagSecret::decode(Copying(&bytes)).expect("failed to decode tag private key");
+        let me = ordinal.expect("tag_private_key requires a primary");
+        assert_eq!(
+            primary_tag_keys[me],
+            secret.public_key(),
+            "tag_private_key does not match this validator's entry in primary_tag_keys",
+        );
+        secret
+    });
+    assert_eq!(
+        config.primary_report_keys.len(),
+        primary.len(),
+        "primary_report_keys must list one key per primary validator",
+    );
+    let report_keys = config
+        .primary_report_keys
+        .iter()
+        .map(|encoded| {
+            let bytes = decode_hex("primary_report_keys", encoded);
+            ReportPublic::decode(Copying(&bytes)).expect("failed to decode report public key")
+        })
+        .collect::<Vec<_>>();
+    let report_secret = config.report_private_key.as_deref().map(|encoded| {
+        let bytes = decode_hex("report_private_key", encoded);
+        let secret =
+            ReportSecret::decode(Copying(&bytes)).expect("failed to decode report private key");
+        let me = ordinal.expect("report_private_key requires a primary");
+        assert_eq!(
+            report_keys[me],
+            secret.public_key(),
+            "report_private_key does not match this validator's entry in primary_report_keys",
+        );
+        secret
+    });
+    let committee = Committee::new(
+        network,
+        report_keys,
+        config.mac_enabled,
+        config.local_mac_enabled,
+    )
+    .expect("invalid MAC report committee");
+    let local_mac = config.local_mac_keys.as_deref().map(|encoded| {
+        let bytes = decode_hex("local_mac_keys", encoded);
+        let (digest, keys) = <([u8; 32], NodeKeys)>::decode(Copying(&bytes))
+            .unwrap_or_else(|_| panic!("failed to decode local_mac_keys"));
+        assert_eq!(
+            &digest,
+            network.as_bytes(),
+            "local_mac_keys roster digest does not match this deployment",
+        );
+        let me = ordinal.expect("local_mac_keys requires a primary");
+        Arc::new(Node::new(network, Participant::new(me as u32), keys))
+    });
+    DecodedMac {
+        tag_secret,
+        report_secret,
+        mac_committee: Some(Arc::new(committee)),
+        local_mac,
+    }
+}
+
 fn load_validator_config(path: &Path) -> ValidatorConfig {
     let raw = std::fs::read_to_string(path).expect("failed to read config file");
-    let config: ValidatorConfig = serde_yaml::from_str(&raw).expect("failed to parse config");
+    let config: ValidatorConfig = serde_yaml::from_str(&raw).unwrap_or_else(|error| {
+        if let Some(location) = error.location() {
+            panic!(
+                "failed to parse config at line {} column {}",
+                location.line(),
+                location.column(),
+            );
+        }
+        panic!("failed to parse config");
+    });
     assert!(
         config.indexer.is_none() || config.startup != StartupModeConfig::StateSync,
         "indexer config cannot use state_sync startup"
@@ -357,6 +563,7 @@ fn decode_with_network(
 ) -> LoadedConfig {
     let signer = decode_private_key(&config.private_key);
     let public_key = signer.public_key();
+    let mac = decode_mac(&config, &primary_participants, &public_key);
     // A node can sign only for its own registered voting trees.
     let encoded = decode_hex("vote_schedule", &config.vote_schedule);
     let mut schedule: Schedule = Schedule::decode_cfg(Copying(&encoded), &config.num_validators)
@@ -429,6 +636,13 @@ fn decode_with_network(
         decoded: DecodedConfig {
             signer,
             public_key,
+            mac_enabled: config.mac_enabled,
+            mac_key_cache: config.mac_key_cache,
+            local_mac_enabled: config.local_mac_enabled,
+            tag_secret: mac.tag_secret,
+            report_secret: mac.report_secret,
+            mac_committee: mac.mac_committee,
+            local_mac: mac.local_mac,
             schedule,
             is_primary,
             genesis_leader,
@@ -599,9 +813,15 @@ mod tests {
         default_upload_budget_bytes, default_upload_max_in_flight, load_deployer_config,
         load_local_config,
     };
-    use commonware_codec::Encode;
+    use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_cryptography::Signer;
     use commonware_formatting::hex;
+    use commonware_utils::test_rng;
+    use constantinople_auth::{
+        PrivateKey as TagSecret,
+        approval::Secret as ReportSecret,
+        local::{Network, NodeKeys, VALIDATORS as MAC_VALIDATORS},
+    };
     use constantinople_primitives::{
         epoch::{Identity, PrivateKey},
         fixtures::{rosters, vote_seed},
@@ -713,6 +933,14 @@ mod tests {
             let seed = vote_seed(&self.primary_keys[index]);
             ValidatorConfig {
                 private_key: hex(&signer.encode()),
+                mac_enabled: false,
+                mac_key_cache: super::default_mac_key_cache(),
+                local_mac_enabled: false,
+                tag_private_key: None,
+                primary_tag_keys: Vec::new(),
+                report_private_key: None,
+                primary_report_keys: Vec::new(),
+                local_mac_keys: None,
                 vote_schedule: self.vote_schedule_hex.clone(),
                 vote_seed: seed.expose(|seed| hex(seed)),
                 startup,
@@ -748,6 +976,14 @@ mod tests {
             let signer = &self.secondary_signers[index];
             ValidatorConfig {
                 private_key: hex(&signer.encode()),
+                mac_enabled: false,
+                mac_key_cache: super::default_mac_key_cache(),
+                local_mac_enabled: false,
+                tag_private_key: None,
+                primary_tag_keys: Vec::new(),
+                report_private_key: None,
+                primary_report_keys: Vec::new(),
+                local_mac_keys: None,
                 vote_schedule: self.vote_schedule_hex.clone(),
                 vote_seed: String::new(),
                 startup,
@@ -791,6 +1027,234 @@ mod tests {
             None,
             false,
         )
+    }
+
+    #[test]
+    fn legacy_config_defaults_without_mac_material() {
+        let cluster = Cluster::new(4, 0);
+        let config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
+        let yaml = serde_yaml::to_value(&config).unwrap();
+        for field in [
+            "tag_private_key",
+            "primary_tag_keys",
+            "report_private_key",
+            "primary_report_keys",
+            "local_mac_keys",
+            "mac_enabled",
+            "local_mac_enabled",
+        ] {
+            assert!(yaml.get(field).is_none());
+        }
+        let decoded = super::decode_with_network(
+            serde_yaml::from_value(yaml).unwrap(),
+            "127.0.0.1:9000".parse().unwrap(),
+            cluster.primary_keys,
+            Vec::new(),
+            |_| "127.0.0.1:9000".parse().unwrap(),
+            None,
+            false,
+        )
+        .decoded;
+        assert!(!decoded.mac_enabled && !decoded.local_mac_enabled);
+        assert!(decoded.tag_secret.is_none());
+        assert!(decoded.report_secret.is_none());
+        assert!(decoded.mac_committee.is_none());
+        assert!(decoded.local_mac.is_none());
+    }
+
+    fn local_mac_bundle(network: Network, keys: &NodeKeys) -> String {
+        let mut bytes = network.as_bytes().to_vec();
+        bytes.extend_from_slice(&keys.encode());
+        hex(&bytes)
+    }
+
+    fn assert_mac_decode_error(
+        config: &ValidatorConfig,
+        primary: &[Identity],
+        identity: &Identity,
+        expected: &str,
+    ) {
+        let Err(panic) = std::panic::catch_unwind(|| super::decode_mac(config, primary, identity))
+        else {
+            panic!("expected MAC config to be rejected");
+        };
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .expect("panic should carry a validation message");
+        assert!(message.contains(expected), "{message}");
+    }
+
+    #[test]
+    fn mac_config_binds_secrets_to_the_deployment_and_voter_ordinal() {
+        let cluster = Cluster::new(MAC_VALIDATORS as u64, 1);
+        let signer = &cluster.primary_keys[0];
+        let mut primary = cluster.primary_keys.clone();
+        primary.sort_unstable();
+        let me = primary.binary_search(signer).unwrap();
+        let other = (me + 1) % MAC_VALIDATORS;
+        let mut rng = test_rng();
+        let tag_secrets = (0..MAC_VALIDATORS)
+            .map(|_| TagSecret::random(&mut rng))
+            .collect::<Vec<_>>();
+        let tag_keys = tag_secrets
+            .iter()
+            .map(TagSecret::public_key)
+            .collect::<Vec<_>>();
+        let report_secrets = (0..MAC_VALIDATORS)
+            .map(|index| ReportSecret::decode(Copying(&[index as u8; 32])).unwrap())
+            .collect::<Vec<_>>();
+        let network = super::mac_network(&primary, &tag_keys);
+        let node_keys = NodeKeys::generate(&mut rng);
+
+        let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
+        config.primary_validators = primary.iter().map(|key| hex(&key.encode())).collect();
+        config.primary_tag_keys = tag_keys.iter().map(|key| hex(&key.encode())).collect();
+        config.tag_private_key = Some(hex(&tag_secrets[me].encode()));
+        config.primary_report_keys = report_secrets
+            .iter()
+            .map(|secret| hex(&secret.public_key().encode()))
+            .collect();
+        config.mac_enabled = true;
+        assert_mac_decode_error(
+            &config,
+            &primary,
+            signer,
+            "report_private_key must be present",
+        );
+        config.report_private_key = Some(hex(&report_secrets[me].encode()));
+        let decoded = super::decode_mac(&config, &primary, signer);
+        assert_eq!(decoded.tag_secret.unwrap().public_key(), tag_keys[me]);
+        assert_eq!(
+            decoded.report_secret.unwrap().public_key(),
+            report_secrets[me].public_key(),
+        );
+        let committee = decoded.mac_committee.unwrap();
+        assert_eq!(committee.network(), network);
+        assert!(committee.supports(false));
+        assert!(!committee.supports(true));
+        assert!(decoded.local_mac.is_none());
+
+        config.report_private_key = Some(hex(&report_secrets[other].encode()));
+        assert_mac_decode_error(
+            &config,
+            &primary,
+            signer,
+            "report_private_key does not match",
+        );
+        config.report_private_key = Some(hex(&report_secrets[me].encode()));
+
+        let other_report_key = config.primary_report_keys[other].clone();
+        config.primary_report_keys[other] = config.primary_report_keys[me].clone();
+        assert_mac_decode_error(&config, &primary, signer, "invalid MAC report committee");
+        config.primary_report_keys[other] = other_report_key;
+
+        config.local_mac_enabled = true;
+        assert_mac_decode_error(&config, &primary, signer, "local_mac_keys must be present");
+        config.local_mac_keys = Some(local_mac_bundle(network, &node_keys[me]));
+        let decoded = super::decode_mac(&config, &primary, signer);
+        let local = decoded.local_mac.unwrap();
+        assert!(decoded.mac_committee.unwrap().supports(true));
+        assert_eq!(usize::from(local.me()), me);
+        assert_eq!(local.network(), network);
+
+        let mut wrong_order = primary.clone();
+        wrong_order.swap(0, 1);
+        assert_mac_decode_error(&config, &wrong_order, signer, "sorted identity order");
+
+        config.tag_private_key = Some(hex(&tag_secrets[other].encode()));
+        assert_mac_decode_error(&config, &primary, signer, "tag_private_key does not match");
+        config.tag_private_key = Some(hex(&tag_secrets[me].encode()));
+
+        config.local_mac_keys = Some(local_mac_bundle(network, &node_keys[other]));
+        assert_mac_decode_error(&config, &primary, signer, "wrong local MAC key assignment");
+
+        let mut another_roster = tag_keys;
+        another_roster[other] = TagSecret::random(&mut rng).public_key();
+        let another_network = super::mac_network(&primary, &another_roster);
+        let another_node_keys = NodeKeys::generate(&mut rng);
+        config.local_mac_keys = Some(local_mac_bundle(another_network, &another_node_keys[me]));
+        assert_mac_decode_error(&config, &primary, signer, "roster digest does not match");
+
+        let mut secondary_config = cluster.secondary_config(0, StartupModeConfig::MarshalSync);
+        let secondary = &cluster.secondary_keys[0];
+        secondary_config.local_mac_enabled = true;
+        secondary_config.primary_tag_keys = config.primary_tag_keys.clone();
+        secondary_config.primary_report_keys = config.primary_report_keys.clone();
+        let leaders = primary
+            .iter()
+            .rev()
+            .map(|identity| super::RelayerLeaderConfig {
+                public_key: hex(identity.as_ref()).to_ascii_uppercase(),
+                url: "http://validator:8080".to_string(),
+            })
+            .collect::<Vec<_>>();
+        secondary_config.relayer = Some(super::RelayerConfig {
+            leaders: leaders.clone(),
+        });
+        let decoded = super::decode_mac(&secondary_config, &primary, secondary);
+        assert!(decoded.tag_secret.is_none() && decoded.local_mac.is_none());
+        assert!(decoded.report_secret.is_none());
+        let committee = decoded.mac_committee.unwrap();
+        assert_eq!(committee.network(), network);
+        assert!(!committee.supports(false));
+        assert!(committee.supports(true));
+        secondary_config.indexer = Some(indexer_config("http://127.0.0.1:8090"));
+        assert_mac_decode_error(
+            &secondary_config,
+            &primary,
+            secondary,
+            "the indexer requires WOTS+C",
+        );
+        secondary_config.indexer = None;
+        secondary_config.report_private_key = config.report_private_key.clone();
+        assert_mac_decode_error(
+            &secondary_config,
+            &primary,
+            secondary,
+            "report_private_key must be present",
+        );
+        secondary_config.report_private_key = None;
+        for bad_leaders in [
+            leaders[1..].to_vec(),
+            {
+                let mut duplicate = leaders.clone();
+                duplicate[0].public_key = leaders[1].public_key.clone();
+                duplicate
+            },
+            {
+                let mut outsider = leaders.clone();
+                outsider[0].public_key = hex(secondary.as_ref());
+                outsider
+            },
+        ] {
+            secondary_config.relayer = Some(super::RelayerConfig {
+                leaders: bad_leaders,
+            });
+            assert_mac_decode_error(
+                &secondary_config,
+                &primary,
+                secondary,
+                "MAC relayer leaders must list each primary validator exactly once",
+            );
+        }
+        secondary_config.relayer = Some(super::RelayerConfig { leaders });
+
+        secondary_config.local_mac_keys = Some(local_mac_bundle(network, &node_keys[me]));
+        assert_mac_decode_error(
+            &secondary_config,
+            &primary,
+            secondary,
+            "local_mac_keys must be present",
+        );
+        secondary_config.tag_private_key = Some(hex(&tag_secrets[me].encode()));
+        assert_mac_decode_error(
+            &secondary_config,
+            &primary,
+            secondary,
+            "tag_private_key must be present",
+        );
     }
 
     #[test]

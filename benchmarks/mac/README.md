@@ -1,0 +1,99 @@
+# Comparing WOTS+C, short tags and local admission
+
+The control is `95feeac` on `pq-stable-leader`. Run it independently of
+the two MAC modes. All three use Simplex with WOTS+C votes and the same
+50 primary validators. Simplex needs 34 votes. The two MAC workloads also
+require 41 signed reports per batch, collected before proposal, so they
+assume at most nine faulty primaries. The control tolerates 16.
+
+The [published measurements](../../PERFORMANCE.md#post-quantum-transfers-on-50-us-validators)
+used an earlier payment encoding and dependency revisions. Remeasure the
+control in the same experiment. On this revision, a steady WOTS+C payment
+occupies 412 bytes including framing. A MAC payment occupies 82 bytes plus
+its share of the approval certificate. The same proposer also sends each
+of the other 49 primaries the 81-byte message and that voter's column.
+This traffic and time spent collecting approvals belong in the comparison.
+
+## Matched builds
+
+Run these commands from the repository root. The build recipe extracts each
+revision to a fresh directory, applies the same measurement patch and records
+the commit, compiler, flags and binary hashes. The default CPU is AMD Zen 5.
+Use the optional third argument `native` for local testing on another CPU.
+
+```sh
+just -f benchmarks/mac/justfile build 95feeac target/control
+just -f benchmarks/mac/justfile build HEAD target/mac
+just -f benchmarks/mac/justfile test
+```
+
+The patch restores the performance run's 27,000-height epoch and 65,536 vote
+slots. It also records one line per applied block in `applied.csv` in each
+validator's working directory. Give every process a fresh working directory.
+The callback runs after the state and history changes have been applied.
+It precedes the storage sync and Marshal acknowledgement. Each row contains
+the application time in Unix microseconds, height, epoch, view, header time
+in Unix milliseconds, applied row count, encoded block bytes, block digest
+and leader identity. The generated workloads contain payments only.
+
+## Fleet and load
+
+Use 25 voting validators in Northern Virginia and 25 in Oregon. Put a
+nonvoting relayer and the load generator in Virginia. Use `c8a.16xlarge` for
+the validators and relayer and `c8a.24xlarge` for the generator. Use default
+bandwidth weighting. On each committee host use 480 GiB gp3 with 14,000 IOPS
+and 2,000 MiB/s, six runtime workers, 38 Rayon threads, a 4 GiB state cache
+and a 2 GiB history cache. Set `ingress_rayon_threads` to 20 and
+`ingress_permits` to 5 in each node's YAML. Leave tracing, indexers,
+Explorer and Store off.
+
+Generate a fresh chain per point using that revision's deploy binary and
+the [remote generator](../../bin/deploy/README.md). Start the spammer separately
+after all nodes connect and apply blocks. Use the default signatures workload
+on the control. Select `--spammer-mode macs` or `--spammer-mode local-macs`
+on the integrated build. Provision all 50 issuers and use the generated
+roster order and URLs. Never reuse MAC keys after discarding the journals.
+
+| Setting | Stable | Rotating |
+| --- | --- | --- |
+| Leader term in views | 1,000,000 | 1 |
+| Optimistic views | 16 | Unused |
+| Mempool proposal priority | On | Off |
+| Skip final refill | On | Off |
+| Leader assignment | Match the actual leader's region across runs | Pin streams cyclically to the full roster |
+
+Use an 8,000,000-byte proposal cap and a 512 MiB pool. The generator uses
+88 Rayon threads, two presigned batches per stream, transfer value 1, seed
+offset 74123 and uniform positive jitter up to 10%. The stable reference
+load is 180 streams of 1,550 accounts. For balanced rotating points use
+multiples of 50 streams. Sweep both concurrent streams and accounts per
+stream. Each stream waits for its terminal result before releasing another
+batch. At a fixed ring size, matching the stream count fixes the nominal
+outstanding work. The arrival rate depends on confirmation time. Count
+local enrollment separately.
+
+## Window and cross-checks
+
+Require progress from all 51 committee hosts and 50 connected peers on each.
+Warm the eight WOTS+C slots and the MAC shared-key caches before measuring.
+Require at least 30 seconds of loaded progress and enough time to finish
+below height 21,600, before the epoch starts pacing. Use a fixed 180-second
+window starting on a UTC ten-second boundary. Include empty blocks and
+pauses. Check that every voter notarizes and finalizes in each 30-second
+interval. Record retries, timeouts, filtered and dropped payments, submission
+errors, the stable leader's region and egress, and application lag.
+
+Copy the 50 voters' logs to `0.csv` through `49.csv` in roster order and the
+relayer's log to `relayer.csv`. Keep the rows on either side of the window so
+the same heights are available from every observer. Use the first Virginia
+voter in roster order as the reference. The reducer checks all 51 copies
+and uses the half-open interval of reference application times.
+
+```sh
+python3 benchmarks/mac/applied.py "$LOGS" --start "$UNIX_SECONDS" \
+  --reference "$VIRGINIA_ORDINAL" --schedule stable
+```
+
+Header-to-application latency begins after proposal execution. It excludes
+client queueing, enrollment and pre-proposal collection. Keep this latency
+separate from the client's time to confirmation.

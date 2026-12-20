@@ -53,10 +53,21 @@ Wallet scheme `03` uses a 216-byte account and a distinct signing namespace
 and key derivation. Older accounts, wallet codes, transaction bytes and
 indexer tables are incompatible. Keep their storage separate.
 
+### MAC experiments
+
+WOTS+C remains the default for payments and consensus. A 50-primary deployment
+can also enable [short tags and local admission](crates/auth/README.md).
+The proposer collects 41 signed reports before it proposes the batch. This
+keeps immediate settlement and the stable leader's optimistic pipeline.
+The MAC modes use X25519 and tolerate up to nine faulty primaries. See
+[deployment and workload settings](bin/deploy/README.md#mac-experiments)
+and the [matched benchmark procedure](benchmarks/mac/README.md).
+
 ## Packages
 
 | Package                                               | Description                                                       |
 |-------------------------------------------------------|-------------------------------------------------------------------|
+| [`constantinople-auth`](./crates/auth/README.md) | Authenticates MAC batches and stores first decisions. |
 | [`constantinople-indexer`](./crates/indexer/README.md) | Publishes finalized block artifacts and SQL metadata to exoware.  |
 | [`constantinople-explorer`](./explorer/README.md)      | Browses blocks, accounts, and transactions with local proof verification.        |
 

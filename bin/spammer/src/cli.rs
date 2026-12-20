@@ -38,6 +38,23 @@ pub struct Cli {
     #[arg(long, value_delimiter = ',')]
     pub relayer_targets: Vec<String>,
 
+    /// How transactions are authenticated: by signatures, or by tags under
+    /// keys shared with the validators.
+    #[arg(long, value_enum)]
+    pub mode: Option<crate::config::Mode>,
+
+    /// Hex-encoded X25519 keys of the primary validators, in the order of
+    /// `--relayer-targets`. Required with `--mode macs` and
+    /// `--mode local-macs`, where `--relayer-targets` must list every
+    /// primary validator.
+    #[arg(long, value_delimiter = ',')]
+    pub tag_keys: Vec<String>,
+
+    /// Base URLs at which the primary validators take enrollments, in the
+    /// order of `--relayer-targets`. Required with `--mode local-macs`.
+    #[arg(long, value_delimiter = ',')]
+    pub enrollment_urls: Vec<String>,
+
     /// Number of spam accounts per relayer submitter.
     #[arg(long, default_value_t = 10)]
     pub accounts: u32,
@@ -46,7 +63,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 1)]
     pub value: u64,
 
-    /// Seed offset for reproducible batch jitter. Signing keys are always fresh.
+    /// Seed offset for reproducible batch jitter. Wallet keys are always fresh.
     #[arg(long)]
     pub seed_offset: Option<u64>,
 
@@ -152,6 +169,60 @@ mod tests {
         .expect("relayer invocation should parse");
 
         assert_eq!(cli.relayer_targets, vec!["aa", "bb"]);
+    }
+
+    #[test]
+    fn parses_mode_and_tag_keys() {
+        let cli = Cli::try_parse_from([
+            "constantinople-spammer",
+            "--relayer-url",
+            "http://127.0.0.1:8084",
+        ])
+        .expect("relayer invocation should parse");
+        assert_eq!(
+            cli.mode.unwrap_or_default(),
+            crate::config::Mode::Signatures
+        );
+        assert!(cli.tag_keys.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "constantinople-spammer",
+            "--relayer-url",
+            "http://127.0.0.1:8084",
+            "--mode",
+            "macs",
+            "--relayer-targets",
+            "aa,bb",
+            "--tag-keys",
+            "cc,dd",
+        ])
+        .expect("relayer invocation should parse");
+        assert_eq!(cli.mode, Some(crate::config::Mode::Macs));
+        assert_eq!(cli.tag_keys, vec!["cc", "dd"]);
+        assert!(cli.enrollment_urls.is_empty());
+    }
+
+    #[test]
+    fn parses_local_macs_and_enrollment_urls() {
+        let cli = Cli::try_parse_from([
+            "constantinople-spammer",
+            "--relayer-url",
+            "http://127.0.0.1:8084",
+            "--mode",
+            "local-macs",
+            "--relayer-targets",
+            "aa,bb",
+            "--tag-keys",
+            "cc,dd",
+            "--enrollment-urls",
+            "http://127.0.0.1:8080,http://127.0.0.1:8081",
+        ])
+        .expect("relayer invocation should parse");
+        assert_eq!(cli.mode, Some(crate::config::Mode::LocalMacs));
+        assert_eq!(
+            cli.enrollment_urls,
+            vec!["http://127.0.0.1:8080", "http://127.0.0.1:8081"]
+        );
     }
 
     #[test]

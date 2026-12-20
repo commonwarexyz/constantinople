@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 rayon.workspace = true
 # Workspace
+constantinople-auth.workspace = true
 constantinople-primitives.workspace = true
 
 # Commonware

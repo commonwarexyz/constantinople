@@ -7,7 +7,11 @@
 //! - [`Signable`]: A convenience trait for types that are [`Sealable`],
 //!   providing a one-step `seal_and_sign` method.
 
-use crate::{Sealable, Sealed, SignedTransaction, auth::verify_signatures};
+use crate::{
+    Sealable, Sealed, SignedTransaction, TransactionPublicKey,
+    approval::{MAX_PROOF_SIZE, MIN_PROOF_SIZE},
+    auth::verify_signatures,
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, DecodeExt, Encode, EncodeSize, Error, FixedSize, RangeCfg, Read, ReadExt, Viewing, Write,
@@ -213,12 +217,14 @@ impl<T: Sealable> Signable for T {}
 /// length has a fixed width, and decoding rejects trailing bytes. [`Self::pack`] is the only
 /// place that gives `pending` to a transaction that already has a value, and it stores the bytes
 /// that transaction encoded to.
+/// A MAC group head may also carry detached evidence after the canonical transaction bytes.
 pub struct LazySignedTransaction<H>
 where
     H: Hasher,
 {
     pending: Option<Bytes>,
     value: Arc<OnceLock<Option<SignedTransaction<H>>>>,
+    pub(crate) approval: Option<Arc<Bytes>>,
 }
 
 impl<H: Hasher> Clone for LazySignedTransaction<H> {
@@ -226,6 +232,7 @@ impl<H: Hasher> Clone for LazySignedTransaction<H> {
         Self {
             pending: self.pending.clone(),
             value: Arc::clone(&self.value),
+            approval: self.approval.clone(),
         }
     }
 }
@@ -234,14 +241,20 @@ impl<H> LazySignedTransaction<H>
 where
     H: Hasher,
 {
-    const MAX_ENCODED_SIZE: usize = SignedTransaction::<H>::MAX_SIZE;
+    const MAX_MAC_FRAME: usize = SignedTransaction::<H>::MIN_SIZE + MAX_PROOF_SIZE;
 
     /// Creates a lazy transaction from an already decoded value.
     pub fn new(value: SignedTransaction<H>) -> Self {
         Self {
             pending: None,
             value: Arc::new(Some(value).into()),
+            approval: None,
         }
+    }
+
+    /// Whether this frame carries detached MAC approval evidence.
+    pub const fn has_approval(&self) -> bool {
+        self.approval.is_some()
     }
 
     /// Returns the decoded transaction, if decoding succeeds.
@@ -321,11 +334,8 @@ where
             .write(buf);
     }
 
-    fn deferred(bytes: Bytes) -> Self {
-        Self {
-            pending: Some(bytes),
-            value: Default::default(),
-        }
+    fn frame_size(&self) -> usize {
+        self.payload_size() + self.approval.as_deref().map_or(0, Bytes::len)
     }
 }
 
@@ -336,15 +346,30 @@ where
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
-        let len = usize::read_cfg(buf, &RangeCfg::new(0..=Self::MAX_ENCODED_SIZE))?;
-        if len < SignedTransaction::<H>::MIN_SIZE {
+        let len = usize::read_cfg(buf, &RangeCfg::new(0..=Self::MAX_MAC_FRAME))?;
+        let mac_size = SignedTransaction::<H>::MIN_SIZE;
+        if len < mac_size || buf.remaining() < len {
             return Err(Error::EndOfBuffer);
         }
-        if buf.remaining() < len {
-            return Err(Error::EndOfBuffer);
+        let scheme = *buf.chunk().first().ok_or(Error::EndOfBuffer)?;
+        let is_mac = TransactionPublicKey::is_mac_scheme(scheme);
+        let valid_size = if is_mac {
+            len == mac_size || len >= mac_size + MIN_PROOF_SIZE
+        } else {
+            (SignedTransaction::<H>::WOTS_MIN_SIZE..=SignedTransaction::<H>::MAX_SIZE)
+                .contains(&len)
+        };
+        if !valid_size {
+            return Err(Error::InvalidLength(len));
         }
 
-        Ok(Self::deferred(buf.copy_to_bytes(len)))
+        let mut pending = buf.take_owned::<Bytes>(len);
+        let approval = (is_mac && len > mac_size).then(|| Arc::new(pending.split_off(mac_size)));
+        Ok(Self {
+            pending: Some(pending),
+            value: Default::default(),
+            approval,
+        })
     }
 }
 
@@ -353,8 +378,11 @@ where
     H: Hasher,
 {
     fn write(&self, buf: &mut impl BufMut) {
-        self.payload_size().write(buf);
+        self.frame_size().write(buf);
         self.write_payload(buf);
+        if let Some(approval) = self.approval.as_deref() {
+            buf.put_slice(approval);
+        }
     }
 }
 
@@ -363,7 +391,7 @@ where
     H: Hasher,
 {
     fn encode_size(&self) -> usize {
-        let len = self.payload_size();
+        let len = self.frame_size();
         len.encode_size() + len
     }
 }
@@ -374,7 +402,7 @@ where
     SignedTransaction<H>: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
-        self.get() == other.get()
+        self.approval == other.approval && self.get() == other.get()
     }
 }
 
@@ -422,7 +450,7 @@ where
     strategy.fold(
         transactions,
         || true,
-        |decoded, lazy| decoded && signature_inputs_decode(lazy),
+        |decoded, lazy| decoded && transaction_and_sender_decode(lazy),
         |left, right| left && right,
     )
 }
@@ -445,7 +473,7 @@ where
 /// Forces the lazy transaction to decode and its sender public key to parse, in
 /// parallel with its caller. Returns `false` if decode fails or the sender is
 /// not present.
-fn signature_inputs_decode<H>(lazy: &LazySignedTransaction<H>) -> bool
+fn transaction_and_sender_decode<H>(lazy: &LazySignedTransaction<H>) -> bool
 where
     H: Hasher,
 {
@@ -455,7 +483,8 @@ where
     transaction.value().sender().is_some()
 }
 
-/// Checks the WOTS+C signature and opening of every transaction on the worker pool.
+/// Requires a valid WOTS+C signature and opening on every transaction.
+/// MAC transactions make the batch fail.
 pub fn verify_transaction_batch<H: Hasher, St: Strategy>(
     namespace: &[u8],
     transactions: &[LazySignedTransaction<H>],
@@ -469,7 +498,8 @@ pub fn verify_transaction_batch<H: Hasher, St: Strategy>(
     )
 }
 
-/// Checks a batch of decoded transactions before admission.
+/// Requires a valid WOTS+C signature and opening on every decoded transaction.
+/// MAC transactions make the batch fail.
 pub fn verify_transactions<H: Hasher, St: Strategy>(
     namespace: &[u8],
     transactions: &[SignedTransaction<H>],
@@ -572,6 +602,44 @@ mod test {
             &lazy,
             &Sequential
         ));
+    }
+
+    #[test]
+    fn wots_verifiers_reject_original_and_local_mac() {
+        use crate::{
+            AccountKey, TRANSACTION_NAMESPACE, verify_transaction_batch, verify_transactions,
+        };
+        use commonware_utils::Participant;
+
+        let [wallet_tx, _] = lazy_signed_view_fixtures();
+        for sender in [
+            TransactionPublicKey::x25519([7; 32].into()),
+            TransactionPublicKey::local_mac([8; 32].into(), Participant::new(49)),
+        ] {
+            let tx = Transaction::mac(sender, AccountKey::from([9; 32]), NonZeroU64::MIN, 0);
+            let mac = SignedTransaction::new_mac(tx.seal(&mut Blake3::default()));
+            assert!(!mac.verify_signature(TRANSACTION_NAMESPACE));
+            assert!(!verify_transactions(
+                TRANSACTION_NAMESPACE,
+                std::slice::from_ref(&mac),
+                &Sequential,
+            ));
+            let batch = [wallet_tx.clone(), mac];
+            assert!(!verify_transactions(
+                TRANSACTION_NAMESPACE,
+                &batch,
+                &Sequential
+            ));
+
+            let lazy = batch.map(|tx| lazy_signed_view_read(&tx.encode()).unwrap());
+            assert!(super::preload_transaction_slice(&lazy, &Sequential));
+            assert!(lazy[1].get().unwrap().is_mac());
+            assert!(!verify_transaction_batch(
+                TRANSACTION_NAMESPACE,
+                &lazy,
+                &Sequential
+            ));
+        }
     }
 
     #[test]

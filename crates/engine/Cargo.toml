@@ -16,6 +16,7 @@ default = []
 test-utils = [ "commonware-glue/test-utils", "constantinople-mempool/mocks" ]
 
 [dependencies]
+constantinople-auth.workspace = true
 # Workspace
 constantinople-mempool.workspace = true
 constantinople-primitives.workspace = true

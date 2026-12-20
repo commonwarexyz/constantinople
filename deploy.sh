@@ -20,6 +20,12 @@ usage() {
     echo "  --max-propose-bytes <bytes>             default 16777216 rotating, 8388608 stable" >&2
     echo "  --spammer-accounts <count>              default derived from the block cap, 3500 at 16 MiB" >&2
     echo "  --spammer-submitters <count>            default 500 rotating, 200 stable" >&2
+    echo "  --spammer-mode <signatures|macs|local-macs>  default signatures" >&2
+    echo "  --spammer-seed-offset <offset>          reproducible batch jitter" >&2
+    echo "  MAC deployments omit the WOTS+C-only indexer and explorer." >&2
+    echo "  The local-macs workload uses a c8a.24xlarge spammer for wallet credentials." >&2
+    echo "  --mac                                  provision legacy MACs on 50 primaries" >&2
+    echo "  --local-mac                            provision local MACs on 50 primaries" >&2
     echo "  --max-pool-bytes <bytes>                default deploy CLI value rotating, 536870912 stable" >&2
     echo "  --storage-size <gib>                    default 300" >&2
 }
@@ -37,15 +43,17 @@ reset_options() {
     MAX_PROPOSE_BYTES=
     SPAMMER_ACCOUNTS=
     SPAMMER_SUBMITTERS=
+    SPAMMER_MODE=
+    SPAMMER_SEED_OFFSET=
+    WITH_INDEXER=1
+    MAC=
+    LOCAL_MAC=
     MAX_POOL_BYTES=
     # Validators retain up to about 10,500 blocks, which is 164 GiB of full
     # 16 MiB blocks, beside their state.
     STORAGE_SIZE=300
     GENERATE_ARGS=()
-    # The indexer runs the validator binary, which is built for the validators'
-    # CPU model (see docker/docker-bake.hcl). Keep it on the same vendor.
-    # Intel NVMe types such as c8id trap on AMD-only instructions.
-    REMOTE_ARGS=(--indexer-instance-type c8a.8xlarge)
+    REMOTE_ARGS=()
     BINARY_TARGETS=()
     EXPLORER_INDEXER_URL=
 }
@@ -91,6 +99,22 @@ parse_options() {
                 ;;
             --spammer-submitters)
                 target=SPAMMER_SUBMITTERS
+                ;;
+            --spammer-mode)
+                target=SPAMMER_MODE
+                ;;
+            --spammer-seed-offset)
+                target=SPAMMER_SEED_OFFSET
+                ;;
+            --mac)
+                MAC=1
+                shift
+                continue
+                ;;
+            --local-mac)
+                LOCAL_MAC=1
+                shift
+                continue
                 ;;
             --max-pool-bytes)
                 target=MAX_POOL_BYTES
@@ -192,7 +216,6 @@ prepare_deployment() {
         --epochs "$EPOCHS"
         --relayer
         --spammer
-        --indexer
         "${leader_args[@]}"
         --spammer-accounts "${SPAMMER_ACCOUNTS:-$default_accounts}"
         --spammer-submitters "${SPAMMER_SUBMITTERS:-$default_submitters}"
@@ -201,9 +224,6 @@ prepare_deployment() {
         --spammer-rayon-threads 14
         --worker-threads 3
         --rayon-threads 13
-        --indexer-worker-threads 8
-        --indexer-rayon-threads 12
-        --indexer-publisher-rayon-threads 4
         --max-propose-bytes "$max_propose_bytes"
     )
 
@@ -211,9 +231,44 @@ prepare_deployment() {
     if [ -n "$max_pool_bytes" ]; then
         GENERATE_ARGS+=(--max-pool-bytes "$max_pool_bytes")
     fi
+    if [ -n "$SPAMMER_MODE" ]; then
+        GENERATE_ARGS+=(--spammer-mode "$SPAMMER_MODE")
+    fi
+    if [ -n "$SPAMMER_SEED_OFFSET" ]; then
+        GENERATE_ARGS+=(--spammer-seed-offset "$SPAMMER_SEED_OFFSET")
+    fi
+    if [ -n "$MAC" ]; then
+        GENERATE_ARGS+=(--mac)
+    fi
+    if [ -n "$LOCAL_MAC" ]; then
+        GENERATE_ARGS+=(--local-mac)
+    fi
 
     REMOTE_ARGS+=(--bandwidth-weighting "$BANDWIDTH_WEIGHTING")
+    BINARY_TARGETS=(validator-amd-binary spammer-amd-binary)
+    if [[ -n "$MAC$LOCAL_MAC" || "$SPAMMER_MODE" == macs || "$SPAMMER_MODE" == local-macs ]]; then
+        if [ -n "$STORE_URL" ]; then
+            echo "MAC deployments do not support the WOTS+C indexer or --store-url" >&2
+            return 2
+        fi
+        WITH_INDEXER=0
+        if [ "$SPAMMER_MODE" = local-macs ]; then
+            # Enrolled wallets hold 33,600 bytes each before pre-signed batches.
+            REMOTE_ARGS+=(--spammer-instance-type c8a.24xlarge)
+        fi
+        return 0
+    fi
 
+    GENERATE_ARGS+=(
+        --indexer
+        --indexer-worker-threads 8
+        --indexer-rayon-threads 12
+        --indexer-publisher-rayon-threads 4
+    )
+    # The indexer runs the validator binary, which is built for the validators'
+    # CPU model (see docker/docker-bake.hcl). Keep it on the same vendor.
+    # Intel NVMe types such as c8id trap on AMD-only instructions.
+    REMOTE_ARGS+=(--indexer-instance-type c8a.8xlarge)
     if [ -n "$STORE_URL" ]; then
         REMOTE_ARGS+=(--store-url "$STORE_URL")
     else
@@ -230,7 +285,6 @@ prepare_deployment() {
         REMOTE_ARGS+=(--indexer-url "$INDEXER_URL")
     fi
 
-    BINARY_TARGETS=(validator-amd-binary spammer-amd-binary)
     if [ -z "$INDEXER_URL" ]; then
         BINARY_TARGETS+=(explorer-indexer-amd-binary)
     fi
@@ -286,11 +340,14 @@ main() {
 
     # The managed chain-indexer uses Intel. Its build must remain last because
     # both indexer recipes write deploy/chain-indexer.
-    if [ -z "$STORE_URL" ]; then
+    if [ "$WITH_INDEXER" = 1 ] && [ -z "$STORE_URL" ]; then
         just chain-indexer-intel-binary
     fi
 
-    (cd deploy && deployer aws create --config config.yaml)
+    (cd deploy && deployer aws create --config config.yaml) || return $?
+    if [ "$WITH_INDEXER" = 0 ]; then
+        return 0
+    fi
 
     TAG=$(yq -r '.tag' deploy/config.yaml)
     HOSTS=$HOME/.commonware_deployer/$TAG/hosts.yaml

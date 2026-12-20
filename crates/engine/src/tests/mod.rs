@@ -410,6 +410,7 @@ impl EngineDefinition for TestEngineDefinition {
                     prunable_items_per_section,
                     probe: probe_mailbox.clone(),
                     simplex_observer: None,
+                    mac_committee: None,
                     finalized_hook: None,
                     finalized_transactions_hook: None,
                 },

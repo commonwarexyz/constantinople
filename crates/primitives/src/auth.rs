@@ -19,7 +19,8 @@ use commonware_cryptography_wots_c::{
     BatchItem, Label, PreparedKey, PublicKey, Signature, WotsCBlake3W256, verify_batch,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span};
+use commonware_utils::{Array, Participant, Span};
+use constantinople_auth::{PublicKey as ChannelPublicKey, local::VALIDATORS};
 use core::{
     fmt,
     ops::Deref,
@@ -27,7 +28,9 @@ use core::{
 };
 use std::sync::Arc;
 
-const SCHEME: u8 = 3;
+const WOTS_SCHEME: u8 = 3;
+const X25519_SCHEME: u8 = 2;
+const LOCAL_MAC_BASE: u8 = 0x80;
 pub const SLOT_COUNT: usize = 8;
 const STRIDE: u64 = SLOT_COUNT as u64;
 const MAINTENANCE: u64 = u64::MAX;
@@ -37,19 +40,89 @@ type PaymentKey = PublicKey<WotsCBlake3W256>;
 type Head = [u8; PaymentKey::SIZE];
 pub type TransactionSignature = Signature<WotsCBlake3W256>;
 
-/// Scheme byte followed by the wallet's 32-byte payment address.
+/// Scheme byte followed by the 32-byte WOTS+C wallet address or MAC channel key.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct TransactionPublicKey([u8; 33]);
 
 impl TransactionPublicKey {
     pub fn from_root(root: Digest) -> Self {
-        let mut bytes = [SCHEME; Self::SIZE];
+        let mut bytes = [WOTS_SCHEME; Self::SIZE];
         bytes[1..].copy_from_slice(root.as_ref());
         Self(bytes)
     }
 
+    /// The account address. The MAC domain binds the complete sender encoding,
+    /// including the mode and the designated proposer for local MAC accounts.
     pub fn root(&self) -> Digest {
-        Digest(self.0[1..].try_into().expect("fixed-width root"))
+        if self.is_wots() {
+            return Digest(self.0[1..].try_into().expect("fixed-width root"));
+        }
+        Blake3::hash(&[b"constantinople/mac/address/v1", self.as_ref()])
+    }
+
+    /// Creates a sender for the original MAC admission protocol.
+    pub fn x25519(key: ChannelPublicKey) -> Self {
+        Self::with_channel_key(X25519_SCHEME, key)
+    }
+
+    /// Creates a sender bound to its designated proposer for local admission.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the proposer ordinal falls outside the local MAC roster.
+    pub fn local_mac(key: ChannelPublicKey, proposer: Participant) -> Self {
+        assert!(
+            usize::from(proposer) < VALIDATORS,
+            "invalid local MAC proposer"
+        );
+        Self::with_channel_key(LOCAL_MAC_BASE + proposer.get() as u8, key)
+    }
+
+    /// Returns the channel key for an original MAC sender.
+    pub fn as_x25519(&self) -> Option<ChannelPublicKey> {
+        (self.0[0] == X25519_SCHEME).then(|| self.channel_key())
+    }
+
+    /// Returns the channel key and designated proposer for a local MAC sender.
+    pub fn as_local_mac(&self) -> Option<(ChannelPublicKey, Participant)> {
+        self.is_local_mac().then(|| {
+            let ordinal = self.0[0] - LOCAL_MAC_BASE;
+            (self.channel_key(), Participant::new(u32::from(ordinal)))
+        })
+    }
+
+    /// Whether the sender uses either MAC admission protocol.
+    pub const fn is_mac(&self) -> bool {
+        Self::is_mac_scheme(self.0[0])
+    }
+
+    /// Whether the sender uses local MAC admission.
+    pub const fn is_local_mac(&self) -> bool {
+        Self::is_local_mac_scheme(self.0[0])
+    }
+
+    pub(crate) const fn is_mac_scheme(scheme: u8) -> bool {
+        scheme == X25519_SCHEME || Self::is_local_mac_scheme(scheme)
+    }
+
+    const fn is_local_mac_scheme(scheme: u8) -> bool {
+        scheme >= LOCAL_MAC_BASE && ((scheme - LOCAL_MAC_BASE) as usize) < VALIDATORS
+    }
+
+    pub(crate) const fn is_wots(&self) -> bool {
+        self.0[0] == WOTS_SCHEME
+    }
+
+    fn with_channel_key(scheme: u8, key: ChannelPublicKey) -> Self {
+        let mut bytes = [scheme; Self::SIZE];
+        bytes[1..].copy_from_slice(key.as_ref());
+        Self(bytes)
+    }
+
+    fn channel_key(&self) -> ChannelPublicKey {
+        let key: [u8; ChannelPublicKey::SIZE] =
+            self.0[1..].try_into().expect("fixed-width channel key");
+        key.into()
     }
 }
 
@@ -64,7 +137,7 @@ impl Read for TransactionPublicKey {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
         let bytes = <[u8; Self::SIZE]>::read(buf)?;
-        if bytes[0] != SCHEME {
+        if bytes[0] != WOTS_SCHEME && !Self::is_mac_scheme(bytes[0]) {
             return Err(Error::Invalid(
                 "TransactionPublicKey",
                 "unknown wallet scheme",
@@ -153,9 +226,11 @@ pub(crate) enum Update {
         opening: Option<Arc<[Head; SLOT_COUNT]>>,
     },
     Reset(Arc<Reset>),
+    Mac(u64),
 }
 
-/// The generation and position uniquely identify a one-time signing key.
+/// Sender state update accompanying a transaction. For WOTS+C, the generation
+/// and position uniquely identify a one-time signing key.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct KeyUse {
     pub generation: u64,
@@ -181,9 +256,30 @@ impl Default for KeyUse {
 }
 
 impl KeyUse {
-    const PREFIX: usize = u64::SIZE + bool::SIZE + Label::SIZE + PaymentKey::SIZE;
+    const PAYMENT: u8 = 0;
+    const RESET: u8 = 1;
+    const MAC: u8 = 2;
+    const PREFIX: usize = u64::SIZE + u8::SIZE + Label::SIZE + PaymentKey::SIZE;
     pub(crate) const PAYMENT_SIZE: usize = Self::PREFIX + u64::SIZE + PaymentKey::SIZE;
     pub(crate) const OPENING_SIZE: usize = SLOT_COUNT * PaymentKey::SIZE;
+
+    pub(crate) const fn mac(nonce: u64) -> Self {
+        Self {
+            generation: 0,
+            position: 0,
+            label: [0; Label::SIZE],
+            current: [0; PaymentKey::SIZE],
+            update: Update::Mac(nonce),
+        }
+    }
+
+    /// Returns the sequence number for a MAC transaction.
+    pub const fn mac_nonce(&self) -> Option<u64> {
+        match self.update {
+            Update::Mac(nonce) => Some(nonce),
+            _ => None,
+        }
+    }
 
     pub const fn step(&self) -> u64 {
         self.position / STRIDE
@@ -200,7 +296,7 @@ impl KeyUse {
     pub const fn successor(&self) -> Option<Head> {
         match self.update {
             Update::Payment { next, .. } => Some(next),
-            Update::Reset(_) => None,
+            Update::Reset(_) | Update::Mac(_) => None,
         }
     }
 
@@ -233,11 +329,12 @@ impl KeyUse {
                     && self.generation != u64::MAX
                     && reset.payments.is_some() == (self.generation == 0)
             }
+            Update::Mac(nonce) => *self == Self::mac(*nonce),
         }
     }
 
     fn public_key(&self, sender: &TransactionPublicKey) -> Option<PaymentKey> {
-        if !self.valid() {
+        if !sender.is_wots() || self.mac_nonce().is_some() || !self.valid() {
             return None;
         }
 
@@ -247,6 +344,7 @@ impl KeyUse {
             let root = match &self.update {
                 Update::Reset(reset) => Some(address(self.label, self.current, reset.payments?)),
                 Update::Payment { .. } => self.opening().map(|keys| keys.address()),
+                Update::Mac(_) => return None,
             };
             if root.is_some_and(|root| root != sender.root()) {
                 return None;
@@ -265,6 +363,7 @@ impl EncodeSize for KeyUse {
             Update::Reset(reset) => {
                 Self::PREFIX + Keys::SIZE + usize::from(reset.payments.is_some()) * Digest::SIZE
             }
+            Update::Mac(_) => Self::PREFIX + u64::SIZE,
         }
     }
 }
@@ -272,7 +371,12 @@ impl EncodeSize for KeyUse {
 impl Write for KeyUse {
     fn write(&self, buf: &mut impl BufMut) {
         self.generation.write(buf);
-        self.is_reset().write(buf);
+        let action = match &self.update {
+            Update::Payment { .. } => Self::PAYMENT,
+            Update::Reset(_) => Self::RESET,
+            Update::Mac(_) => Self::MAC,
+        };
+        action.write(buf);
         self.label.write(buf);
         self.current.write(buf);
         match &self.update {
@@ -291,6 +395,7 @@ impl Write for KeyUse {
                     payments.write(buf);
                 }
             }
+            Update::Mac(nonce) => nonce.write(buf),
         }
     }
 }
@@ -300,7 +405,7 @@ impl Read for KeyUse {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
         let generation = u64::read(buf)?;
-        let reset = bool::read(buf)?;
+        let action = u8::read(buf)?;
         let label = Label::read(buf)?;
         let current = Head::read(buf)?;
 
@@ -312,24 +417,29 @@ impl Read for KeyUse {
             }
             Ok(keys)
         };
-        let (position, update) = if reset {
-            let keys = Keys {
-                label: Label::read(buf)?,
-                recovery: Head::read(buf)?,
-                payments: read_keys(buf)?,
-            };
-            let payments = (generation == 0).then(|| Digest::read(buf)).transpose()?;
-            (
-                MAINTENANCE,
-                Update::Reset(Arc::new(Reset { keys, payments })),
-            )
-        } else {
-            let position = u64::read(buf)?;
-            let next = Head::read(buf)?;
-            let opening = (generation == 0 && position < STRIDE)
-                .then(|| read_keys(buf).map(Arc::new))
-                .transpose()?;
-            (position, Update::Payment { next, opening })
+        let (position, update) = match action {
+            Self::RESET => {
+                let keys = Keys {
+                    label: Label::read(buf)?,
+                    recovery: Head::read(buf)?,
+                    payments: read_keys(buf)?,
+                };
+                let payments = (generation == 0).then(|| Digest::read(buf)).transpose()?;
+                (
+                    MAINTENANCE,
+                    Update::Reset(Arc::new(Reset { keys, payments })),
+                )
+            }
+            Self::PAYMENT => {
+                let position = u64::read(buf)?;
+                let next = Head::read(buf)?;
+                let opening = (generation == 0 && position < STRIDE)
+                    .then(|| read_keys(buf).map(Arc::new))
+                    .transpose()?;
+                (position, Update::Payment { next, opening })
+            }
+            Self::MAC => (0, Update::Mac(u64::read(buf)?)),
+            _ => return Err(Error::Invalid("KeyUse", "unknown action")),
         };
         Ok(Self {
             generation,
@@ -544,24 +654,25 @@ fn public_key(seed: &[u8; 32], label: Label, position: u64) -> Head {
 }
 
 impl<H: Hasher> SignedTransaction<H> {
-    fn signing_key(&self) -> Option<PaymentKey> {
+    fn wots_inputs(&self) -> Option<(PaymentKey, &TransactionSignature)> {
+        let signature = self.wots_signature()?;
         let tx = self.value();
         if !tx.valid_action() {
             return None;
         }
-        tx.key.public_key(tx.sender()?)
+        Some((tx.key.public_key(tx.sender()?)?, signature))
     }
 
-    /// Settlement checks the authenticated position against the current account.
+    /// Verifies a WOTS+C signature. Settlement checks the position against the current account.
     pub fn verify_signature(&self, namespace: &[u8]) -> bool {
         let key = &self.value().key;
-        self.signing_key().is_some_and(|pk| {
+        self.wots_inputs().is_some_and(|(pk, signature)| {
             pk.verify(
                 key.label,
                 key.position,
                 namespace,
                 self.message_digest().as_ref(),
-                self.signature(),
+                signature,
             )
         })
     }
@@ -578,14 +689,14 @@ pub(crate) fn verify_signatures<T: Sync, H: Hasher>(
         let mut payments = Vec::with_capacity(chunk.len());
         for item in chunk {
             let Some(tx) = get(item) else { return false };
-            let Some(public_key) = tx.signing_key() else {
+            let Some((public_key, signature)) = tx.wots_inputs() else {
                 return false;
             };
-            payments.push((tx, public_key));
+            payments.push((tx, public_key, signature));
         }
         let items: Vec<_> = payments
             .iter()
-            .map(|(tx, public_key)| {
+            .map(|(tx, public_key, signature)| {
                 let key = &tx.value().key;
                 BatchItem {
                     public_key,
@@ -593,7 +704,7 @@ pub(crate) fn verify_signatures<T: Sync, H: Hasher>(
                     counter: key.position,
                     namespace,
                     message: tx.message_digest().as_ref(),
-                    signature: tx.signature(),
+                    signature,
                 }
             })
             .collect();
@@ -624,6 +735,44 @@ mod tests {
     use commonware_codec::{DecodeExt, Encode};
     use commonware_parallel::Sequential;
     use core::num::NonZeroU64;
+
+    #[test]
+    fn a_wots_root_equal_to_a_mac_address_still_needs_an_opening() {
+        let channel = [3; 32].into();
+        let mac_sender = TransactionPublicKey::x25519(channel);
+        let mac_address = AccountKey::from_public_key(&mac_sender);
+        let alias =
+            TransactionPublicKey::from_root(Digest(mac_address.as_ref().try_into().unwrap()));
+        assert_eq!(AccountKey::from_public_key(&alias), mac_address);
+
+        let wallet = Wallet::new([35; 32]);
+        let tx = Transaction::payment(alias, mac_address, NonZeroU64::MIN);
+        let signed = wallet
+            .spend(0, tx, TRANSACTION_NAMESPACE, &mut Blake3::default())
+            .unwrap();
+        let key = &signed.value().key;
+        assert!(PaymentKey::decode(Copying(&key.current)).unwrap().verify(
+            key.label,
+            key.position,
+            TRANSACTION_NAMESPACE,
+            signed.message_digest().as_ref(),
+            signed.signature(),
+        ));
+
+        assert!(!signed.is_mac());
+        assert!(!signed.verify_signature(TRANSACTION_NAMESPACE));
+        assert!(!verify_transactions(
+            TRANSACTION_NAMESPACE,
+            std::slice::from_ref(&signed),
+            &Sequential,
+        ));
+        let lazy = [LazySignedTransaction::new(signed)];
+        assert!(!verify_transaction_batch(
+            TRANSACTION_NAMESPACE,
+            &lazy,
+            &Sequential,
+        ));
+    }
 
     #[test]
     fn mixed_batches_authenticate_every_opening_and_slot() {

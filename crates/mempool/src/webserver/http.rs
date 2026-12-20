@@ -1,8 +1,11 @@
 //! HTTP handlers for the mempool webserver.
 
+pub(super) use super::admission::Admitter;
 use super::{
     Mailbox,
     actor::{AccountReaderCell, IngestStatus},
+    admission::{MAC_TRANSACTION_BYTES, MAX_BATCH_LENGTH_PREFIX_BYTES},
+    mac::Authorizer,
     mailbox::SubmissionLane,
 };
 use axum::{
@@ -17,9 +20,10 @@ use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
+use constantinople_auth::{Submission, local};
 use constantinople_primitives::{
     Account, SLOT_COUNT, SignedTransaction, TransactionPublicKey, TransactionSignature,
-    VerifiedTransaction, verify_transactions,
+    VerifiedTransaction, approval::MIN_RESERVATION, verify_transactions,
 };
 use std::{
     fmt::Display,
@@ -31,12 +35,6 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::info_span;
-
-/// Maximum bytes needed to encode the batch-length prefix.
-///
-/// `commonware-codec` encodes `Vec` lengths as `u32` varints, which fit in at
-/// most 5 bytes.
-const MAX_BATCH_LENGTH_PREFIX_BYTES: usize = 5;
 
 /// Minimum bytes needed to encode the batch-length prefix.
 const MIN_BATCH_LENGTH_PREFIX_BYTES: usize = 1;
@@ -85,6 +83,8 @@ where
     pub strategy: St,
     pub account_reader: AccountReaderCell,
     pub ingress_permits: Arc<Semaphore>,
+    pub admitter: Option<Arc<Admitter>>,
+    pub authorizer: Option<Authorizer<H>>,
 }
 
 type SharedState<C, P, H, St> = Arc<AppState<C, P, H, St>>;
@@ -99,6 +99,12 @@ where
     St: Strategy + Send + Sync + 'static,
 {
     let max_request_bytes = max_request_bytes(state.max_batch_bytes);
+    let max_submission_bytes = state
+        .admitter
+        .as_ref()
+        .map_or(max_request_bytes, |admitter| {
+            admitter.max_submission_bytes(state.max_batch_bytes)
+        });
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST])
@@ -117,6 +123,22 @@ where
             get(fetch_account).with_state(state.account_reader.clone()),
         )
         .layer(DefaultBodyLimit::max(max_request_bytes))
+        .route(
+            "/submissions",
+            post(submit_tagged_batch::<C, P, H, St>)
+                .layer(DefaultBodyLimit::max(max_submission_bytes)),
+        )
+        .route(
+            "/submissions/background",
+            post(submit_tagged_background_batch::<C, P, H, St>)
+                .layer(DefaultBodyLimit::max(max_submission_bytes)),
+        )
+        .route(
+            "/enroll",
+            post(enroll::<C, P, H, St>).layer(DefaultBodyLimit::max(
+                MAX_BATCH_LENGTH_PREFIX_BYTES + local::MAX_ENROLL * local::Request::SIZE,
+            )),
+        )
         .layer(cors)
         .with_state(state)
 }
@@ -226,13 +248,19 @@ where
     // A batch that would fit the empty lane but not the bytes left in it is
     // refused before its signatures are verified. The reading may be stale, so
     // the actor still decides admission for every batch that passes.
-    let queued = state.background_bytes.load(Ordering::Relaxed);
-    if body.len() <= state.background_capacity
-        && body.len() > state.background_capacity.saturating_sub(queued)
-    {
+    if background_would_wait(&state, body.len()) {
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     }
     submit_in_lane(state, body, SubmissionLane::Background).await
+}
+
+fn background_would_wait<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    state: &AppState<C, P, H, St>,
+    transaction_bytes: usize,
+) -> bool {
+    let queued = state.background_bytes.load(Ordering::Relaxed);
+    transaction_bytes <= state.background_capacity
+        && transaction_bytes > state.background_capacity.saturating_sub(queued)
 }
 
 async fn submit_in_lane<C, P, H, St>(
@@ -250,7 +278,14 @@ where
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
+    submit_verified_in_lane(&state, batch, lane).await
+}
 
+async fn submit_verified_in_lane<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    state: &AppState<C, P, H, St>,
+    batch: VerifiedBatch<H>,
+    lane: SubmissionLane,
+) -> (StatusCode, String) {
     let Some(result_rx) =
         state
             .mailbox
@@ -268,6 +303,40 @@ where
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
+    }
+}
+
+/// Issue local credentials directly to wallets.
+async fn enroll<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    State(state): State<SharedState<C, P, H, St>>,
+    body: Bytes,
+) -> Result<Bytes, StatusCode> {
+    let admitter = state.admitter.clone().ok_or(StatusCode::NOT_FOUND)?;
+    admitter.enroll(body, &state.strategy).await
+}
+
+async fn submit_tagged_batch<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    State(state): State<SharedState<C, P, H, St>>,
+    body: Bytes,
+) -> (StatusCode, String) {
+    submit_tagged_in_lane(&state, body, SubmissionLane::Foreground).await
+}
+
+async fn submit_tagged_background_batch<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    State(state): State<SharedState<C, P, H, St>>,
+    body: Bytes,
+) -> (StatusCode, String) {
+    submit_tagged_in_lane(&state, body, SubmissionLane::Background).await
+}
+
+async fn submit_tagged_in_lane<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    state: &AppState<C, P, H, St>,
+    body: Bytes,
+    lane: SubmissionLane,
+) -> (StatusCode, String) {
+    match admit_body(state, body, lane).await {
+        Ok(batch) => submit_verified_in_lane(state, batch, lane).await,
+        Err(status) => (status, String::new()),
     }
 }
 
@@ -374,6 +443,85 @@ where
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
+async fn admit_body<C: Digest, P: PublicKey, H: Hasher, St: Strategy>(
+    state: &AppState<C, P, H, St>,
+    body: Bytes,
+    lane: SubmissionLane,
+) -> Result<VerifiedBatch<H>, StatusCode> {
+    let admitter = state.admitter.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let authorizer = state
+        .authorizer
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let count = admitter.submission_count(&body, state.max_batch_bytes)?;
+    // Partial reports can add bytes. Every batch pays at least the
+    // all-approval proof, whose size is already known before fanout.
+    let transaction_bytes = count * MAC_TRANSACTION_BYTES + MIN_RESERVATION;
+    if lane == SubmissionLane::Background && background_would_wait(state, transaction_bytes) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let permit = state
+        .ingress_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let strategy = state.strategy.clone();
+    let parent = tracing::Span::current();
+    let (admitted_tx, admitted_rx) = oneshot::channel();
+    drop(state.strategy.spawn(body.len(), move |_| {
+        let _permit = permit;
+        let job = || {
+            let batch_id = H::hash(&[body.as_ref()]).to_string();
+            let decode = info_span!(
+                parent: &parent,
+                "mempool.ingress.decode",
+                bytes = body.len().traced(),
+                txs = count.traced(),
+            )
+            .entered();
+            let cfg = (RangeCfg::new(count..=count), ((), admitter.validators()));
+            let submissions =
+                Vec::<Submission<SignedTransaction<H>>>::decode_cfg(Copying(body.as_ref()), &cfg)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+            drop(decode);
+
+            let _admit = info_span!(
+                parent: &parent,
+                "mempool.ingress.admit",
+                txs = count.traced(),
+                bytes = transaction_bytes.traced(),
+            )
+            .entered();
+            let admitted = admitter.admit_all(submissions, &strategy)?;
+            Ok::<_, StatusCode>((batch_id, admitted))
+        };
+        let _ = admitted_tx.send(job());
+    }));
+    let (batch_id, admitted) = admitted_rx
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    if let Some(receipt) = admitted.receipt
+        && !receipt.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let transactions = authorizer.authorize(admitted.transactions).await?;
+    if transactions.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let digests = transactions
+        .iter()
+        .map(|transaction| *transaction.message_digest())
+        .collect();
+    Ok(VerifiedBatch {
+        batch_id,
+        transactions,
+        digests,
+    })
+}
+
 /// Returns the latest known status for a submitted batch.
 async fn fetch_status<C, P, H, St>(
     State(state): State<SharedState<C, P, H, St>>,
@@ -450,24 +598,41 @@ impl From<Account> for AccountResponse {
 mod tests {
     use super::{
         super::{
-            TxStatus,
+            Admission, LocalAdmission, TxStatus,
             mailbox::{Message, SubmissionLane},
+            max_submission_request_bytes,
         },
-        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, Semaphore, router,
+        Admitter, AppState, AtomicUsize, Authorizer, MAC_TRANSACTION_BYTES, MAX_CONCURRENT_INGRESS,
+        MIN_RESERVATION, Semaphore, router,
     };
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode, header},
     };
-    use commonware_codec::Encode;
+    use commonware_codec::{Decode, Encode, FixedSize, RangeCfg};
     use commonware_cryptography::blake3;
     use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Metrics, Runner as _};
-    use constantinople_primitives::{Transaction, epoch::Identity};
+    use commonware_runtime::{
+        Metrics, Runner as _, Supervisor as _,
+        buffer::paged::CacheRef,
+        mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
+        tokio as runtime,
+    };
+    use commonware_utils::{NZU16, NZU64, NZUsize, Participant, test_rng};
+    use constantinople_auth::{
+        PrivateKey, Submission, Tags, VerdictsConfig, approval::MAX_BATCH, local,
+    };
+    use constantinople_primitives::{
+        AccountKey, Sealable, SignedTransaction, TRANSACTION_NAMESPACE, Transaction,
+        TransactionPublicKey, epoch::Identity,
+    };
     use core::num::NonZeroU64;
     use std::sync::Arc;
-    use tokio::sync::mpsc;
+    use tokio::{
+        sync::mpsc,
+        time::{Duration, timeout},
+    };
     use tower::ServiceExt;
 
     const HTTP_TEST_NAMESPACE: &[u8] = b"mempool-http-test";
@@ -487,6 +652,22 @@ mod tests {
         background_capacity: usize,
         background_bytes: usize,
     ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
+        configured_router(
+            max_batch_bytes,
+            background_capacity,
+            background_bytes,
+            None,
+            None,
+        )
+    }
+
+    fn configured_router(
+        max_batch_bytes: usize,
+        background_capacity: usize,
+        background_bytes: usize,
+        admission: Option<Admission>,
+        authorizer: Option<Authorizer<Blake3>>,
+    ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
         let (sender, receiver) = mpsc::channel(1);
         let state = Arc::new(AppState {
             mailbox: super::super::mailbox::Mailbox::new(sender),
@@ -497,6 +678,8 @@ mod tests {
             strategy: Sequential,
             account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
             ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
+            admitter: admission.map(Admitter::new),
+            authorizer,
         });
 
         (
@@ -520,6 +703,599 @@ mod tests {
         .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut Blake3::default())
         .unwrap();
         vec![transaction; count].encode()
+    }
+
+    const VALIDATOR: u32 = 2;
+    const VALIDATORS: u32 = 50;
+    const SUBMISSIONS: &str = "/submissions";
+    const BACKGROUND: &str = "/submissions/background";
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    type Envelope = Submission<SignedTransaction<Blake3>>;
+
+    fn validator_secret(index: u32) -> PrivateKey {
+        PrivateKey::from([100 + index as u8; 32])
+    }
+
+    fn admission() -> Admission {
+        Admission {
+            validator: Participant::new(VALIDATOR),
+            validators: VALIDATORS,
+            secret: validator_secret(VALIDATOR),
+            key_cache_size: NZUsize!(2),
+            mac_enabled: true,
+            local_mac: None,
+        }
+    }
+
+    fn mac_transaction(sender: TransactionPublicKey, nonce: u64) -> SignedTransaction<Blake3> {
+        let recipient = constantinople_primitives::fixtures::wallet(2).public_key();
+        let transaction = Transaction::mac(
+            sender,
+            AccountKey::from_public_key(&recipient),
+            NonZeroU64::new(1).unwrap(),
+            nonce,
+        );
+        SignedTransaction::new_mac(transaction.seal(&mut Blake3::default()))
+    }
+
+    fn original_submission(seed: u8, proposer: u32) -> Envelope {
+        let sender = PrivateKey::from([seed; 32]);
+        let transaction = mac_transaction(TransactionPublicKey::x25519(sender.public_key()), 0);
+        let keys = (0..VALIDATORS)
+            .map(|index| {
+                sender
+                    .with_validator(TRANSACTION_NAMESPACE, &validator_secret(index).public_key())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let digest = *transaction.message_digest();
+        Submission::new(
+            &keys,
+            Participant::new(proposer),
+            transaction,
+            digest.as_ref(),
+        )
+    }
+
+    fn local_nodes() -> Vec<Arc<local::Node>> {
+        let roster = (0..VALIDATORS)
+            .map(|i| ([i as u8; 32], validator_secret(i).public_key()))
+            .collect::<Vec<_>>();
+        let network = local::Network::new(&roster).unwrap();
+        local::NodeKeys::generate(&mut test_rng())
+            .into_iter()
+            .enumerate()
+            .map(|(i, keys)| Arc::new(local::Node::new(network, Participant::new(i as u32), keys)))
+            .collect()
+    }
+
+    fn local_submission(
+        nodes: &[Arc<local::Node>],
+        seed: u8,
+        faults: usize,
+        nonce: u64,
+        designation: u32,
+    ) -> Envelope {
+        let secret = PrivateKey::from([seed; 32]);
+        let user = secret.public_key();
+        let me = Participant::new(VALIDATOR);
+        let network = nodes[0].network();
+        let credentials = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let key = secret
+                    .with_validator(
+                        TRANSACTION_NAMESPACE,
+                        &validator_secret(i as u32).public_key(),
+                    )
+                    .unwrap();
+                let proposer = if i < faults {
+                    Participant::new(VALIDATOR + 1)
+                } else {
+                    me
+                };
+                let request = local::Request::new(network, node.me(), proposer, user, &key);
+                request
+                    .open(
+                        network,
+                        node.me(),
+                        &key,
+                        &node.issue(&request, &key).unwrap(),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let wallet = local::Wallet::new(network, me, user, credentials);
+        let transaction = mac_transaction(
+            TransactionPublicKey::local_mac(user, Participant::new(designation)),
+            nonce,
+        );
+        let message = transaction.value().encode();
+        let digest = *transaction.message_digest();
+        let key = secret
+            .with_validator(
+                TRANSACTION_NAMESPACE,
+                &validator_secret(VALIDATOR).public_key(),
+            )
+            .unwrap();
+        wallet.submit(&key, transaction, &message, digest.as_ref())
+    }
+
+    async fn local_router(
+        context: &runtime::Context,
+        nodes: &[Arc<local::Node>],
+        authorizer: Authorizer<Blake3>,
+    ) -> (axum::Router, mpsc::Receiver<TestMessage>, PendingSyncs) {
+        let pending = PendingSyncs::default();
+        pending.unblock();
+        let writer = DelayedSyncContext {
+            inner: context.child("writer"),
+            pending: pending.clone(),
+        };
+        let log = local::store::AdmissionLog::init(
+            writer.child("log"),
+            VerdictsConfig {
+                partition: "http_admission".into(),
+                items_per_blob: NZU64!(64),
+                page_cache: CacheRef::new(NZU16!(128), NZUsize!(16)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            },
+        )
+        .await
+        .unwrap();
+        let config = Admission {
+            local_mac: Some(LocalAdmission::new(
+                writer,
+                nodes[VALIDATOR as usize].clone(),
+                log,
+            )),
+            ..admission()
+        };
+        let (app, receiver) = configured_router(
+            MIN_RESERVATION + 2 * MAC_TRANSACTION_BYTES,
+            usize::MAX,
+            0,
+            Some(config),
+            Some(authorizer),
+        );
+        (app, receiver, pending)
+    }
+
+    async fn response(app: axum::Router, uri: &str, body: Body) -> axum::response::Response {
+        let request = Request::post(uri).body(body).unwrap();
+        timeout(TEST_TIMEOUT, app.oneshot(request))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn post(app: axum::Router, uri: &str, body: bytes::Bytes) -> StatusCode {
+        response(app, uri, Body::from(body)).await.status()
+    }
+
+    fn allow(
+        rows: Vec<(SignedTransaction<Blake3>, Tags)>,
+    ) -> Result<Vec<SignedTransaction<Blake3>>, StatusCode> {
+        Ok(rows
+            .into_iter()
+            .map(|(transaction, _)| transaction)
+            .collect())
+    }
+
+    async fn expect_submit(
+        receiver: &mut mpsc::Receiver<TestMessage>,
+        lane: SubmissionLane,
+        expected: &[Envelope],
+    ) {
+        let Some(Message::Submit {
+            transactions,
+            digests,
+            result,
+            lane: actual_lane,
+            ingest_result: None,
+            ..
+        }) = timeout(TEST_TIMEOUT, receiver.recv()).await.unwrap()
+        else {
+            panic!("expected a blocking submission");
+        };
+        assert_eq!(actual_lane, lane);
+        assert_eq!(transactions.len(), expected.len());
+        for ((transaction, digest), envelope) in transactions.iter().zip(digests).zip(expected) {
+            assert_eq!(transaction, &envelope.transaction);
+            assert_eq!(digest, *transaction.message_digest());
+        }
+        result
+            .unwrap()
+            .send(TxStatus::Finalized { height: 7 })
+            .unwrap();
+    }
+
+    #[test]
+    fn original_mac_routes_authorized_rows_and_refuses_invalid_envelopes() {
+        runtime::Runner::default().start(|_| async move {
+            let expected = original_submission(1, VALIDATOR);
+            let second = original_submission(2, VALIDATOR);
+            let third = original_submission(3, VALIDATOR);
+            let tagged = [expected.clone(), second, third];
+            let expected_tags = tagged.clone().map(|envelope| envelope.authenticator);
+            let authorizer = Authorizer::for_test(move |rows| {
+                assert_eq!(
+                    rows.iter().map(|(_, tag)| tag).collect::<Vec<_>>(),
+                    expected_tags.iter().collect::<Vec<_>>()
+                );
+                allow(rows)
+            });
+            let (app, mut receiver) = configured_router(
+                MIN_RESERVATION + 3 * MAC_TRANSACTION_BYTES,
+                MIN_RESERVATION + 3 * MAC_TRANSACTION_BYTES,
+                0,
+                Some(admission()),
+                Some(authorizer),
+            );
+            let wrong = original_submission(1, VALIDATOR + 1);
+            let mut renamed = wrong.clone();
+            renamed.proposer = Participant::new(VALIDATOR);
+            let mut tampered = expected.clone();
+            tampered.mac = original_submission(2, VALIDATOR).mac;
+            for invalid in [wrong, renamed, tampered] {
+                assert_eq!(
+                    post(
+                        app.clone(),
+                        SUBMISSIONS,
+                        vec![expected.clone(), invalid].encode()
+                    )
+                    .await,
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+            assert!(receiver.try_recv().is_err());
+            for (path, lane) in [
+                (SUBMISSIONS, SubmissionLane::Foreground),
+                (BACKGROUND, SubmissionLane::Background),
+            ] {
+                let request = tokio::spawn(post(app.clone(), path, tagged.to_vec().encode()));
+                expect_submit(&mut receiver, lane, &tagged).await;
+                assert_eq!(request.await.unwrap(), StatusCode::OK);
+            }
+        });
+    }
+
+    #[test]
+    fn mac_requests_bound_chunked_bytes_rows_and_background_budget() {
+        runtime::Runner::default().start(|_| async move {
+            let budget = MIN_RESERVATION + MAC_TRANSACTION_BYTES * 2;
+            let body = vec![original_submission(1, VALIDATOR); 2].encode();
+            let (too_small, mut unused) = configured_router(
+                budget - 1,
+                usize::MAX,
+                0,
+                Some(admission()),
+                Some(Authorizer::for_test(|_| panic!("proof cannot fit"))),
+            );
+            assert_eq!(
+                post(too_small, BACKGROUND, body).await,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            assert!(unused.try_recv().is_err());
+            let local_max = max_submission_request_bytes(budget, VALIDATORS, true);
+            let original_max = max_submission_request_bytes(budget, VALIDATORS, false);
+            assert!(local_max > original_max);
+            assert_eq!(
+                max_submission_request_bytes(usize::MAX, VALIDATORS, true),
+                max_submission_request_bytes(
+                    MIN_RESERVATION + MAX_BATCH * MAC_TRANSACTION_BYTES,
+                    VALIDATORS,
+                    true
+                ),
+            );
+            let (app, mut receiver) = configured_router(
+                budget,
+                budget,
+                1,
+                Some(admission()),
+                Some(Authorizer::for_test(|_| {
+                    panic!("requests must be refused before authorization");
+                })),
+            );
+            let chunks = [vec![0; original_max / 2], vec![0; original_max / 2 + 2]]
+                .map(Ok::<_, std::io::Error>);
+            assert_eq!(
+                response(
+                    app.clone(),
+                    SUBMISSIONS,
+                    Body::from_stream(futures::stream::iter(chunks))
+                )
+                .await
+                .status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            );
+            let submission = original_submission(1, VALIDATOR);
+            let body = vec![submission; 2].encode();
+            assert_eq!(
+                post(app.clone(), BACKGROUND, body).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                post(app, SUBMISSIONS, 3usize.encode()).await,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            );
+            assert!(receiver.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn local_mac_authenticates_every_envelope_before_threshold_screening() {
+        runtime::Runner::default().start(|context| async move {
+            let nodes = local_nodes();
+            let accepted = local_submission(&nodes, 7, 9, 1, VALIDATOR);
+            let denied = local_submission(&nodes, 7, 10, 2, VALIDATOR);
+            let mut tampered = denied.clone();
+            tampered.mac = accepted.mac;
+            let wrong = local_submission(&nodes, 7, 10, 3, VALIDATOR + 1);
+            let fields = accepted.authenticator.column_fields();
+            let authorizer = Authorizer::for_test(move |rows| {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].1, fields);
+                assert_eq!(rows[0].1.bits(), local::COLUMN_BITS);
+                allow(rows)
+            });
+            let (app, mut receiver, _) = local_router(&context, &nodes, authorizer).await;
+            for batch in [
+                vec![wrong],
+                vec![tampered.clone()],
+                vec![denied.clone(), tampered],
+                vec![denied.clone(), original_submission(2, VALIDATOR)],
+            ] {
+                assert_eq!(
+                    post(app.clone(), SUBMISSIONS, batch.encode()).await,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            let body = vec![accepted.clone()].encode();
+            let request = tokio::spawn(post(app.clone(), SUBMISSIONS, body.clone()));
+            expect_submit(
+                &mut receiver,
+                SubmissionLane::Foreground,
+                std::slice::from_ref(&accepted),
+            )
+            .await;
+            assert_eq!(request.await.unwrap(), StatusCode::OK);
+            assert_eq!(
+                post(app.clone(), SUBMISSIONS, vec![denied].encode()).await,
+                StatusCode::BAD_REQUEST
+            );
+            let fresh = local_submission(&nodes, 7, 0, 4, VALIDATOR);
+            assert_eq!(
+                post(app.clone(), SUBMISSIONS, vec![fresh].encode()).await,
+                StatusCode::BAD_REQUEST
+            );
+            let request = tokio::spawn(post(app, SUBMISSIONS, body));
+            expect_submit(&mut receiver, SubmissionLane::Foreground, &[accepted]).await;
+            assert_eq!(request.await.unwrap(), StatusCode::OK);
+            assert!(receiver.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn local_mac_persists_input_order_and_exact_pins_across_restart() {
+        let nodes = local_nodes();
+        let accepted = local_submission(&nodes, 7, 0, 1, VALIDATOR);
+        let denied = local_submission(&nodes, 7, 10, 2, VALIDATOR);
+        let denied_first = local_submission(&nodes, 8, 10, 1, VALIDATOR);
+        let after_denial = local_submission(&nodes, 8, 0, 2, VALIDATOR);
+        let config = runtime::Config::default();
+        let directory = config.storage_directory().clone();
+        let (nodes, accepted, after_denial) =
+            runtime::Runner::new(config).start(|context| async move {
+                let (app, mut receiver, pending) = local_router(
+                    &context,
+                    &nodes,
+                    Authorizer::for_test(|_| panic!("denied batch")),
+                )
+                .await;
+                pending.arm();
+                let gate = next_pending_sync(&pending);
+                let request = tokio::spawn(post(
+                    app.clone(),
+                    SUBMISSIONS,
+                    vec![accepted.clone(), denied].encode(),
+                ));
+                timeout(TEST_TIMEOUT, gate.blocked).await.unwrap().unwrap();
+                assert!(!request.is_finished());
+                assert!(receiver.try_recv().is_err());
+                request.abort();
+                assert!(request.await.unwrap_err().is_cancelled());
+                gate.release.send(Ok(())).unwrap();
+                assert_eq!(
+                    post(
+                        app,
+                        SUBMISSIONS,
+                        vec![denied_first, after_denial.clone()].encode()
+                    )
+                    .await,
+                    StatusCode::BAD_REQUEST,
+                );
+                (nodes, accepted, after_denial)
+            });
+        let config = runtime::Config::default().with_storage_directory(directory.clone());
+        runtime::Runner::new(config).start(|context| async move {
+            let (app, mut receiver, _) =
+                local_router(&context, &nodes, Authorizer::for_test(allow)).await;
+            let conflicting = local_submission(&nodes, 7, 1, 1, VALIDATOR);
+            assert_eq!(conflicting.transaction, accepted.transaction);
+            assert_ne!(conflicting.mac, accepted.mac);
+            for rejected in [
+                conflicting,
+                local_submission(&nodes, 7, 0, 3, VALIDATOR),
+                after_denial,
+            ] {
+                assert_eq!(
+                    post(app.clone(), SUBMISSIONS, vec![rejected].encode()).await,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            let request = tokio::spawn(post(app, SUBMISSIONS, vec![accepted.clone()].encode()));
+            expect_submit(&mut receiver, SubmissionLane::Foreground, &[accepted]).await;
+            assert_eq!(request.await.unwrap(), StatusCode::OK);
+        });
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn local_mac_egress_waits_for_sync_and_authorizer_failure_keeps_mailbox_empty() {
+        runtime::Runner::default().start(|context| async move {
+            let nodes = local_nodes();
+            let (app, mut receiver, pending) = local_router(
+                &context,
+                &nodes,
+                Authorizer::for_test(|_| Err(StatusCode::CONFLICT)),
+            )
+            .await;
+            let body = vec![local_submission(&nodes, 7, 0, 1, VALIDATOR)].encode();
+            pending.arm();
+            let gate = next_pending_sync(&pending);
+            let request = tokio::spawn(post(app, SUBMISSIONS, body));
+            timeout(TEST_TIMEOUT, gate.blocked).await.unwrap().unwrap();
+            assert!(!request.is_finished());
+            assert!(receiver.try_recv().is_err());
+            gate.release.send(Ok(())).unwrap();
+            assert_eq!(request.await.unwrap(), StatusCode::CONFLICT);
+            assert!(receiver.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn local_mac_storage_failure_prevents_authorization_and_disables_retries() {
+        runtime::Runner::default().start(|context| async move {
+            let nodes = local_nodes();
+            let (app, mut receiver, pending) = local_router(
+                &context,
+                &nodes,
+                Authorizer::for_test(|_| {
+                    panic!("authorization requires a durable admission decision");
+                }),
+            )
+            .await;
+            let body = vec![local_submission(&nodes, 7, 0, 1, VALIDATOR)].encode();
+            pending.arm();
+            let gate = next_pending_sync(&pending);
+            let request = tokio::spawn(post(app.clone(), SUBMISSIONS, body.clone()));
+            timeout(TEST_TIMEOUT, gate.blocked).await.unwrap().unwrap();
+            gate.release
+                .send(Err(commonware_runtime::Error::Closed))
+                .unwrap();
+            assert_eq!(request.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                post(app, SUBMISSIONS, body).await,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(receiver.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn signed_endpoints_require_wots_and_mac_endpoints_require_tagged_transactions() {
+        runtime::Runner::default().start(|_| async move {
+            let (app, mut receiver) = configured_router(
+                MIN_RESERVATION + 4096,
+                usize::MAX,
+                0,
+                Some(admission()),
+                Some(Authorizer::for_test(|_| {
+                    panic!("authentication must reject a bare MAC");
+                })),
+            );
+            let mac = original_submission(1, VALIDATOR);
+            // A large enough body to get past the signature path's length precheck.
+            for path in [
+                "/transactions",
+                "/transactions/ingest",
+                "/transactions/background",
+            ] {
+                assert_eq!(
+                    post(app.clone(), path, vec![mac.transaction.clone(); 8].encode()).await,
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+            assert_eq!(
+                post(app, SUBMISSIONS, signed_body(1)).await,
+                StatusCode::BAD_REQUEST
+            );
+            assert!(receiver.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn enrollment_checks_channel_and_preserves_request_order() {
+        runtime::Runner::default().start(|context| async move {
+            let nodes = local_nodes();
+            let (app, _, _) = local_router(&context, &nodes, Authorizer::for_test(allow)).await;
+            let node = &nodes[VALIDATOR as usize];
+            let requests = (1..=32u8)
+                .map(|seed| {
+                    let secret = PrivateKey::from([seed; 32]);
+                    let key = secret
+                        .with_validator(
+                            TRANSACTION_NAMESPACE,
+                            &validator_secret(VALIDATOR).public_key(),
+                        )
+                        .unwrap();
+                    let request = local::Request::new(
+                        node.network(),
+                        node.me(),
+                        node.me(),
+                        secret.public_key(),
+                        &key,
+                    );
+                    (request, key)
+                })
+                .collect::<Vec<_>>();
+            let body = requests
+                .iter()
+                .map(|(request, _)| *request)
+                .collect::<Vec<_>>()
+                .encode();
+            let mut invalid = body.to_vec();
+            *invalid.last_mut().unwrap() ^= 1;
+            for invalid in [
+                invalid.into(),
+                0usize.encode(),
+                body.slice(..body.len() - 1),
+            ] {
+                assert_eq!(
+                    post(app.clone(), "/enroll", invalid).await,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            let too_large = vec![requests[0].0; local::MAX_ENROLL + 1].encode();
+            assert_eq!(
+                post(app.clone(), "/enroll", too_large).await,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            let response = response(app, "/enroll", Body::from(body)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(
+                response.into_body(),
+                requests.len() * local::Reply::SIZE + 5,
+            )
+            .await
+            .unwrap();
+            let replies = Vec::<local::Reply>::decode_cfg(
+                body,
+                &(RangeCfg::new(requests.len()..=requests.len()), ()),
+            )
+            .unwrap();
+            for ((request, key), reply) in requests.into_iter().zip(replies) {
+                assert!(
+                    request
+                        .open(node.network(), node.me(), &key, &reply)
+                        .is_some()
+                );
+            }
+        });
     }
 
     #[test]

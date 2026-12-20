@@ -36,6 +36,8 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt},
 };
 use commonware_storage::{mmr, qmdb::current::proof::OpsRootWitness};
+use commonware_utils::{Participant, ordered::Set};
+use constantinople_auth::{approval::Committee, local::VALIDATORS};
 use constantinople_primitives::SealedBlock;
 use std::{
     future::Future,
@@ -158,8 +160,14 @@ pub type FinalizedTransactionsHookFn<C, H, P> =
 type Result<T> = core::result::Result<T, &'static str>;
 
 const INVALID_SIGNATURE: &str = "invalid signature";
+const INVALID_APPROVAL: &str = "invalid MAC approval";
 const MALFORMED_TRANSACTION: &str = "malformed transaction";
 const STATIC_INVALID_TRANSACTION: &str = "statically invalid transaction";
+
+struct MacAuthorization<P> {
+    committee: Arc<Committee>,
+    participants: Set<P>,
+}
 
 /// Core Constantinople application.
 pub struct Application<E, H, C, S, P, I, St>
@@ -178,6 +186,7 @@ where
     genesis_state_target: StateSyncTarget<H::Digest>,
     genesis_transactions_target: TransactionHistoryTarget<H::Digest>,
     proposed_transactions: Counter,
+    mac: Option<Arc<MacAuthorization<P>>>,
     /// Whether a proposal build ends after a selection round that keeps every candidate.
     skip_final_refill: bool,
     _marker: PhantomData<(E, C, S, I)>,
@@ -202,6 +211,7 @@ where
             genesis_state_target: self.genesis_state_target.clone(),
             genesis_transactions_target: self.genesis_transactions_target.clone(),
             proposed_transactions: self.proposed_transactions.clone(),
+            mac: self.mac.clone(),
             skip_final_refill: self.skip_final_refill,
             _marker: PhantomData,
         }
@@ -240,6 +250,7 @@ where
             genesis_state_target,
             genesis_transactions_target,
             proposed_transactions,
+            mac: None,
             skip_final_refill: PROPOSE_SKIP_FINAL_REFILL.load(Ordering::Relaxed),
             _marker: PhantomData,
         }
@@ -252,6 +263,26 @@ where
     ) -> Self {
         self.checkpoints = checkpoints;
         self
+    }
+
+    /// Enables verification of MAC approvals using the consensus roster's ordinal order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the roster does not contain the MAC committee's 50 participants.
+    pub fn with_mac(mut self, committee: Arc<Committee>, participants: Set<P>) -> Self {
+        assert_eq!(participants.len(), VALIDATORS, "invalid MAC roster size");
+        self.mac = Some(Arc::new(MacAuthorization {
+            committee,
+            participants,
+        }));
+        self
+    }
+
+    fn mac_proposer(&self, leader: &P) -> Option<(Arc<Committee>, Participant)> {
+        let mac = self.mac.as_ref()?;
+        let index = mac.participants.position(leader)?;
+        Some((Arc::clone(&mac.committee), Participant::from_usize(index)))
     }
 }
 

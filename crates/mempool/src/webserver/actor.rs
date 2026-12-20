@@ -5,7 +5,9 @@
 //! consensus layer via the [`Mailbox`].
 
 use super::{
-    AccountReader, ActorReceiver, Mailbox, http,
+    AccountReader, ActorReceiver, Admission, Authorizer, Mailbox,
+    admission::Admitter,
+    http,
     mailbox::{Message, SubmissionLane},
 };
 use ahash::{AHashMap, AHashSet};
@@ -778,6 +780,9 @@ where
             .transactions
             .push(LazySignedTransaction::new(transaction));
     }
+    // Selection pops this complete entry. A later per-row filter may
+    // replace a transaction with its smaller positional digest.
+    entry.total_bytes += constantinople_primitives::approval::reservation(&entry.transactions);
     entry
 }
 
@@ -844,6 +849,7 @@ where
     drop_grace_blocks: u64,
     strategy: St,
     account_reader: AccountReaderCell,
+    mac: Option<(Admission, Authorizer<H>)>,
 }
 
 impl<E, C, P, H, St> Actor<E, C, P, H, St>
@@ -885,7 +891,14 @@ where
             drop_grace_blocks: config.drop_grace_blocks,
             strategy: config.strategy,
             account_reader,
+            mac: None,
         }
+    }
+
+    /// Install both halves of MAC ingress before opening the HTTP listener.
+    pub fn with_mac(mut self, admission: Admission, authorizer: Authorizer<H>) -> Self {
+        self.mac = Some((admission, authorizer));
+        self
     }
 
     /// Spawns the actor event loop and HTTP server on the runtime.
@@ -907,11 +920,15 @@ where
             drop_grace_blocks,
             strategy,
             account_reader,
+            mac,
         } = self;
+        let (admission, authorizer) = mac.unzip();
 
         let background_capacity = max_pool_bytes - max_propose_bytes;
         let background_bytes = Arc::new(AtomicUsize::new(0));
         let app_state = Arc::new(http::AppState {
+            admitter: admission.map(Admitter::new),
+            authorizer,
             mailbox,
             namespace,
             max_batch_bytes: max_propose_bytes,

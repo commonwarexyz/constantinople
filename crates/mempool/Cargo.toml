@@ -12,6 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
+constantinople-auth.workspace = true
 # Workspace
 constantinople-primitives.workspace = true
 

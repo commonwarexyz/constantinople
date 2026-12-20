@@ -1,0 +1,61 @@
+diff --git a/crates/engine/src/application.rs b/crates/engine/src/application.rs
+index 68ec1a1..028607d 100644
+--- a/crates/engine/src/application.rs
++++ b/crates/engine/src/application.rs
+@@ -322,2 +322,42 @@ where
+     ) {
++        // Benchmark builds only. Glue has applied both database batches.
++        // Log one row per applied height, including empty blocks and pauses.
++        use std::{fs::File, io::Write as _, sync::OnceLock, time::SystemTime};
++        static APPLIED: OnceLock<File> = OnceLock::new();
++        let applied = SystemTime::now()
++            .duration_since(SystemTime::UNIX_EPOCH)
++            .unwrap()
++            .as_micros();
++        let mut log = APPLIED.get_or_init(|| {
++            File::options()
++                .append(true)
++                .create(true)
++                .open("applied.csv")
++                .unwrap()
++        });
++        let header = &block.header;
++        let hex = |bytes: &[u8]| {
++            const ALPHABET: &[u8] = b"0123456789abcdef";
++            let mut out = String::with_capacity(2 * bytes.len());
++            for &b in bytes {
++                out.push(ALPHABET[usize::from(b >> 4)] as char);
++                out.push(ALPHABET[usize::from(b & 15)] as char);
++            }
++            out
++        };
++        let row = format!(
++            "{},{},{},{},{},{},{},{},{}\n",
++            applied,
++            header.height,
++            header.context.round.epoch().get(),
++            header.context.round.view().get(),
++            header.timestamp,
++            block.body.len(),
++            commonware_codec::EncodeSize::encode_size(block),
++            hex(block.digest().as_ref()),
++            hex(header.context.leader.as_ref()),
++        );
++        log.write_all(row.as_bytes())
++            .expect("write benchmark applied log");
++
+         if let (Some(hook), Some(transactions)) = (&self.transactions_hook, captured.transactions) {
+diff --git a/crates/primitives/src/epoch.rs b/crates/primitives/src/epoch.rs
+index 15cfa3c..36993c8 100644
+--- a/crates/primitives/src/epoch.rs
++++ b/crates/primitives/src/epoch.rs
+@@ -17,3 +17,3 @@ use commonware_cryptography_blake3::Blake3;
+ use commonware_cryptography_slh_dsa::{self as slh, SlhDsaBlake3_128f};
+-pub use commonware_cryptography_wots_c::consensus::{Epoch2p10Roots4 as VoteTree, EpochConfig};
++pub use commonware_cryptography_wots_c::consensus::{Epoch2p16Roots64 as VoteTree, EpochConfig};
+ use commonware_cryptography_wots_c::{
+@@ -34,3 +34,3 @@ pub const CONSENSUS_NAMESPACE: &[u8] = b"constantinople_CONSENSUS";
+ /// Two votes per successful view leave half of the tree for retries and skipped views.
+-pub const EPOCH_LENGTH: u64 = 256;
++pub const EPOCH_LENGTH: u64 = 27_000;
+ /// Keep a full committee's votes and signer paths inside a 1 MiB proof.

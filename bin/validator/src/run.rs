@@ -4,6 +4,7 @@ use crate::{
     config::{LoadedConfig, StartupModeConfig, load_deployer_config, load_local_config},
     evidence::{Evidence, InclusionProver},
     indexer::maybe_build_indexer,
+    mac,
     state_reader::StateDbReader,
 };
 use commonware_codec::Encode;
@@ -31,7 +32,10 @@ use commonware_runtime::{
     },
 };
 use commonware_stream_wots_c::{Config as StreamConfig, WotsC};
-use commonware_utils::{NZDuration, NZU64, NZUsize, Probability, ordered::Set};
+use commonware_utils::{
+    NZDuration, NZU64, NZUsize, Probability,
+    ordered::{Quorum, Set},
+};
 use constantinople_engine::{
     CERTIFICATE_CHANNEL, Channels, Config as EngineConfig, Engine, MARSHAL_CHANNEL,
     MARSHAL_RESOLVER_CHANNEL, PROBE_CHANNEL, RESOLVER_CHANNEL, STATE_RESOLVER_CHANNEL, StartupMode,
@@ -40,7 +44,7 @@ use constantinople_engine::{
 use constantinople_mempool::webserver::{self, AccountReader, Mailbox};
 use constantinople_primitives::{
     epoch::{Identity, PrivateKey, VoteTree},
-    proposal::{MAXIMUM_MESSAGE_SIZE, max_transaction_bytes},
+    proposal::{MAXIMUM_MESSAGE_SIZE, max_mac_transaction_bytes, max_transaction_bytes},
 };
 use std::{
     future::Future,
@@ -186,8 +190,12 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
     webserver::set_propose_priority(mempool_propose_priority);
     constantinople_application::consensus::set_propose_skip_final_refill(propose_skip_final_refill);
 
-    let transaction_budget = max_transaction_bytes(max_propose_bytes)
-        .expect("configured encoded block budget must be valid");
+    let transaction_budget = if decoded.mac_committee.is_some() {
+        max_mac_transaction_bytes(max_propose_bytes)
+    } else {
+        max_transaction_bytes(max_propose_bytes)
+    }
+    .expect("configured encoded block budget must be valid");
 
     let config_dir = config_path
         .parent()
@@ -302,6 +310,8 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         let probe_handle: CriticalTask = Box::pin(async move {
             let _ = probe_handle.await;
         });
+        let mac_channel = (decoded.is_primary && decoded.mac_committee.is_some())
+            .then(|| network.register(mac::CHANNEL, quota));
         let network_handle = network.start();
 
         let relayer_view = relayer
@@ -311,6 +321,37 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             .as_ref()
             .map(|(_, view_clock)| view_clock.clone());
         let relayer_observer = relayer_view.map(|(observer, _)| observer);
+
+        let mac_service = if let Some(channel) = mac_channel {
+            let peers = decoded.schedule.participants().clone();
+            let setup = mac::Setup {
+                me: peers
+                    .index(&decoded.public_key)
+                    .expect("primary belongs to committee"),
+                peers,
+                secret: decoded.tag_secret.expect("missing MAC channel key"),
+                signer: decoded.report_secret.expect("missing report signer"),
+                local: decoded.local_mac,
+                committee: decoded
+                    .mac_committee
+                    .clone()
+                    .expect("missing MAC committee"),
+                partition: decoded.partition_prefix.clone(),
+                key_cache_size: decoded.mac_key_cache,
+                transaction_budget,
+            };
+            Some(
+                mac::open(
+                    context.child("mac"),
+                    setup,
+                    channel,
+                    ingress_strategy.clone(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
 
         let (mempool_mailbox, mempool_receiver) = Mailbox::channel(MEMPOOL_MAILBOX_SIZE);
         let account_reader: Arc<OnceLock<Arc<dyn AccountReader>>> = Arc::new(OnceLock::new());
@@ -337,9 +378,21 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 .await
                 .expect("failed to bind mempool HTTP listener");
             info!(%http_listen, "mempool webserver listening");
-            let handle = mempool_actor.start(listener);
+            let (actor, reports) = match mac_service {
+                Some((admission, authorizer, task)) => {
+                    (mempool_actor.with_mac(admission, authorizer), task)
+                }
+                None => (
+                    mempool_actor,
+                    Box::pin(std::future::pending()) as CriticalTask,
+                ),
+            };
+            let handle = actor.start(listener);
             Box::pin(async move {
-                let _ = handle.await;
+                tokio::select! {
+                    _ = handle => {},
+                    () = reports => panic!("MAC report service exited"),
+                }
             })
         } else if let Some(relayer_config) = relayer.clone() {
             let view_clock = relayer_view_clock.expect("relayer view clock exists");
@@ -348,6 +401,8 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             Box::pin(crate::relayer::serve(crate::relayer::ServerConfig {
                 listen: http_listen,
                 relayer: relayer_config,
+                macs: decoded.mac_enabled,
+                local_macs: decoded.local_mac_enabled,
                 account_reader: account_reader.clone(),
                 inclusion_prover: evidence
                     .clone()
@@ -422,6 +477,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 history_page_cache_bytes,
                 probe: Some(probe_mailbox.clone()),
                 simplex_observer: relayer_observer,
+                mac_committee: decoded.mac_committee,
                 finalized_hook,
                 finalized_transactions_hook: evidence.as_ref().map(Evidence::hook),
             },

@@ -7,8 +7,8 @@ use crate::{
     IndexerConfig, RelayerConfig, RelayerLeaderConfig, RemoteArgs, SPAMMER_BINARY_FILE,
     SPAMMER_CONFIG_FILE, SPAMMER_HOST, STORAGE_CLASS, SecondaryRole, SpammerConfig,
     VALIDATOR_BINARY_FILE, ValidatorConfig, absolute_path, ensure_output_dir_missing,
-    generate_cluster_material, generate_deployer_tag, indexer_enabled, ports::Ports,
-    secondary_roles, secondary_runtime_threads, total_secondaries, validate_generate_args,
+    generate_deployer_tag, generate_deployment_material, indexer_enabled, ports::Ports,
+    secondary_roles, secondary_runtime_threads, validate_generate_args, write_private_yaml_config,
     write_simplex_verification_material, write_yaml_config,
 };
 use clap::ValueEnum as _;
@@ -44,22 +44,27 @@ pub(super) fn generate(args: &GenerateArgs, remote: &RemoteArgs) -> Result<(), S
     ensure_output_dir_missing(&output_dir);
 
     let dashboard = absolute_path(&remote.dashboard);
-    let material = generate_cluster_material(args.validators, total_secondaries(args), args.epochs);
+    let material = generate_deployment_material(args);
     let validators = build_validators(args, remote, &output_dir, &material);
     let secondaries = build_secondaries(args, remote, &output_dir, &material);
 
     fs::create_dir_all(&output_dir).expect("failed to create output directory");
     for validator in &validators {
-        write_yaml_config(&validator.config_file, &validator.config);
+        write_private_yaml_config(&validator.config_file, &validator.config);
     }
     for secondary in &secondaries {
-        write_yaml_config(&secondary.config_file, &secondary.config);
+        write_private_yaml_config(&secondary.config_file, &secondary.config);
     }
     if let Some(config) = chain_indexer_config(args, remote) {
         write_yaml_config(&output_dir.join(CHAIN_INDEXER_CONFIG_FILE), &config);
     }
     if let Some(config) = explorer_indexer_config(args, remote, &material) {
-        write_yaml_config(&output_dir.join(EXPLORER_INDEXER_CONFIG_FILE), &config);
+        let path = output_dir.join(EXPLORER_INDEXER_CONFIG_FILE);
+        if config.api_key.is_some() {
+            write_private_yaml_config(&path, &config);
+        } else {
+            write_yaml_config(&path, &config);
+        }
     }
     if args.spammer {
         let spammer_config = remote_spammer_config(args, remote, &material);
@@ -148,6 +153,8 @@ fn build_validators(
 ) -> Vec<GeneratedValidator> {
     let mut validators = Vec::with_capacity(args.validators as usize);
     let primary_validators = material.primary_hex();
+    let primary_tag_keys = material.primary_tag_keys_hex();
+    let primary_report_keys = material.primary_report_keys_hex();
     let secondary_validators = material.secondary_hex();
 
     for index in 0..args.validators {
@@ -161,6 +168,13 @@ fn build_validators(
 
         let config = ValidatorConfig {
             private_key: hex(&material.signers[validator_index].encode()),
+            mac_enabled: args.mac_enabled(),
+            local_mac_enabled: args.local_mac_enabled(),
+            tag_private_key: material.tag_private_key_hex(validator_index),
+            primary_tag_keys: primary_tag_keys.clone(),
+            report_private_key: material.report_private_key_hex(validator_index),
+            primary_report_keys: primary_report_keys.clone(),
+            local_mac_keys: material.local_mac_keys_hex(validator_index),
             vote_schedule: material.vote_schedule.clone(),
             vote_seed: seed.expose(|seed| hex(seed)),
             startup: args.startup,
@@ -210,6 +224,8 @@ fn build_secondaries(
     let roles = secondary_roles(args);
     let mut secondaries = Vec::with_capacity(roles.len());
     let primary_validators = material.primary_hex();
+    let primary_tag_keys = material.primary_tag_keys_hex();
+    let primary_report_keys = material.primary_report_keys_hex();
     let secondary_validators = material.secondary_hex();
     for (secondary_index, role) in roles.into_iter().enumerate() {
         let index = secondary_index as u32;
@@ -219,6 +235,13 @@ fn build_secondaries(
         let (worker_threads, rayon_threads) = secondary_runtime_threads(args, role);
         let config = ValidatorConfig {
             private_key: hex(&material.secondary_signers[secondary_index].encode()),
+            mac_enabled: args.mac_enabled(),
+            local_mac_enabled: args.local_mac_enabled(),
+            tag_private_key: None,
+            primary_tag_keys: primary_tag_keys.clone(),
+            report_private_key: None,
+            primary_report_keys: primary_report_keys.clone(),
+            local_mac_keys: None,
             vote_schedule: material.vote_schedule.clone(),
             vote_seed: String::new(),
             startup: args.startup,
@@ -319,18 +342,13 @@ fn remote_spammer_config(
     remote: &RemoteArgs,
     material: &ClusterMaterial,
 ) -> SpammerConfig {
-    SpammerConfig {
-        accounts: args.spammer_accounts,
-        value: args.spammer_value,
-        seed_offset: args.spammer_seed_offset,
-        rayon_threads: args.spammer_rayon_threads,
-        http_port: remote.http_port,
-        relayer_url: admission_url(args, remote, material),
-        relayer_submitters: args.spammer_submitters.unwrap_or(args.validators as usize),
-        presigned_batches: args.spammer_presigned_batches,
-        primary_validators: material.primary_hex(),
-        accounts_jitter: args.spammer_accounts_jitter,
-    }
+    SpammerConfig::new(
+        args,
+        material,
+        remote.http_port,
+        admission_url(args, remote, material),
+        |_, identity| format!("http://{identity}:{}", remote.http_port),
+    )
 }
 
 fn admission_url(args: &GenerateArgs, remote: &RemoteArgs, material: &ClusterMaterial) -> String {
@@ -579,21 +597,30 @@ fn port_configs(args: &GenerateArgs, remote: &RemoteArgs) -> Vec<aws::PortConfig
 #[cfg(test)]
 mod tests {
     use super::{
-        build_deployer_config, build_secondaries, deployer_config_yaml, expected_binary_files,
-        explorer_indexer_config, port_configs, remote_spammer_config, validate_ports,
+        build_deployer_config, build_secondaries, build_validators, deployer_config_yaml,
+        expected_binary_files, explorer_indexer_config, port_configs, remote_spammer_config,
+        validate_ports,
     };
     use crate::{
         BandwidthWeighting, CHAIN_INDEXER_BINARY_FILE, CHAIN_INDEXER_STORAGE_CLASS,
         DEFAULT_CHAIN_INDEXER_INSTANCE_TYPE, DEFAULT_CHAIN_INDEXER_STORAGE_IOPS,
         DEFAULT_CHAIN_INDEXER_STORAGE_SIZE, EXOWARE_AVAILABILITY_ZONE_GROUP,
         EXPLORER_INDEXER_BINARY_FILE, GenerateArgs, GenerateTarget, LocalArgs, RemoteArgs,
-        SPAMMER_HOST, STORAGE_CLASS, StartupModeConfig, VALIDATOR_BINARY_FILE, ValidatorConfig,
-        default_history_page_cache_bytes, default_max_pool_bytes, default_max_propose_bytes,
-        default_publisher_rayon_threads, default_state_page_cache_bytes,
-        generate_local_cluster_material, total_secondaries, validate_generate_args,
+        SPAMMER_HOST, STORAGE_CLASS, SpammerMode, StartupModeConfig, VALIDATOR_BINARY_FILE,
+        ValidatorConfig, default_history_page_cache_bytes, default_max_pool_bytes,
+        default_max_propose_bytes, default_publisher_rayon_threads, default_state_page_cache_bytes,
+        generate_deployment_material, generate_local_cluster_material, total_secondaries,
+        validate_generate_args,
     };
-    use commonware_codec::Encode;
-    use commonware_formatting::hex;
+    use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_cryptography::Signer;
+    use commonware_formatting::{from_hex, hex};
+    use commonware_utils::Participant;
+    use constantinople_auth::{
+        PrivateKey as TagSecret,
+        approval::Secret as ReportSecret,
+        local::{Node, NodeKeys, VALIDATORS as MAC_VALIDATORS},
+    };
     use std::path::{Path, PathBuf};
 
     fn generate_args() -> GenerateArgs {
@@ -619,6 +646,9 @@ mod tests {
             mempool_propose_priority: false,
             propose_skip_final_refill: false,
             spammer: false,
+            mac: false,
+            local_mac: false,
+            spammer_mode: crate::SpammerMode::Signatures,
             spammer_accounts: 10,
             spammer_value: 1,
             spammer_seed_offset: None,
@@ -760,6 +790,13 @@ mod tests {
             config_file: PathBuf::from(format!("/tmp/validator-{index}.yaml")),
             config: ValidatorConfig {
                 private_key: "private".to_string(),
+                mac_enabled: false,
+                local_mac_enabled: false,
+                tag_private_key: None,
+                primary_tag_keys: Vec::new(),
+                report_private_key: None,
+                primary_report_keys: Vec::new(),
+                local_mac_keys: None,
                 vote_schedule: "output".to_string(),
                 vote_seed: "share".to_string(),
                 startup: StartupModeConfig::MarshalSync,
@@ -898,11 +935,93 @@ mod tests {
         assert!(relayed.seed_offset.is_none());
         let yaml = serde_yaml::to_string(&relayed).expect("spammer config should serialize");
         assert!(!yaml.contains("seed_offset"));
+        assert!(!yaml.contains("primary_tag_keys"));
+        assert!(!yaml.contains("enrollment_urls"));
         assert_eq!(relayed.rayon_threads, crate::DEFAULT_SPAMMER_RAYON_THREADS);
         assert_eq!(
             relayed.presigned_batches,
             crate::DEFAULT_SPAMMER_PRESIGNED_BATCHES
         );
+    }
+
+    #[test]
+    fn remote_mac_configs_assign_secrets_only_to_sorted_primaries() {
+        let mut args = generate_args();
+        args.validators = MAC_VALIDATORS as u32;
+        args.relayer = true;
+        args.spammer = true;
+        args.spammer_mode = SpammerMode::LocalMacs;
+        args.mac = true;
+        validate_generate_args(&args);
+        let remote = remote_args();
+        let material = generate_deployment_material(&args);
+        let validators = build_validators(&args, &remote, Path::new("/tmp"), &material);
+        let secondaries = build_secondaries(&args, &remote, Path::new("/tmp"), &material);
+        let spammer = remote_spammer_config(&args, &remote, &material);
+        let yaml = serde_yaml::to_value(&spammer).unwrap();
+        assert_eq!(yaml["mode"].as_str(), Some("local_macs"));
+        assert!(yaml.get("tag_private_key").is_none());
+        assert!(yaml.get("report_private_key").is_none());
+        assert!(yaml.get("primary_report_keys").is_none());
+        assert!(yaml.get("local_mac_keys").is_none());
+        assert!(
+            spammer
+                .primary_validators
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert_eq!(spammer.primary_tag_keys.len(), MAC_VALIDATORS);
+        assert_eq!(spammer.enrollment_urls.len(), MAC_VALIDATORS);
+
+        let (network, _) = material.mac.as_ref().unwrap().local.as_ref().unwrap();
+        let report_keys = material.primary_report_keys_hex();
+        assert_eq!(report_keys.len(), MAC_VALIDATORS);
+        for (index, validator) in validators.iter().enumerate() {
+            let config = &validator.config;
+            assert!(config.mac_enabled && config.local_mac_enabled);
+            assert_eq!(config.primary_validators, spammer.primary_validators);
+            assert_eq!(config.primary_tag_keys, spammer.primary_tag_keys);
+            assert_eq!(config.primary_report_keys, report_keys);
+            assert_eq!(validator.public_key_hex, spammer.primary_validators[index]);
+            assert_eq!(
+                spammer.enrollment_urls[index],
+                format!("http://{}:{}", validator.public_key_hex, remote.http_port),
+            );
+            let secret = from_hex(config.tag_private_key.as_deref().unwrap()).unwrap();
+            let secret = TagSecret::decode(Copying(&secret)).unwrap();
+            assert_eq!(
+                hex(&secret.public_key().encode()),
+                spammer.primary_tag_keys[index],
+            );
+            let report_secret = from_hex(config.report_private_key.as_deref().unwrap()).unwrap();
+            let report_secret = ReportSecret::decode(Copying(&report_secret)).unwrap();
+            assert_eq!(
+                hex(&report_secret.public_key().encode()),
+                report_keys[index]
+            );
+            let bundle = from_hex(config.local_mac_keys.as_deref().unwrap()).unwrap();
+            let (digest, keys) = <([u8; 32], NodeKeys)>::decode(Copying(&bundle)).unwrap();
+            assert_eq!(&digest, network.as_bytes());
+            let me = Participant::new(index as u32);
+            assert_eq!(Node::new(*network, me, keys).me(), me);
+        }
+
+        let relayer = &secondaries[0].config;
+        assert!(relayer.relayer.is_some());
+        assert!(relayer.mac_enabled && relayer.local_mac_enabled);
+        assert_eq!(relayer.primary_tag_keys, spammer.primary_tag_keys);
+        assert_eq!(relayer.primary_report_keys, report_keys);
+        let yaml = serde_yaml::to_value(relayer).unwrap();
+        assert!(yaml.get("tag_private_key").is_none());
+        assert!(yaml.get("report_private_key").is_none());
+        assert!(yaml.get("local_mac_keys").is_none());
+
+        args.spammer_mode = SpammerMode::Macs;
+        let legacy = remote_spammer_config(&args, &remote, &material);
+        let yaml = serde_yaml::to_value(&legacy).unwrap();
+        assert_eq!(yaml["mode"].as_str(), Some("macs"));
+        assert_eq!(legacy.primary_tag_keys, spammer.primary_tag_keys);
+        assert!(yaml.get("enrollment_urls").is_none());
     }
 
     #[test]

@@ -1,22 +1,25 @@
-//! Block body preparation and signature verification.
+//! Block body preparation and authentication.
 
-use super::{INVALID_SIGNATURE, Result};
+use super::{INVALID_APPROVAL, INVALID_SIGNATURE, MALFORMED_TRANSACTION, Result};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, telemetry::traces::TracedExt as _};
+use commonware_utils::Participant;
+use constantinople_auth::approval::Committee;
 use constantinople_primitives::{
-    LazySignedTransaction, preload_transaction_slice, verify_transaction_batch,
+    LazySignedTransaction, approval, preload_transaction_slice, verify_transaction_batch,
 };
 use std::{future::Future, sync::Arc};
 use tracing::info_span;
 
 pub(super) type PreparedBody<H> = Arc<Vec<LazySignedTransaction<H>>>;
 
-/// Starts signature verification, returning a future that resolves to the
+/// Starts transaction authentication, returning a future that resolves to the
 /// outcome. The strategy may run the work inline.
-pub(super) fn verify_signatures<H, St>(
+pub(super) fn verify_authentication<H, St>(
     namespace: &'static [u8],
     body: PreparedBody<H>,
+    mac: Option<(Arc<Committee>, Participant)>,
     strategy: &St,
 ) -> impl Future<Output = Result<()>> + Send + 'static
 where
@@ -28,10 +31,19 @@ where
     strategy.spawn(work_size, move |strategy| {
         span.in_scope(|| {
             let transactions = body.as_ref().as_slice();
-            (preload_transaction_slice(transactions, &strategy)
-                && verify_transaction_batch::<H, _>(namespace, transactions, &strategy))
-            .then_some(())
-            .ok_or(INVALID_SIGNATURE)
+            if !preload_transaction_slice(transactions, &strategy) {
+                return Err(MALFORMED_TRANSACTION);
+            }
+            if let Some((committee, proposer)) = mac
+                && transactions.iter().any(LazySignedTransaction::has_approval)
+            {
+                return approval::verify(namespace, transactions, &committee, proposer, &strategy)
+                    .then_some(())
+                    .ok_or(INVALID_APPROVAL);
+            }
+            verify_transaction_batch::<H, _>(namespace, transactions, &strategy)
+                .then_some(())
+                .ok_or(INVALID_SIGNATURE)
         })
     })
 }
@@ -84,7 +96,8 @@ mod tests {
 
             // A lazily decoded transaction defers parsing, so any payload of
             // a valid length gives the job a body to own.
-            let payload_size = constantinople_primitives::SignedTransaction::<Blake3>::MIN_SIZE;
+            let payload_size =
+                constantinople_primitives::SignedTransaction::<Blake3>::WOTS_MIN_SIZE;
             let mut encoded = Vec::new();
             payload_size.write(&mut encoded);
             encoded.resize(encoded.len() + payload_size, 0xff);
@@ -95,7 +108,8 @@ mod tests {
 
             // Start verification, then drop the caller's body and the future
             // while the job is still queued.
-            let future = verify_signatures(b"queued-body-test", Arc::clone(&body), &strategy);
+            let future =
+                verify_authentication(b"queued-body-test", Arc::clone(&body), None, &strategy);
 
             drop(body);
             drop(future);

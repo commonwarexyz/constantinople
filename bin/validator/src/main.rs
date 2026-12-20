@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod evidence;
 mod indexer;
+mod mac;
 mod relayer;
 mod run;
 mod state_reader;

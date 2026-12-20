@@ -1,8 +1,8 @@
 //! Propose, verify, and apply entry points.
 
 use super::{
-    Application,
-    body::{verify_signatures, wait_for_timestamp},
+    Application, INVALID_APPROVAL,
+    body::{verify_authentication, wait_for_timestamp},
     db::MerkleizedDatabases,
     execution::{
         apply_prepared_body, commitments_match, execute_body, execute_proposal, prepare_lazy,
@@ -23,7 +23,7 @@ use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::Tr
 use commonware_storage::mmr;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::{
-    Block, Header, Sealable, SealedBlock, StateSyncProof,
+    Block, Header, Sealable, SealedBlock, StateSyncProof, TransactionPublicKey, approval,
     epoch::{EPOCH_LENGTH, handoff, is_boundary},
     proposal::MAXIMUM_BLOCK_SIZE,
 };
@@ -106,6 +106,7 @@ where
             seed,
             input,
             self.skip_final_refill,
+            self.mac.is_some(),
         )
         .await?;
 
@@ -138,15 +139,47 @@ where
             ops_root: execution.block.state.ops_root(),
             witness: execution.block.state.ops_root_witness().clone(),
         };
+        let (body, body_size) = if execution.has_mac {
+            let Some((committee, proposer)) = self.mac_proposer(&header.context.leader) else {
+                warn!(
+                    height,
+                    reason = INVALID_APPROVAL,
+                    "application.propose.reject"
+                );
+                return Ok(None);
+            };
+            let namespace = self.transaction_namespace;
+            let mut body = execution.body;
+            let Some(result) = self
+                .strategy
+                .spawn(body.len(), move |strategy| {
+                    (approval::attach(Arc::make_mut(&mut body).as_mut_slice())
+                        && approval::verify(namespace, &body, &committee, proposer, &strategy))
+                    .then(|| {
+                        let size = body.encode_size();
+                        (body, size)
+                    })
+                })
+                .await
+            else {
+                warn!(
+                    height,
+                    reason = INVALID_APPROVAL,
+                    "application.propose.reject"
+                );
+                return Ok(None);
+            };
+            result
+        } else {
+            (execution.body, execution.body_size)
+        };
         let block = Block {
             header,
             state_sync,
-            body: execution.body,
+            body,
         };
 
-        // Selection summed the body's encoded size as it accepted each transaction.
-        let encoded_size =
-            block.header.encode_size() + block.state_sync.encode_size() + execution.body_size;
+        let encoded_size = block.header.encode_size() + block.state_sync.encode_size() + body_size;
         debug_assert_eq!(encoded_size, block.encode_size());
 
         // A transaction source may exceed its budget. Trimming here would
@@ -244,13 +277,13 @@ where
         let body = Arc::clone(&block.body);
         drop(block);
 
-        // Signature verification needs only the block body, so it starts
-        // before the parent fetch and can overlap it when offloaded. The
-        // child context supplies an owned CryptoRng for verification.
+        // Authentication needs the body and the proposer from the consensus-checked header.
+        // Start it before the parent fetch so offloaded verification can overlap it.
         let (state_batch, transaction_batch) = batches;
-        let signatures = verify_signatures::<H, St>(
+        let authentication = verify_authentication::<H, St>(
             self.transaction_namespace,
             Arc::clone(&body),
+            self.mac_proposer(&header.context.leader),
             &self.strategy,
         );
 
@@ -274,9 +307,8 @@ where
             return Ok(None);
         }
 
-        // Join verification with execution so offloaded signature work can
-        // overlap execution and the timestamp wait. The adaptive strategy
-        // may already have completed signature verification inline.
+        // Join authentication with execution and the timestamp wait. The adaptive
+        // strategy may already have completed authentication inline.
         let execution = execute_body(
             self.strategy.clone(),
             state_batch,
@@ -287,7 +319,7 @@ where
         let wait = wait_for_timestamp(runtime, time::block_deadline(header.timestamp));
 
         let result = futures::try_join!(
-            signatures.map_err(invalid),
+            authentication.map_err(invalid),
             execution,
             wait.map_err(invalid)
         );
@@ -304,7 +336,7 @@ where
                 .spawn(drop_work, move |_| drop_span.in_scope(|| drop(parent))),
         );
 
-        // A failed signature or execution check rejects the block.
+        // A failed authentication or execution check rejects the block.
         let execution = match result {
             Ok(((), execution, ())) => execution,
             Err(ExecutionError::Invalid(reason)) => {
@@ -336,8 +368,8 @@ where
         Ok(Some(execution.into_merkleized()))
     }
 
-    /// Replays a finalized block into batches, taking its transaction-history
-    /// floor from its header.
+    /// Replays a finalized block into batches, taking its transaction-history floor from its
+    /// header. The caller must have authenticated finality for the header digest.
     #[doc(hidden)]
     #[boxed]
     #[tracing::instrument(
@@ -373,15 +405,34 @@ where
             return Ok(None);
         }
 
-        // Decode the body and derive its transfers and digests on the strategy.
+        // Finality authenticates the header and its execution commitments. Replay checks the
+        // decoded transfers against those commitments. Signature and approval bytes are outside
+        // the header digest, so a finalized-body fetch can replace them without changing it.
         let strategy = self.strategy.clone();
         let body = Arc::clone(&block.body);
         let work_size = body.len();
         let height = block.header.height;
+        let mac = self.mac_proposer(&block.header.context.leader);
         let prepare_span = info_span!("application.apply.prepare", txs = body.len().traced());
         let Ok((body, digests)) = strategy
             .spawn(work_size, move |s| {
-                prepare_span.in_scope(|| prepare_lazy(&s, &body))
+                prepare_span.in_scope(|| {
+                    prepare_lazy(&s, &body, |tx| {
+                        if !tx.is_mac() {
+                            return true;
+                        }
+                        let local = tx.is_local_mac();
+                        mac.as_ref().is_some_and(|(committee, proposer)| {
+                            committee.supports(local)
+                                && (!local
+                                    || tx
+                                        .value()
+                                        .sender()
+                                        .and_then(TransactionPublicKey::as_local_mac)
+                                        .is_some_and(|(_, designated)| designated == *proposer))
+                        })
+                    })
+                })
             })
             .await
             .inspect_err(|&reason| error!(height, reason, "application.apply.reject"))
@@ -409,12 +460,24 @@ where
             }
             Err(error) => return Err(error),
         };
-        if batches.0.root() != block.header.state_root
-            || batches.0.ops_root() != block.state_sync.ops_root
-        {
+        if batches.0.root() != block.header.state_root {
             error!(
                 height,
                 reason = "state_root_mismatch",
+                "application.apply.reject"
+            );
+            return Ok(None);
+        }
+        // The sync targets bind both database roots and ranges, including the ordered
+        // transaction-history entries. Identical balances and nonces can result from a different
+        // sequence of payments, so checking the state root alone would accept a changed body.
+        let targets = Self::sync_targets(block);
+        if !<<Self as CApplication<E>>::Databases as DatabaseSet<E>>::matches_sync_targets(
+            &batches, &targets,
+        ) {
+            error!(
+                height,
+                reason = "execution_commitment_mismatch",
                 "application.apply.reject"
             );
             return Ok(None);

@@ -15,8 +15,9 @@ use derive_more::{Debug, Display};
 pub const DEFAULT_ACCOUNT_BALANCE: u64 = 100;
 
 const ACCOUNT_KEY_SIZE: usize = 32;
+const MAC_MARKER: [u8; 16] = *b"MAC nonce state\0";
 
-/// The initial wallet commitment stays the payment address across rotations.
+/// An account's permanent address. For WOTS+C it remains fixed across wallet resets.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, FixedArray)]
 #[fixed_array(infallible)]
 pub struct AccountKey {
@@ -111,7 +112,7 @@ pub struct SlotHead {
     pub public_key: [u8; 16],
 }
 
-/// Independent slots allow transfers to land out of order.
+/// Replay state for an account. WOTS+C slots advance independently.
 ///
 /// ```text
 /// slot 0    A0 --pay--> A1 --pay--> A2
@@ -149,14 +150,21 @@ impl SigningState {
         }
     }
 
-    /// Apply a signature-checked key change. Only the first payment initializes its siblings.
+    /// Apply a key change or nonce after authenticating the transaction.
+    /// Only the first WOTS+C payment initializes its siblings.
     ///
     /// ```text
     /// pay 3, pay 0   -> [P8, P1, P2, P11, P4, P5, P6, P7]
     /// pay 0, pay 3   -> [P8, P1, P2, P11, P4, P5, P6, P7]
     /// ```
     pub fn apply(&mut self, key: &KeyUse) -> bool {
-        if !key.valid() || key.generation != self.generation {
+        if !key.valid() {
+            return false;
+        }
+        if let Update::Mac(nonce) = key.update {
+            return self.consume_nonce(nonce);
+        }
+        if key.generation != self.generation || self.is_mac() {
             return false;
         }
 
@@ -194,8 +202,75 @@ impl SigningState {
                     public_key: *next,
                 };
             }
+            Update::Mac(_) => unreachable!("MAC update handled above"),
         }
         true
+    }
+
+    // This is a reserved encoding for MAC state in the 200-byte signing area.
+    // Generation and all slot heads are zero, recovery is MAC_MARKER, and label
+    // holds the nonce base then bitmap in big-endian order. A generation-zero
+    // wallet is wholly uninitialized until its first payment advances a slot.
+    // Recovery always installs a positive generation, even on first use.
+    fn is_mac(&self) -> bool {
+        self.generation == 0 && self.recovery == MAC_MARKER && self.slots == Self::INITIAL.slots
+    }
+
+    fn consume_nonce(&mut self, nonce: u64) -> bool {
+        let state = if self.is_mac() {
+            let (base, bitmap) = self.label.split_at(8);
+            MacNonce {
+                base: u64::from_be_bytes(base.try_into().expect("fixed-width base")),
+                bitmap: u64::from_be_bytes(bitmap.try_into().expect("fixed-width bitmap")),
+            }
+        } else if *self == Self::INITIAL {
+            MacNonce::default()
+        } else {
+            return false;
+        };
+        let Some(next) = state.consume(nonce) else {
+            return false;
+        };
+
+        self.recovery = MAC_MARKER;
+        self.label[..8].copy_from_slice(&next.base.to_be_bytes());
+        self.label[8..].copy_from_slice(&next.bitmap.to_be_bytes());
+        true
+    }
+}
+
+/// Bit 0 records `base + 1` and bit 63 records `base + 64`.
+#[derive(Default)]
+struct MacNonce {
+    base: u64,
+    bitmap: u64,
+}
+
+impl MacNonce {
+    fn consume(self, nonce: u64) -> Option<Self> {
+        let next_nonce = nonce.checked_add(1)?;
+        let delta = nonce.checked_sub(self.base)?;
+        let capacity = u64::BITS as u64;
+
+        if delta > capacity {
+            return Some(Self {
+                base: next_nonce,
+                bitmap: 0,
+            });
+        }
+        if delta == 0 {
+            let advance = self.bitmap.trailing_ones() + 1;
+            return Some(Self {
+                base: self.base.checked_add(u64::from(advance))?,
+                bitmap: self.bitmap.checked_shr(advance).unwrap_or(0),
+            });
+        }
+
+        let bit = 1 << (delta - 1);
+        (self.bitmap & bit == 0).then_some(Self {
+            base: self.base,
+            bitmap: self.bitmap | bit,
+        })
     }
 }
 
@@ -244,7 +319,7 @@ pub struct Account {
     /// Number of accepted transactions involving this account in either role.
     /// A transaction sent to the same account counts once.
     pub tx_count: u64,
-    /// Next WOTS+C commitment for each independent slot.
+    /// Next WOTS+C slot commitments or consumed MAC nonces.
     pub signing: SigningState,
 }
 
@@ -288,7 +363,11 @@ impl Read for Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{Copying, DecodeExt, FixedSize};
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
+    use commonware_cryptography::Hasher;
+    use commonware_cryptography_blake3::Blake3;
+    use commonware_utils::Participant;
+    use core::num::NonZeroU64;
 
     #[test]
     fn account_key_order_uses_the_first_differing_byte() {
@@ -325,6 +404,101 @@ mod tests {
         assert_eq!(key.as_ref(), public_key.root().as_ref());
         assert_eq!(AccountKey::from_public_key_bytes(&public_key), Some(key));
         assert_eq!(AccountKey::from_public_key_bytes(&public_key[1..]), None);
+    }
+
+    #[test]
+    fn mac_addresses_bind_the_mode_and_designation() {
+        let channel = [3; 32].into();
+        let senders = [
+            TransactionPublicKey::x25519(channel),
+            TransactionPublicKey::local_mac(channel, Participant::new(0)),
+            TransactionPublicKey::local_mac(channel, Participant::new(49)),
+        ];
+        let addresses = senders.each_ref().map(AccountKey::from_public_key);
+        assert_ne!(addresses[0], addresses[1]);
+        assert_ne!(addresses[1], addresses[2]);
+        assert_ne!(addresses[0], addresses[2]);
+        for (sender, address) in senders.iter().zip(addresses) {
+            assert_eq!(
+                address.as_ref(),
+                Blake3::hash(&[b"constantinople/mac/address/v1", sender.as_ref()]).as_ref()
+            );
+            assert_ne!(address.as_ref(), &sender[1..]);
+            assert_eq!(AccountKey::from_public_key_bytes(sender), Some(address));
+        }
+    }
+
+    #[test]
+    fn mac_nonce_window_and_codec_roundtrip() {
+        let mut account = Account::default();
+        let apply = |account: &mut Account, nonce| account.signing.apply(&KeyUse::mac(nonce));
+        assert!(!apply(&mut account, u64::MAX));
+        assert_eq!(account, Account::default());
+
+        assert!(apply(&mut account, 2));
+        let bytes = account.encode();
+        assert_eq!(bytes.len(), 216);
+        account = Account::decode(bytes).unwrap();
+        assert!(!apply(&mut account, 2));
+        assert!(apply(&mut account, 0));
+        assert!(!apply(&mut account, 0));
+        assert!(apply(&mut account, 1));
+        assert!(!apply(&mut account, 2));
+        assert!(apply(&mut account, 3));
+        assert!(apply(&mut account, 68));
+        assert!(!apply(&mut account, 68));
+        assert!(apply(&mut account, 69));
+        assert!(!apply(&mut account, 67));
+        assert!(apply(&mut account, 70));
+        assert!(apply(&mut account, u64::MAX - 1));
+        let exhausted = account;
+        assert!(!apply(&mut account, u64::MAX - 1));
+        assert!(!apply(&mut account, u64::MAX));
+        assert_eq!(account, exhausted);
+        assert_eq!(account.tx_count, 0);
+        assert_eq!(account.balance, DEFAULT_ACCOUNT_BALANCE);
+
+        let mut account = Account::default();
+        for nonce in (1..=64).rev() {
+            assert!(apply(&mut account, nonce));
+        }
+        assert!(apply(&mut account, 0));
+        assert!(!apply(&mut account, 64));
+        assert!(apply(&mut account, 65));
+    }
+
+    #[test]
+    fn signing_state_rejects_cross_scheme_updates() {
+        let wallet = crate::Wallet::new([17; 32]);
+        let payment = wallet
+            .sign_reserved(0, AccountKey::from([9; 32]), NonZeroU64::MIN)
+            .unwrap();
+        let successor = wallet
+            .sign_reserved(
+                SLOT_COUNT as u64,
+                AccountKey::from([9; 32]),
+                NonZeroU64::MIN,
+            )
+            .unwrap();
+        let reset = wallet.reset().unwrap();
+        let mac = KeyUse::mac(0);
+        for first in [&payment.value().key, &reset.value().key] {
+            let mut state = SigningState::INITIAL;
+            assert!(state.apply(first));
+            let before = state;
+            assert!(!state.apply(&mac));
+            assert_eq!(state, before);
+        }
+
+        let mut state = SigningState::INITIAL;
+        assert!(!state.apply(&successor.value().key));
+        assert!(state.apply(&mac));
+        let before = state;
+        assert!(!state.apply(&payment.value().key));
+        assert!(!state.apply(&successor.value().key));
+        assert!(!state.apply(&reset.value().key));
+        assert_eq!(state, before);
+        assert!(state.apply(&KeyUse::mac(1)));
     }
 
     #[test]

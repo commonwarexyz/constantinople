@@ -535,8 +535,10 @@ fn verify_signed_transaction_digest<H>(bytes: &[u8], digest: &H::Digest) -> Resu
 where
     H: Hasher,
 {
-    // Every operation ends in the same fixed-width signature. Only the message is hashed.
-    if !(SignedTransaction::<H>::MIN_SIZE..=SignedTransaction::<H>::MAX_SIZE).contains(&bytes.len())
+    // The indexer supports WOTS+C deployments. Its rows always end in a
+    // fixed-width signature, which is excluded from the transaction digest.
+    if !(SignedTransaction::<H>::WOTS_MIN_SIZE..=SignedTransaction::<H>::MAX_SIZE)
+        .contains(&bytes.len())
     {
         return Err(ReadError::SqlRow(format!(
             "invalid tx_meta.body length {}",
@@ -667,12 +669,18 @@ mod tests {
 
     #[test]
     fn rejects_signed_transaction_bytes_without_full_body() {
-        let bytes = vec![0u8; SignedTransaction::<Blake3>::MIN_SIZE - 1];
-        let digest = digest_transaction_body(&bytes);
-
-        let error = verify_signed_transaction_digest::<Blake3>(&bytes, &digest)
-            .expect_err("truncated body should be rejected");
-        assert!(matches!(error, ReadError::SqlRow(message) if message.contains("length")));
+        for len in [
+            0,
+            SignedTransaction::<Blake3>::MIN_SIZE,
+            TransactionSignature::SIZE - 1,
+            SignedTransaction::<Blake3>::WOTS_MIN_SIZE - 1,
+        ] {
+            let bytes = vec![0u8; len];
+            let error =
+                verify_signed_transaction_digest::<Blake3>(&bytes, &Blake3::hash(&[&bytes]))
+                    .expect_err("truncated body should be rejected");
+            assert!(matches!(error, ReadError::SqlRow(message) if message.contains("length")));
+        }
     }
 
     fn digest_transaction_body(bytes: &[u8]) -> blake3::Digest {

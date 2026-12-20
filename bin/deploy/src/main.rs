@@ -11,6 +11,11 @@ use commonware_cryptography::Signer;
 use commonware_formatting::{from_hex, hex};
 use commonware_math::algebra::Random;
 use commonware_utils::{NZU32, NZUsize, TryCollect};
+use constantinople_auth::{
+    PrivateKey as TagSecret,
+    approval::Secret as ReportSecret,
+    local::{Network, NodeKeys, VALIDATORS as MAC_VALIDATORS},
+};
 use constantinople_primitives::{
     epoch::{self, Identity, MAX_PARTICIPANTS, PrivateKey, Roster, Schedule, VoteSeed},
     proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes},
@@ -178,6 +183,15 @@ pub(crate) struct GenerateArgs {
     /// Include a spammer instance in the deployment.
     #[arg(long, default_value_t = false)]
     spammer: bool,
+    /// Enable legacy MAC transactions on a 50-primary deployment.
+    #[arg(long)]
+    mac: bool,
+    /// Enable local MAC transactions on a 50-primary deployment.
+    #[arg(long)]
+    local_mac: bool,
+    /// Transaction authentication used by the spammer.
+    #[arg(long, value_enum, default_value_t = SpammerMode::Signatures)]
+    spammer_mode: SpammerMode,
     /// Number of spam accounts per relayer submitter.
     #[arg(long, default_value_t = 10)]
     spammer_accounts: u32,
@@ -207,6 +221,16 @@ pub(crate) struct GenerateArgs {
     /// Deployment target (local or remote).
     #[command(subcommand)]
     target: GenerateTarget,
+}
+
+impl GenerateArgs {
+    const fn mac_enabled(&self) -> bool {
+        self.mac || matches!(self.spammer_mode, SpammerMode::Macs)
+    }
+
+    const fn local_mac_enabled(&self) -> bool {
+        self.local_mac || matches!(self.spammer_mode, SpammerMode::LocalMacs)
+    }
 }
 
 #[derive(Subcommand)]
@@ -346,14 +370,27 @@ pub(crate) struct RemoteArgs {
     bandwidth_weighting: BandwidthWeighting,
 }
 
+/// Authentication used by the spammer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SpammerMode {
+    #[default]
+    Signatures,
+    Macs,
+    LocalMacs,
+}
+
 /// Spammer configuration, written as YAML by deploy and read by the spammer binary.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SpammerConfig {
+    /// Transaction authentication mode.
+    #[serde(default)]
+    pub mode: SpammerMode,
     /// Number of spam accounts per submitter.
     pub accounts: u32,
     /// Transfer value per spam transaction.
     pub value: u64,
-    /// Explicit seed offset for reproducible spam account keys.
+    /// Explicit seed offset for reproducible batch jitter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_offset: Option<u64>,
     /// Number of rayon threads used for parallel signing.
@@ -376,11 +413,58 @@ pub(crate) struct SpammerConfig {
     /// lets the spammer target only primaries.
     #[serde(default)]
     pub primary_validators: Vec<String>,
+    /// Hex-encoded X25519 public keys in the same order as `primary_validators`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_tag_keys: Vec<String>,
+    /// Enrollment origins in primary order, for local MAC mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enrollment_urls: Vec<String>,
     /// Fractional account-count jitter per submitted batch.
     ///
     /// `0.2` submits `accounts + rand(0..=floor(accounts * 0.2))` txs per batch.
     #[serde(default)]
     pub accounts_jitter: f64,
+}
+
+impl SpammerConfig {
+    fn new(
+        args: &GenerateArgs,
+        material: &ClusterMaterial,
+        http_port: u16,
+        relayer_url: String,
+        mut enrollment_origin: impl FnMut(usize, &str) -> String,
+    ) -> Self {
+        let primary_validators = material.primary_hex();
+        let enrollment_urls = if args.spammer_mode == SpammerMode::LocalMacs {
+            primary_validators
+                .iter()
+                .enumerate()
+                .map(|(index, identity)| enrollment_origin(index, identity))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let primary_tag_keys = if args.spammer_mode == SpammerMode::Signatures {
+            Vec::new()
+        } else {
+            material.primary_tag_keys_hex()
+        };
+        Self {
+            mode: args.spammer_mode,
+            accounts: args.spammer_accounts,
+            value: args.spammer_value,
+            seed_offset: args.spammer_seed_offset,
+            rayon_threads: args.spammer_rayon_threads,
+            http_port,
+            relayer_url,
+            relayer_submitters: args.spammer_submitters.unwrap_or(args.validators as usize),
+            presigned_batches: args.spammer_presigned_batches,
+            primary_validators,
+            primary_tag_keys,
+            enrollment_urls,
+            accounts_jitter: args.spammer_accounts_jitter,
+        }
+    }
 }
 
 /// Relayer configuration written into the relayer secondary's YAML.
@@ -456,6 +540,27 @@ fn parse_sampling_rate(value: &str) -> Result<f64, String> {
 pub(crate) struct ValidatorConfig {
     /// Hex-encoded SLH-DSA private key.
     private_key: String,
+    /// Whether legacy MAC transactions are enabled throughout the deployment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mac_enabled: bool,
+    /// Whether local MAC transactions are enabled throughout the deployment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_mac_enabled: bool,
+    /// Hex-encoded X25519 secret, present only on MAC-enabled primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag_private_key: Option<String>,
+    /// Hex-encoded X25519 public keys in the same order as `primary_validators`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    primary_tag_keys: Vec<String>,
+    /// Hex-encoded FN-DSA report signing seed, present only on MAC-enabled primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_private_key: Option<String>,
+    /// Hex-encoded FN-DSA report verification keys in primary order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    primary_report_keys: Vec<String>,
+    /// Hex-encoded roster digest and private node setup, present on local MAC primaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_mac_keys: Option<String>,
     /// Hex-encoded public roots for every voting epoch.
     vote_schedule: String,
     /// Hex-encoded private voting seed. Empty on non-voting nodes.
@@ -615,6 +720,13 @@ pub(crate) struct ClusterMaterial {
     checkpoint: String,
     /// Hex-encoded genesis leader public key.
     pub genesis_leader: String,
+    mac: Option<MacMaterial>,
+}
+
+struct MacMaterial {
+    tag_secrets: Vec<TagSecret>,
+    report_secrets: Vec<ReportSecret>,
+    local: Option<(Network, Vec<NodeKeys>)>,
 }
 
 impl ClusterMaterial {
@@ -634,6 +746,43 @@ impl ClusterMaterial {
 
     pub fn simplex_verification_material_hex(&self) -> String {
         self.checkpoint.clone()
+    }
+
+    fn primary_tag_keys_hex(&self) -> Vec<String> {
+        self.mac.as_ref().map_or_else(Vec::new, |mac| {
+            mac.tag_secrets
+                .iter()
+                .map(|secret| hex(&secret.public_key().encode()))
+                .collect()
+        })
+    }
+
+    fn tag_private_key_hex(&self, index: usize) -> Option<String> {
+        self.mac
+            .as_ref()
+            .map(|mac| hex(&mac.tag_secrets[index].encode()))
+    }
+
+    fn primary_report_keys_hex(&self) -> Vec<String> {
+        self.mac.as_ref().map_or_else(Vec::new, |mac| {
+            mac.report_secrets
+                .iter()
+                .map(|secret| hex(&secret.public_key().encode()))
+                .collect()
+        })
+    }
+
+    fn report_private_key_hex(&self, index: usize) -> Option<String> {
+        self.mac
+            .as_ref()
+            .map(|mac| hex(&mac.report_secrets[index].encode()))
+    }
+
+    fn local_mac_keys_hex(&self, index: usize) -> Option<String> {
+        let (network, keys) = self.mac.as_ref()?.local.as_ref()?;
+        let mut bytes = network.as_bytes().to_vec();
+        commonware_codec::Write::write(&keys[index], &mut bytes);
+        Some(hex(&bytes))
     }
 }
 
@@ -754,6 +903,15 @@ pub(crate) fn validate_generate_args(args: &GenerateArgs) {
         !args.spammer || args.relayer,
         "--spammer requires --relayer"
     );
+    assert!(
+        !(args.mac_enabled() || args.local_mac_enabled())
+            || args.validators as usize == MAC_VALIDATORS,
+        "MAC transactions require exactly {MAC_VALIDATORS} primary validators",
+    );
+    assert!(
+        !(args.indexer && (args.mac_enabled() || args.local_mac_enabled())),
+        "the indexer requires WOTS+C transaction signatures and does not support MAC batches",
+    );
     assert!(args.validators >= 4, "--validators must be at least 4");
     assert!(
         args.validators <= MAX_PARTICIPANTS,
@@ -775,11 +933,45 @@ pub(crate) fn validate_generate_args(args: &GenerateArgs) {
     );
 }
 
-pub(crate) fn generate_cluster_material(
-    validators: u32,
-    secondaries: u32,
-    epochs: u16,
-) -> ClusterMaterial {
+fn generate_deployment_material(args: &GenerateArgs) -> ClusterMaterial {
+    let mut material =
+        generate_cluster_material(args.validators, total_secondaries(args), args.epochs);
+    if args.mac_enabled() || args.local_mac_enabled() {
+        let mut rng = commonware_utils::sys_rng();
+        let tag_secrets = (0..args.validators)
+            .map(|_| TagSecret::random(&mut rng))
+            .collect::<Vec<_>>();
+        let report_secrets = (0..args.validators)
+            .map(|_| ReportSecret::random(&mut rng))
+            .collect();
+        let local = args.local_mac_enabled().then(|| {
+            let roster = material
+                .public_keys
+                .iter()
+                .zip(&tag_secrets)
+                .map(|(identity, secret)| {
+                    (
+                        identity
+                            .as_ref()
+                            .try_into()
+                            .expect("32-byte validator identity"),
+                        secret.public_key(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let network = Network::new(&roster).expect("invalid local MAC roster");
+            (network, NodeKeys::generate(&mut rng))
+        });
+        material.mac = Some(MacMaterial {
+            tag_secrets,
+            report_secrets,
+            local,
+        });
+    }
+    material
+}
+
+fn generate_cluster_material(validators: u32, secondaries: u32, epochs: u16) -> ClusterMaterial {
     // Every deployment has fresh peer and voting keys, including local demos.
     let mut rng = commonware_utils::sys_rng();
     let mut identities = |count| {
@@ -826,6 +1018,7 @@ pub(crate) fn generate_cluster_material(
         vote_seeds,
         checkpoint,
         genesis_leader,
+        mac: None,
     }
 }
 
@@ -837,6 +1030,24 @@ fn generate_local_cluster_material(validators: u32, secondaries: u32) -> Cluster
 pub(crate) fn write_yaml_config<T: Serialize>(path: &Path, config: &T) {
     let raw = serde_yaml::to_string(config).expect("failed to serialize config");
     fs::write(path, raw).expect("failed to write config");
+}
+
+fn write_private_yaml_config<T: Serialize>(path: &Path, config: &T) {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path).expect("failed to create private config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .expect("failed to set private config permissions");
+    }
+    serde_yaml::to_writer(file, config).expect("failed to write private config");
 }
 
 pub(crate) fn write_simplex_verification_material(output_dir: &Path, material: &ClusterMaterial) {
@@ -1160,7 +1371,12 @@ mod tests {
         let store_url = "HTTPS://Store.Example.COM:443/a/../base/%2f/";
         let mut args = remote_cli_args();
         args.insert(2, "--indexer");
-        args.extend(["--store-url", store_url]);
+        args.extend([
+            "--store-url",
+            store_url,
+            "--adapter-store-api-key",
+            "reader-key",
+        ]);
         let cli = parse_cli(args).expect("external Store should parse");
         let Command::Generate(mut generate) = cli.command else {
             panic!("expected generate command");
@@ -1180,11 +1396,14 @@ mod tests {
 
         remote::generate(&generate, remote).expect("generate remote deployment");
 
-        let yaml = fs::read_to_string(generate.output_dir.join(EXPLORER_INDEXER_CONFIG_FILE))
-            .expect("read generated explorer config");
+        let explorer_path = generate.output_dir.join(EXPLORER_INDEXER_CONFIG_FILE);
+        let yaml = fs::read_to_string(&explorer_path).expect("read generated explorer config");
         let config: ExplorerIndexerConfig =
             serde_yaml::from_str(&yaml).expect("decode explorer config");
         assert_eq!(config.store_url, store_url);
+        assert_eq!(config.api_key.as_deref(), Some("reader-key"));
+        #[cfg(unix)]
+        assert_private_file(&explorer_path);
 
         let yaml = fs::read_to_string(generate.output_dir.join(DEPLOYER_CONFIG_FILE))
             .expect("read generated deployment config");
@@ -1195,8 +1414,10 @@ mod tests {
             .iter()
             .filter(|instance| instance.binary == VALIDATOR_BINARY_FILE)
             .filter_map(|instance| {
-                let yaml = fs::read_to_string(generate.output_dir.join(&instance.config))
-                    .expect("read generated validator config");
+                let path = generate.output_dir.join(&instance.config);
+                #[cfg(unix)]
+                assert_private_file(&path);
+                let yaml = fs::read_to_string(path).expect("read generated validator config");
                 let config: ValidatorConfig =
                     serde_yaml::from_str(&yaml).expect("decode validator config");
                 config.indexer
@@ -1206,6 +1427,13 @@ mod tests {
         assert_eq!(indexers[0].store_url, store_url);
 
         fs::remove_dir_all(root).expect("remove generated deployment");
+    }
+
+    #[cfg(unix)]
+    fn assert_private_file(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -1528,6 +1756,28 @@ mod tests {
         assert_eq!(generate.leader_optimistic_views, 16);
         assert!(!generate.mempool_propose_priority);
         assert!(!generate.propose_skip_final_refill);
+    }
+
+    #[test]
+    fn either_mac_mode_requires_fifty_primaries() {
+        for (flags, mac, local_mac) in [
+            (&["--mac"][..], true, false),
+            (&["--local-mac"][..], false, true),
+            (&["--spammer-mode", "macs"][..], true, false),
+            (&["--spammer-mode", "local-macs"][..], false, true),
+        ] {
+            let mut args = local_generate_args(flags).expect("MAC options should parse");
+            assert_eq!(args.mac_enabled(), mac);
+            assert_eq!(args.local_mac_enabled(), local_mac);
+            for count in [49, 51] {
+                args.validators = count;
+                assert!(std::panic::catch_unwind(|| super::validate_generate_args(&args)).is_err());
+            }
+            args.validators = 50;
+            super::validate_generate_args(&args);
+            args.indexer = true;
+            assert!(std::panic::catch_unwind(|| super::validate_generate_args(&args)).is_err());
+        }
     }
 
     #[test]

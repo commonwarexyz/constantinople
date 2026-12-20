@@ -1,0 +1,490 @@
+//! Public authorization for homogeneous batches of short or local MAC transactions.
+
+use crate::{
+    MAX_ENTRIES, Report,
+    local::{Network, QUORUM, VALIDATORS},
+    mixed_status,
+};
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
+use commonware_cryptography::{Signer as _, Verifier as _};
+use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey, PublicKey, Signature};
+use commonware_parallel::Strategy;
+use commonware_utils::Participant;
+use std::sync::Arc;
+
+const BATCH_DOMAIN: &str = "constantinople mac approval batch v1";
+const VOTE_DOMAIN: &[u8] = b"constantinople mac approval vote v1";
+
+/// Maximum number of original entries an approval certificate can cover.
+pub const MAX_BATCH: usize = 16_384;
+
+/// Report signing key, independently generated for each committee member.
+pub type Secret = PrivateKey<FnDsa512>;
+/// Report verification key.
+pub type Public = PublicKey<FnDsa512>;
+/// A transaction digest or an approval subject digest.
+pub type Id = [u8; 32];
+
+/// Fixed report-verification roster and enabled MAC modes for one deployment.
+#[derive(Clone, Debug)]
+pub struct Committee {
+    network: Network,
+    keys: Arc<[Public]>,
+    macs: bool,
+    local_macs: bool,
+}
+
+impl Committee {
+    /// Requires one distinct report-verification key per consensus ordinal, in order.
+    pub fn new(network: Network, keys: Vec<Public>, macs: bool, local_macs: bool) -> Option<Self> {
+        if keys.len() != VALIDATORS
+            || keys
+                .iter()
+                .enumerate()
+                .any(|(index, key)| keys[..index].contains(key))
+        {
+            return None;
+        }
+        Some(Self {
+            network,
+            keys: keys.into(),
+            macs,
+            local_macs,
+        })
+    }
+
+    /// Network committed to by every batch subject.
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Whether the deployment accepts this MAC mode.
+    pub const fn supports(&self, local: bool) -> bool {
+        if local { self.local_macs } else { self.macs }
+    }
+}
+
+/// Commits to the network, proposer, MAC mode, and ordered original transaction digests.
+pub fn subject(network: Network, proposer: Participant, local: bool, digests: &[Id]) -> Id {
+    let mut hash = blake3::Hasher::new_derive_key(BATCH_DOMAIN);
+    hash.update(network.as_bytes())
+        .update(&proposer.get().to_be_bytes())
+        .update(&[u8::from(local)])
+        .update(&(digests.len() as u64).to_be_bytes())
+        .update(digests.as_flattened());
+    *hash.finalize().as_bytes()
+}
+
+/// A validator's independently signed report on one batch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Vote {
+    /// Consensus ordinal of the report signer.
+    pub signer: Participant,
+    /// Report over the original transaction order.
+    pub report: Report,
+    signature: Signature<FnDsa512>,
+}
+
+impl Vote {
+    /// Maximum encoded size produced by the report constructors for a supported batch.
+    /// A transport with a smaller certificate budget can cap incoming votes at this size.
+    pub const MAX_BATCH_ENCODED_SIZE: usize = {
+        // A scored report has a varint header and five bits per entry. A Boolean
+        // report uses the shorter of its list and bitmap encodings.
+        let header = ((2 * (MAX_ENTRIES + 1) + MAX_BATCH).ilog2() as usize + 1).div_ceil(7);
+        let report = header + (5 * MAX_BATCH).div_ceil(8);
+        1 + report + Signature::<FnDsa512>::SIZE
+    };
+
+    /// Signs a report for a batch subject under the given signer ordinal.
+    pub fn sign(secret: &Secret, signer: Participant, subject: &Id, report: Report) -> Self {
+        let signature = secret.sign(VOTE_DOMAIN, &vote_message(signer, subject, &report));
+        Self {
+            signer,
+            report,
+            signature,
+        }
+    }
+
+    /// Verifies this report under the key at its signer ordinal.
+    pub fn verify(&self, committee: &Committee, subject: &Id) -> bool {
+        committee
+            .keys
+            .get(usize::from(self.signer))
+            .is_some_and(|key| {
+                key.verify(
+                    VOTE_DOMAIN,
+                    &vote_message(self.signer, subject, &self.report),
+                    &self.signature,
+                )
+            })
+    }
+}
+
+fn vote_message(signer: Participant, subject: &Id, report: &Report) -> Vec<u8> {
+    let mut message =
+        Vec::with_capacity(subject.len() + signer.encode_size() + report.encode_size());
+    subject.write(&mut message);
+    signer.write(&mut message);
+    report.write(&mut message);
+    message
+}
+
+impl Write for Vote {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.signer.write(buf);
+        self.report.write(buf);
+        self.signature.write(buf);
+    }
+}
+
+impl EncodeSize for Vote {
+    fn encode_size(&self) -> usize {
+        self.signer.encode_size() + self.report.encode_size() + self.signature.encode_size()
+    }
+}
+
+impl Read for Vote {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let signer = Participant::read(buf)?;
+        if usize::from(signer) >= VALIDATORS {
+            return Err(Error::Invalid("ApprovalVote", "signer out of range"));
+        }
+        Ok(Self {
+            signer,
+            report: Report::read(buf)?,
+            signature: Signature::read(buf)?,
+        })
+    }
+}
+
+/// Exactly one quorum of report votes, in strictly increasing signer order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Certificate {
+    votes: Vec<Vote>,
+}
+
+impl Certificate {
+    /// Encoded size of a certificate with all empty reports.
+    pub const MIN_ENCODED_SIZE: usize = 1 + QUORUM * (1 + 1 + Signature::<FnDsa512>::SIZE);
+
+    /// Maximum encoded size when the collector limits each vote to [`Vote::MAX_BATCH_ENCODED_SIZE`].
+    pub const MAX_BATCH_ENCODED_SIZE: usize = 1 + QUORUM * Vote::MAX_BATCH_ENCODED_SIZE;
+
+    /// Maximum standalone encoded size, including reports with a wrong batch-relative shape.
+    pub const MAX_ENCODED_SIZE: usize = {
+        // The largest report rejects every position as a list of one-byte gaps. A longer
+        // gap costs at most one byte per skipped position. The count header is a varint.
+        let header = ((MAX_ENTRIES << 1).ilog2() as usize + 1).div_ceil(7);
+        let report = MAX_ENTRIES + header;
+        1 + QUORUM * (1 + report + Signature::<FnDsa512>::SIZE)
+    };
+
+    /// Constructs a certificate from 41 votes with distinct, ordered committee ordinals.
+    pub fn new(votes: Vec<Vote>) -> Option<Self> {
+        if votes.len() != QUORUM
+            || !votes.windows(2).all(|pair| pair[0].signer < pair[1].signer)
+            || usize::from(votes.last()?.signer) >= VALIDATORS
+        {
+            return None;
+        }
+        Some(Self { votes })
+    }
+
+    /// Authenticates each vote over the original batch and returns its transaction outcomes.
+    /// The caller must supply the proposer authorized by the enclosing consensus context.
+    /// A signed report whose shape differs from the original batch contributes zero.
+    pub fn verify(
+        &self,
+        committee: &Committee,
+        proposer: Participant,
+        local: bool,
+        digests: &[Id],
+        strategy: &impl Strategy,
+    ) -> Option<Vec<bool>> {
+        if !committee.supports(local)
+            || usize::from(proposer) >= VALIDATORS
+            || !(1..=MAX_BATCH).contains(&digests.len())
+        {
+            return None;
+        }
+        let subject = subject(committee.network(), proposer, local, digests);
+        strategy
+            .try_map_collect_vec(self.votes.iter(), |vote| {
+                vote.verify(committee, &subject).then_some(()).ok_or(())
+            })
+            .ok()?;
+        Some(self.outcomes(local, digests.len()))
+    }
+
+    /// Computes outcomes when every report has already been verified for this batch.
+    /// Counts outside the supported batch size return an empty vector.
+    pub fn outcomes(&self, local: bool, count: usize) -> Vec<bool> {
+        if !(1..=MAX_BATCH).contains(&count) {
+            return Vec::new();
+        }
+        mixed_status(
+            self.votes.iter().map(|vote| &vote.report),
+            VALIDATORS as u32,
+            &vec![local; count],
+        )
+    }
+}
+
+impl Write for Certificate {
+    fn write(&self, buf: &mut impl BufMut) {
+        (QUORUM as u8).write(buf);
+        for vote in &self.votes {
+            vote.write(buf);
+        }
+    }
+}
+
+impl EncodeSize for Certificate {
+    fn encode_size(&self) -> usize {
+        1 + self
+            .votes
+            .iter()
+            .map(EncodeSize::encode_size)
+            .sum::<usize>()
+    }
+}
+
+impl Read for Certificate {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        if usize::from(u8::read(buf)?) != QUORUM {
+            return Err(Error::Invalid("ApprovalCertificate", "wrong vote count"));
+        }
+        let votes = Vote::read_vec(buf, QUORUM, &())?;
+        Self::new(votes).ok_or(Error::Invalid(
+            "ApprovalCertificate",
+            "signers must be strictly increasing",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PrivateKey as ChannelSecret, local::CAP};
+    use commonware_codec::{Copying, DecodeExt as _, Encode as _, varint::UInt};
+    use commonware_cryptography::Signer;
+    use commonware_parallel::Sequential;
+
+    fn test_network(generation: u8) -> Network {
+        let roster: Vec<_> = (0..VALIDATORS)
+            .map(|ordinal| {
+                let mut bytes = [ordinal as u8; 32];
+                bytes[0] = generation;
+                let channel = ChannelSecret::from(bytes).public_key();
+                (bytes, channel)
+            })
+            .collect();
+        Network::new(&roster).unwrap()
+    }
+
+    #[test]
+    fn certificate_authenticates_the_entire_ordered_batch() {
+        let network = test_network(0);
+        let secrets: Vec<_> = (0..VALIDATORS)
+            .map(|signer| Secret::decode(Copying(&[signer as u8; 32])).unwrap())
+            .collect();
+        let keys: Vec<_> = secrets.iter().map(Signer::public_key).collect();
+        assert!(Committee::new(network, keys[..VALIDATORS - 1].to_vec(), true, true).is_none());
+        let mut duplicated_keys = keys.clone();
+        duplicated_keys[1] = keys[0].clone();
+        assert!(Committee::new(network, duplicated_keys, true, true).is_none());
+
+        let committee = Committee::new(network, keys.clone(), true, true).unwrap();
+        let proposer = Participant::new(7);
+        let digests = [[1; 32], [2; 32]];
+        let short_subject = subject(network, proposer, false, &digests);
+        let local_subject = subject(network, proposer, true, &digests);
+
+        for (local, id) in [(false, short_subject), (true, local_subject)] {
+            let votes = secrets[..QUORUM]
+                .iter()
+                .enumerate()
+                .map(|(signer, key)| {
+                    let report = match (local, signer) {
+                        // A mismatched scored report contributes zero in both modes.
+                        (_, 0) => Report::scored(&[CAP, CAP, 1]),
+                        (false, _) => Report::new(&[signer <= 19, signer <= 18]),
+                        (true, 1..=11) => Report::scored(&[CAP, CAP]),
+                        (true, 12) => Report::scored(&[17, 16]),
+                        (true, _) => Report::scored(&[0, 0]),
+                    };
+                    Vote::sign(key, Participant::from_usize(signer), &id, report)
+                })
+                .collect();
+            let cert = Certificate::new(votes).unwrap();
+            let encoded = cert.encode();
+            assert_eq!(encoded.len(), cert.encode_size());
+            assert_eq!(Certificate::decode(Copying(&encoded)).unwrap(), cert);
+            assert_eq!(cert.outcomes(local, digests.len()), [true, false]);
+            assert_eq!(
+                cert.verify(&committee, proposer, local, &digests, &Sequential),
+                Some(vec![true, false]),
+            );
+            assert!(
+                cert.verify(&committee, proposer, !local, &digests, &Sequential)
+                    .is_none()
+            );
+            assert!(
+                cert.verify(&committee, proposer, local, &[], &Sequential)
+                    .is_none()
+            );
+            assert!(
+                cert.verify(&committee, proposer, local, &digests[..1], &Sequential)
+                    .is_none()
+            );
+            assert!(
+                cert.verify(
+                    &committee,
+                    proposer,
+                    local,
+                    &[digests[1], digests[0]],
+                    &Sequential
+                )
+                .is_none()
+            );
+            assert!(
+                cert.verify(
+                    &committee,
+                    Participant::new(8),
+                    local,
+                    &digests,
+                    &Sequential
+                )
+                .is_none()
+            );
+            assert!(
+                cert.verify(
+                    &committee,
+                    Participant::from_usize(VALIDATORS),
+                    local,
+                    &digests,
+                    &Sequential
+                )
+                .is_none()
+            );
+
+            if local {
+                continue;
+            }
+
+            let same_roster_elsewhere =
+                Committee::new(test_network(1), keys.clone(), true, true).unwrap();
+            assert!(
+                cert.verify(
+                    &same_roster_elsewhere,
+                    proposer,
+                    local,
+                    &digests,
+                    &Sequential
+                )
+                .is_none()
+            );
+            let disabled = Committee::new(network, keys.clone(), false, true).unwrap();
+            assert!(
+                cert.verify(&disabled, proposer, local, &digests, &Sequential)
+                    .is_none()
+            );
+
+            let mut permuted_keys = keys.clone();
+            permuted_keys.swap(0, VALIDATORS - 1);
+            let permuted = Committee::new(network, permuted_keys, true, true).unwrap();
+            assert!(
+                cert.verify(&permuted, proposer, local, &digests, &Sequential)
+                    .is_none()
+            );
+            let mut relocated = cert.votes[0].clone();
+            relocated.signer = Participant::from_usize(VALIDATORS - 1);
+            assert!(!relocated.verify(&permuted, &id));
+
+            let mut wrong_domain = cert.votes[0].clone();
+            wrong_domain.signature = secrets[0].sign(
+                b"another protocol",
+                &vote_message(wrong_domain.signer, &id, &wrong_domain.report),
+            );
+            assert!(!wrong_domain.verify(&committee, &id));
+
+            let mut tampered = cert.clone();
+            tampered.votes[QUORUM - 1].report = Report::empty();
+            assert!(
+                tampered
+                    .verify(&committee, proposer, local, &digests, &Sequential)
+                    .is_none()
+            );
+
+            let mut broken_signature = encoded.to_vec();
+            *broken_signature.last_mut().unwrap() ^= 1;
+            let decoded = Certificate::decode(broken_signature).unwrap();
+            assert!(
+                decoded
+                    .verify(&committee, proposer, local, &digests, &Sequential)
+                    .is_none()
+            );
+
+            let oversized = vec![[0; 32]; MAX_BATCH + 1];
+            assert!(
+                cert.verify(&committee, proposer, local, &oversized, &Sequential)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn certificate_rejects_invalid_signer_sets_and_encoding() {
+        let votes: Vec<_> = (0..QUORUM)
+            .map(|signer| Vote {
+                signer: Participant::from_usize(signer),
+                report: Report::empty(),
+                signature: Signature::decode(vec![0; Signature::<FnDsa512>::SIZE]).unwrap(),
+            })
+            .collect();
+        assert!(Certificate::new(votes[..QUORUM - 1].to_vec()).is_none());
+        let cert = Certificate::new(votes).unwrap();
+        let mut wrong = cert.votes.clone();
+        wrong[1].signer = wrong[0].signer;
+        assert!(Certificate::new(wrong).is_none());
+        let mut wrong = cert.votes.clone();
+        wrong.swap(0, 1);
+        assert!(Certificate::new(wrong).is_none());
+        let mut wrong = cert.votes.clone();
+        wrong[QUORUM - 1].signer = Participant::from_usize(VALIDATORS);
+        assert!(Vote::decode(wrong[QUORUM - 1].encode()).is_err());
+        assert!(Certificate::new(wrong).is_none());
+
+        let encoded = cert.encode();
+        assert_eq!(encoded.len(), Certificate::MIN_ENCODED_SIZE);
+        assert!(Certificate::decode(Copying(&encoded[..encoded.len() - 1])).is_err());
+        let mut wrong = encoded.to_vec();
+        wrong[0] -= 1;
+        assert!(Certificate::decode(wrong).is_err());
+        let mut wrong = encoded.to_vec();
+        wrong[1 + cert.votes[0].encode_size()] = 0;
+        assert!(Certificate::decode(wrong).is_err());
+
+        let mut largest_report = UInt((MAX_ENTRIES as u64) << 1).encode().to_vec();
+        largest_report.resize(largest_report.len() + MAX_ENTRIES, 0);
+        let mut largest_vote = cert.votes[0].clone();
+        largest_vote.report = Report::decode(largest_report).unwrap();
+        assert_eq!(
+            Certificate::MAX_ENCODED_SIZE,
+            1 + QUORUM * largest_vote.encode_size(),
+        );
+
+        let mut largest_batch_vote = cert.votes[0].clone();
+        largest_batch_vote.report = Report::scored(&vec![1; MAX_BATCH]);
+        assert_eq!(
+            largest_batch_vote.encode_size(),
+            Vote::MAX_BATCH_ENCODED_SIZE,
+        );
+    }
+}

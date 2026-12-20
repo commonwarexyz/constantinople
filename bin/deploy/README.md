@@ -174,6 +174,49 @@ cargo run --bin constantinople-spammer -- \
   --presigned-batches 16
 ```
 
+### MAC experiments
+
+Enable short tags with `--mac` or local admission with `--local-mac`.
+The corresponding workload flags `--spammer-mode macs` and
+`--spammer-mode local-macs` also provision the required keys. Signature-only
+deployments keep their existing flags, key format and transaction path.
+
+Generate a small local run with 50 primaries and a non-voting relayer.
+
+```sh
+cargo run --release --bin constantinople-deploy -- generate \
+  --validators 50 --epochs 2 --relayer --spammer \
+  --spammer-mode local-macs --spammer-submitters 50 --spammer-accounts 4 \
+  --spammer-rayon-threads 1 --spammer-presigned-batches 1 \
+  --worker-threads 1 --rayon-threads 1 --max-propose-bytes 262144 \
+  --max-pool-bytes 1048576 --state-page-cache-bytes 1048576 \
+  --history-page-cache-bytes 1048576 --output-dir ./local-mac \
+  local --base-port 15000 --base-http-port 16000 --base-metrics-port 17000
+```
+
+For a small machine set `mac_key_cache: 4096` on each primary before
+starting the printed commands. The fleet default is 5,000,000 entries.
+Each of the 50 processes also has its own storage, network and execution
+pools. Keep validator YAML private. The generator gives each voter its own
+X25519 and FN-DSA keys, and each local voter its own roster-bound setup.
+Relayers only receive public MAC material. Never restart a primary with
+retained signing keys and a fresh or rolled-back data directory.
+
+The client reads the generated spammer YAML and polls `GET /mac-proposer`.
+With rotating leaders it assigns each stream to one primary. With a stable
+leader it assigns all streams to that proposer. It waits for credentials and
+a prepared batch on every stream before submitting. The maximum batch is
+16,384 payments including jitter. Local enrollment needs all 50 issuers and
+retains 33,600 credential bytes per wallet. The client aborts if its stable
+assignment changes, including at an epoch boundary. The default demo epoch
+lasts 256 heights. A stable measurement must finish within one assignment.
+
+The MAC modes support validators and the transaction relayer. The indexer
+and explorer require the WOTS+C signed-record format. For MAC deployments
+`deploy.sh` skips those services and rejects external Store settings. It
+selects a `c8a.24xlarge` spammer for the local MAC workload. The script's
+general defaults differ from the benchmark geometry in `PERFORMANCE.md`.
+
 ### Local Transaction Relayer
 
 Add `--relayer` to include a transaction relayer secondary:

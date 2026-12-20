@@ -12,6 +12,9 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+# Workspace
+constantinople-auth.workspace = true
+
 # Commonware
 commonware-cryptography-slh-dsa.workspace = true
 commonware-cryptography-wots-c.workspace = true

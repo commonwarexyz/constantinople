@@ -2,10 +2,11 @@ use crate::{
     CHAIN_INDEXER_BINARY_FILE, CHAIN_INDEXER_DATA_DIR, ClusterMaterial,
     EXPLORER_INDEXER_BINARY_FILE, GenerateArgs, INDEXER_UPLOAD_BUDGET_BYTES,
     INDEXER_UPLOAD_MAX_IN_FLIGHT, IndexerConfig, LocalArgs, PEERS_CONFIG_FILE, PeerEntry,
-    PeersConfig, RelayerConfig, RelayerLeaderConfig, SecondaryRole, ValidatorConfig, absolute_path,
-    ensure_output_dir_missing, generate_cluster_material, indexer_enabled, ports::Ports,
-    secondary_roles, secondary_runtime_threads, total_secondaries, validate_generate_args,
-    write_simplex_verification_material, write_yaml_config,
+    PeersConfig, RelayerConfig, RelayerLeaderConfig, SPAMMER_CONFIG_FILE, SecondaryRole,
+    SpammerConfig, SpammerMode, ValidatorConfig, absolute_path, ensure_output_dir_missing,
+    generate_deployment_material, indexer_enabled, ports::Ports, secondary_roles,
+    secondary_runtime_threads, total_secondaries, validate_generate_args,
+    write_private_yaml_config, write_simplex_verification_material, write_yaml_config,
 };
 use commonware_codec::Encode;
 use commonware_formatting::hex;
@@ -30,7 +31,7 @@ pub(super) fn generate(args: &GenerateArgs, local: &LocalArgs) -> Result<(), Str
     let output_dir = absolute_path(&args.output_dir);
     ensure_output_dir_missing(&output_dir);
 
-    let material = generate_cluster_material(args.validators, total_secondaries(args), args.epochs);
+    let material = generate_deployment_material(args);
     let validators = build_validators(args, local, &output_dir, &material);
     let secondaries = build_secondaries(args, local, &output_dir, &material);
     let peers = PeersConfig {
@@ -46,13 +47,25 @@ pub(super) fn generate(args: &GenerateArgs, local: &LocalArgs) -> Result<(), Str
 
     fs::create_dir_all(&output_dir).expect("failed to create output directory");
     for validator in &validators {
-        write_yaml_config(&validator.config_file, &validator.config);
+        write_private_yaml_config(&validator.config_file, &validator.config);
     }
     for secondary in &secondaries {
-        write_yaml_config(&secondary.config_file, &secondary.config);
+        write_private_yaml_config(&secondary.config_file, &secondary.config);
     }
     write_yaml_config(&output_dir.join(PEERS_CONFIG_FILE), &peers);
     write_simplex_verification_material(&output_dir, &material);
+    if args.spammer && args.spammer_mode != SpammerMode::Signatures {
+        let relayer_port =
+            relayer_http_port(args, local).expect("--spammer requires a relayer secondary");
+        let config = SpammerConfig::new(
+            args,
+            &material,
+            relayer_port,
+            format!("http://127.0.0.1:{relayer_port}"),
+            |index, _| format!("http://{}", validators[index].peer.http),
+        );
+        write_yaml_config(&output_dir.join(SPAMMER_CONFIG_FILE), &config);
+    }
 
     print_local_run_commands(
         &output_dir,
@@ -107,6 +120,8 @@ fn build_validators(
     let mut validators = Vec::with_capacity(args.validators as usize);
 
     let primary_validators = material.primary_hex();
+    let primary_tag_keys = material.primary_tag_keys_hex();
+    let primary_report_keys = material.primary_report_keys_hex();
     let secondary_validators = material.secondary_hex();
 
     for index in 0..args.validators {
@@ -132,6 +147,13 @@ fn build_validators(
 
         let config = ValidatorConfig {
             private_key: hex(&material.signers[validator_index].encode()),
+            mac_enabled: args.mac_enabled(),
+            local_mac_enabled: args.local_mac_enabled(),
+            tag_private_key: material.tag_private_key_hex(validator_index),
+            primary_tag_keys: primary_tag_keys.clone(),
+            report_private_key: material.report_private_key_hex(validator_index),
+            primary_report_keys: primary_report_keys.clone(),
+            local_mac_keys: material.local_mac_keys_hex(validator_index),
             vote_schedule: material.vote_schedule.clone(),
             vote_seed: seed.expose(|seed| hex(seed)),
             startup: args.startup,
@@ -182,6 +204,8 @@ fn build_secondaries(
     let roles = secondary_roles(args);
     let mut secondaries = Vec::with_capacity(roles.len());
     let primary_validators = material.primary_hex();
+    let primary_tag_keys = material.primary_tag_keys_hex();
+    let primary_report_keys = material.primary_report_keys_hex();
     let secondary_validators = material.secondary_hex();
     // Secondary ports start after the primary range to avoid collisions on
     // the same loopback host.
@@ -210,6 +234,13 @@ fn build_secondaries(
         let (worker_threads, rayon_threads) = secondary_runtime_threads(args, role);
         let config = ValidatorConfig {
             private_key: hex(&material.secondary_signers[secondary_index].encode()),
+            mac_enabled: args.mac_enabled(),
+            local_mac_enabled: args.local_mac_enabled(),
+            tag_private_key: None,
+            primary_tag_keys: primary_tag_keys.clone(),
+            report_private_key: None,
+            primary_report_keys: primary_report_keys.clone(),
+            local_mac_keys: None,
             vote_schedule: material.vote_schedule.clone(),
             vote_seed: String::new(),
             startup: args.startup,
@@ -379,7 +410,14 @@ fn local_run_commands(
         ));
     }
 
-    if args.spammer {
+    if args.spammer && args.spammer_mode != SpammerMode::Signatures {
+        let path = output_dir.join(SPAMMER_CONFIG_FILE);
+        let metrics_port = local_spammer_metrics_port(args, local)?;
+        commands.push(format!(
+            "cargo run --release --bin constantinople-spammer -- --config {} --metrics-port {metrics_port}",
+            path.display()
+        ));
+    } else if args.spammer {
         let targets = relayer_targets.join(",");
         let relayer_port =
             relayer_http_port(args, local).expect("--spammer requires a relayer secondary");
@@ -456,7 +494,7 @@ mod tests {
         EXPLORER_PORT, build_secondaries, build_validators, local_run_commands, validate_ports,
     };
     use crate::{
-        GenerateArgs, GenerateTarget, LocalArgs, StartupModeConfig,
+        GenerateArgs, GenerateTarget, LocalArgs, SpammerMode, StartupModeConfig,
         default_history_page_cache_bytes, default_max_pool_bytes, default_max_propose_bytes,
         default_publisher_rayon_threads, default_state_page_cache_bytes,
         generate_local_cluster_material, total_secondaries,
@@ -488,6 +526,9 @@ mod tests {
             mempool_propose_priority: false,
             propose_skip_final_refill: false,
             spammer,
+            mac: false,
+            local_mac: false,
+            spammer_mode: SpammerMode::Signatures,
             spammer_accounts: 10,
             spammer_value: 1,
             spammer_seed_offset: None,
@@ -738,6 +779,30 @@ mod tests {
         assert!(!commands[3].contains("--seed-offset"));
         assert!(commands[3].contains("--rayon-threads 2"));
         assert!(commands[3].contains("--accounts-jitter 0"));
+    }
+
+    #[test]
+    fn local_run_commands_load_the_generated_mac_spammer_yaml() {
+        let mut args = test_args(true);
+        args.relayer = true;
+        args.validators = 50;
+        for mode in [SpammerMode::Macs, SpammerMode::LocalMacs] {
+            args.spammer_mode = mode;
+            let commands = local_run_commands(
+                Path::new("/tmp/configs"),
+                &args,
+                local_args(&args),
+                &[],
+                TEST_SIMPLEX_VERIFICATION_MATERIAL,
+            )
+            .unwrap();
+            assert!(
+                commands
+                    .last()
+                    .unwrap()
+                    .contains("--config /tmp/configs/spammer.yaml")
+            );
+        }
     }
 
     #[test]

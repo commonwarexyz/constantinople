@@ -87,6 +87,34 @@ assert_excludes --propose-skip-final-refill "${GENERATE_ARGS[@]}"
 assert_excludes --max-pool-bytes "${GENERATE_ARGS[@]}"
 assert_pair --spammer-presigned-batches 2 "${GENERATE_ARGS[@]}"
 assert_pair --bandwidth-weighting vpc-1 "${REMOTE_ARGS[@]}"
+assert_excludes --mac "${GENERATE_ARGS[@]}"
+assert_excludes --local-mac "${GENERATE_ARGS[@]}"
+assert_excludes --spammer-mode "${GENERATE_ARGS[@]}"
+assert_excludes --spammer-seed-offset "${GENERATE_ARGS[@]}"
+
+prepare_case --spammer-mode macs --spammer-seed-offset 74123
+assert_pair --spammer-mode macs "${GENERATE_ARGS[@]}"
+assert_pair --spammer-seed-offset 74123 "${GENERATE_ARGS[@]}"
+assert_excludes --indexer "${GENERATE_ARGS[@]}"
+assert_excludes --indexer-instance-type "${REMOTE_ARGS[@]}"
+assert_excludes explorer-indexer-amd-binary "${BINARY_TARGETS[@]}"
+assert_equal 0 "$WITH_INDEXER" "MAC deployment skips indexer services"
+if (prepare_case --mac --store-url https://store.example.com) >/dev/null 2>&1; then
+    fail "a MAC deployment should reject unsupported indexer settings"
+fi
+assert_excludes --local-mac "${GENERATE_ARGS[@]}"
+
+prepare_case --leader stable --spammer-mode local-macs
+assert_pair --spammer-mode local-macs "${GENERATE_ARGS[@]}"
+assert_pair --spammer-instance-type c8a.24xlarge "${REMOTE_ARGS[@]}"
+assert_excludes --indexer "${GENERATE_ARGS[@]}"
+assert_pair --leader-term-length 1000000 "${GENERATE_ARGS[@]}"
+
+prepare_case --mac --local-mac --spammer-mode signatures
+assert_contains --mac "${GENERATE_ARGS[@]}"
+assert_contains --local-mac "${GENERATE_ARGS[@]}"
+assert_excludes --indexer "${GENERATE_ARGS[@]}"
+assert_pair --spammer-mode signatures "${GENERATE_ARGS[@]}"
 
 prepare_case --leader stable --epochs 100
 assert_pair --epochs 100 "${GENERATE_ARGS[@]}"
@@ -210,6 +238,8 @@ for option in \
     --spammer-accounts \
     --max-propose-bytes \
     --spammer-submitters \
+    --spammer-mode \
+    --spammer-seed-offset \
     --max-pool-bytes \
     --storage-size
 do
@@ -234,6 +264,8 @@ for mapping in \
     "--spammer-accounts SPAMMER_ACCOUNTS" \
     "--max-propose-bytes MAX_PROPOSE_BYTES" \
     "--spammer-submitters SPAMMER_SUBMITTERS" \
+    "--spammer-mode SPAMMER_MODE" \
+    "--spammer-seed-offset SPAMMER_SEED_OFFSET" \
     "--max-pool-bytes MAX_POOL_BYTES" \
     "--storage-size STORAGE_SIZE"
 do

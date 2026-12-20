@@ -1,6 +1,9 @@
 //! Constantinople transaction type and transaction wrappers.
 
-use crate::{AccountKey, KeyUse, Sealable, Sealed, TransactionPublicKey, TransactionSignature};
+use crate::{
+    AccountKey, KeyUse, Sealable, Sealed, TransactionPublicKey, TransactionSignature,
+    approval::Authorization,
+};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy,
@@ -8,14 +11,15 @@ use commonware_codec::{
 use commonware_cryptography::{Digest, Hasher};
 use core::num::NonZeroU64;
 
-/// A signed transaction accepted by the canonical block format.
+/// A transaction in the canonical block format, with a signature for WOTS+C.
 #[derive(Debug)]
 pub struct SignedTransaction<H>
 where
     H: Hasher,
 {
     inner: Sealed<Transaction<H::Digest>, H>,
-    signature: TransactionSignature,
+    signature: Option<TransactionSignature>,
+    pub(crate) authorization: Option<Authorization>,
 }
 
 impl<H: Hasher> Clone for SignedTransaction<H> {
@@ -23,6 +27,7 @@ impl<H: Hasher> Clone for SignedTransaction<H> {
         Self {
             inner: self.inner.clone(),
             signature: self.signature.clone(),
+            authorization: self.authorization.clone(),
         }
     }
 }
@@ -38,22 +43,60 @@ where
 
 impl<H> Eq for SignedTransaction<H> where H: Hasher {}
 
-/// A signed transaction whose signature has been accepted by the caller.
+/// A transaction whose authentication has been accepted by the caller.
 pub type VerifiedTransaction<H> = SignedTransaction<H>;
 
 impl<H> SignedTransaction<H>
 where
     H: Hasher,
 {
-    pub const MIN_SIZE: usize = Transaction::<H::Digest>::MIN_SIZE + TransactionSignature::SIZE;
+    pub const MIN_SIZE: usize = Transaction::<H::Digest>::MAC_SIZE;
+    pub const WOTS_MIN_SIZE: usize =
+        Transaction::<H::Digest>::MIN_SIZE + TransactionSignature::SIZE;
     pub const MAX_SIZE: usize = Transaction::<H::Digest>::MAX_SIZE + TransactionSignature::SIZE;
 
-    /// Creates a signed transaction without checking the signature.
-    pub const fn new_unchecked(
+    /// Wraps a WOTS+C transaction with an unchecked signature.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inner` carries a MAC nonce.
+    pub fn new_unchecked(
         inner: Sealed<Transaction<H::Digest>, H>,
         signature: TransactionSignature,
     ) -> Self {
-        Self { inner, signature }
+        assert!(inner.nonce().is_none(), "expected a WOTS+C transaction");
+        Self {
+            inner,
+            signature: Some(signature),
+            authorization: None,
+        }
+    }
+
+    /// Wraps a MAC transaction for encoding. Admission verifies its MAC separately.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inner` is not a valid MAC payment body.
+    pub fn new_mac(inner: Sealed<Transaction<H::Digest>, H>) -> Self {
+        assert!(
+            inner.is_mac() && inner.value != 0 && inner.key.valid(),
+            "expected a MAC transaction"
+        );
+        Self {
+            inner,
+            signature: None,
+            authorization: None,
+        }
+    }
+
+    /// Whether the transaction uses either MAC admission protocol.
+    pub const fn is_mac(&self) -> bool {
+        self.signature.is_none()
+    }
+
+    /// Whether the transaction uses local MAC admission.
+    pub fn is_local_mac(&self) -> bool {
+        self.is_mac() && self.value().is_local_mac()
     }
 
     /// Returns the inner sealed transaction.
@@ -71,14 +114,23 @@ where
         self.inner()
     }
 
-    /// Returns the transaction digest that was signed.
+    /// Returns the digest of the canonical transaction body.
     pub const fn message_digest(&self) -> &H::Digest {
         self.inner.seal()
     }
 
-    /// Returns the decoded transaction signature.
+    /// Returns the WOTS+C signature.
+    ///
+    /// # Panics
+    ///
+    /// Panics for MAC transactions. Use [`Self::wots_signature`] for mixed inputs.
     pub const fn signature(&self) -> &TransactionSignature {
-        &self.signature
+        self.wots_signature().expect("expected a WOTS+C signature")
+    }
+
+    /// Returns the signature if the transaction uses WOTS+C.
+    pub const fn wots_signature(&self) -> Option<&TransactionSignature> {
+        self.signature.as_ref()
     }
 }
 
@@ -88,7 +140,9 @@ where
 {
     fn write(&self, buf: &mut impl BufMut) {
         self.inner.write(buf);
-        self.signature.write(buf);
+        if let Some(signature) = &self.signature {
+            signature.write(buf);
+        }
     }
 }
 
@@ -97,7 +151,8 @@ where
     H: Hasher,
 {
     fn encode_size(&self) -> usize {
-        self.inner.encode_size() + self.signature.encode_size()
+        self.inner.encode_size()
+            + usize::from(self.signature.is_some()) * TransactionSignature::SIZE
     }
 }
 
@@ -129,14 +184,20 @@ where
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
         let inner = Sealed::<Transaction<H::Digest>, H>::read(buf)?;
-        let signature = TransactionSignature::read(buf)?;
         if !inner.key.valid() {
             return Err(Error::Invalid(
                 "SignedTransaction",
                 "invalid signing position or successor",
             ));
         }
-        Ok(Self { inner, signature })
+        let signature = (inner.nonce().is_none())
+            .then(|| TransactionSignature::read(buf))
+            .transpose()?;
+        Ok(Self {
+            inner,
+            signature,
+            authorization: None,
+        })
     }
 }
 
@@ -149,20 +210,31 @@ pub struct Transaction<D: Digest> {
     destination: AccountKey,
     /// A positive payment or zero for a wallet reset.
     pub value: u64,
-    /// The signing slot, current commitment and its replacement.
+    /// The WOTS+C key change or MAC nonce.
     pub key: KeyUse,
     /// The digest type.
     pub _digest: core::marker::PhantomData<D>,
 }
 
+const _: () = assert!(
+    Transaction::<commonware_cryptography::blake3::Digest>::MAC_SIZE
+        <= constantinople_auth::local::MESSAGE_BYTES
+);
+
 impl<D: Digest> Transaction<D> {
-    /// Unsigned payment body with no opening.
+    /// Unsigned WOTS+C payment body with no opening.
     pub const MIN_SIZE: usize =
         TransactionPublicKey::SIZE + KeyUse::PAYMENT_SIZE + AccountKey::SIZE + u64::SIZE;
     /// Both an initial payment and an initial reset fit this bound.
     pub const MAX_SIZE: usize = Self::MIN_SIZE + KeyUse::OPENING_SIZE;
+    /// MAC body, also the full transaction encoding used in blocks.
+    pub const MAC_SIZE: usize = TransactionPublicKey::SIZE + AccountKey::SIZE + 2 * u64::SIZE;
 
-    /// Creates a new transaction.
+    /// Creates a WOTS+C payment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sender` is a MAC account.
     pub fn new(sender: TransactionPublicKey, to: TransactionPublicKey, value: NonZeroU64) -> Self {
         Self::payment(sender, AccountKey::from_public_key(&to), value)
     }
@@ -172,11 +244,33 @@ impl<D: Digest> Transaction<D> {
         destination: AccountKey,
         value: NonZeroU64,
     ) -> Self {
+        assert!(sender.is_wots(), "expected a WOTS+C sender");
         Self {
             sender: Lazy::new(sender),
             destination,
             value: value.get(),
             key: KeyUse::default(),
+            _digest: core::marker::PhantomData,
+        }
+    }
+
+    /// Creates a payment from an original or local MAC sender.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sender` is a WOTS+C account.
+    pub fn mac(
+        sender: TransactionPublicKey,
+        to: AccountKey,
+        value: NonZeroU64,
+        nonce: u64,
+    ) -> Self {
+        assert!(sender.is_mac(), "expected a MAC sender");
+        Self {
+            sender: Lazy::new(sender),
+            destination: to,
+            value: value.get(),
+            key: KeyUse::mac(nonce),
             _digest: core::marker::PhantomData,
         }
     }
@@ -192,6 +286,9 @@ impl<D: Digest> Transaction<D> {
     }
 
     pub(crate) fn valid_action(&self) -> bool {
+        if self.nonce().is_some() {
+            return self.value != 0 && self.is_mac();
+        }
         if !self.key.is_reset() {
             return self.value != 0;
         }
@@ -203,6 +300,24 @@ impl<D: Digest> Transaction<D> {
 
     pub const fn recipient(&self) -> AccountKey {
         self.destination
+    }
+
+    /// Whether the transaction uses either MAC admission protocol.
+    pub fn is_mac(&self) -> bool {
+        self.nonce().is_some() && self.sender().is_some_and(TransactionPublicKey::is_mac)
+    }
+
+    /// Whether the transaction uses local MAC admission.
+    pub fn is_local_mac(&self) -> bool {
+        self.nonce().is_some()
+            && self
+                .sender()
+                .is_some_and(TransactionPublicKey::is_local_mac)
+    }
+
+    /// Returns the sequence number for a MAC transaction.
+    pub const fn nonce(&self) -> Option<u64> {
+        self.key.mac_nonce()
     }
 
     /// Returns the decoded sender public key.
@@ -239,6 +354,12 @@ impl<D: Digest> Transaction<D> {
 impl<D: Digest> Write for Transaction<D> {
     fn write(&self, buf: &mut impl BufMut) {
         self.sender.write(buf);
+        if let Some(nonce) = self.nonce() {
+            self.destination.write(buf);
+            self.value.write(buf);
+            nonce.write(buf);
+            return;
+        }
         self.key.write(buf);
         if !self.key.is_reset() {
             self.destination.write(buf);
@@ -249,6 +370,9 @@ impl<D: Digest> Write for Transaction<D> {
 
 impl<D: Digest> EncodeSize for Transaction<D> {
     fn encode_size(&self) -> usize {
+        if self.nonce().is_some() {
+            return Self::MAC_SIZE;
+        }
         TransactionPublicKey::SIZE
             + self.key.encode_size()
             + if self.key.is_reset() {
@@ -263,17 +387,29 @@ impl<D: Digest> Read for Transaction<D> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, Error> {
+        let scheme = *buf.chunk().first().ok_or(Error::EndOfBuffer)?;
         let sender = Lazy::<TransactionPublicKey>::read(buf)?;
-        let key = KeyUse::read(buf)?;
-
-        // A reset has a single canonical destination and cannot carry funds.
-        let (destination, value) = if key.is_reset() {
-            let public_key = sender
-                .get()
-                .ok_or(Error::Invalid("Transaction", "invalid reset sender"))?;
-            (AccountKey::from_public_key(public_key), 0)
+        let (key, destination, value) = if TransactionPublicKey::is_mac_scheme(scheme) {
+            let destination = AccountKey::read(buf)?;
+            let value = u64::read(buf)?;
+            let nonce = u64::read(buf)?;
+            (KeyUse::mac(nonce), destination, value)
         } else {
-            (AccountKey::read(buf)?, u64::read(buf)?)
+            let key = KeyUse::read(buf)?;
+            if key.mac_nonce().is_some() {
+                return Err(Error::Invalid("Transaction", "invalid MAC sender"));
+            }
+
+            // A reset has a single canonical destination and cannot carry funds.
+            let (destination, value) = if key.is_reset() {
+                let public_key = sender
+                    .get()
+                    .ok_or(Error::Invalid("Transaction", "invalid reset sender"))?;
+                (AccountKey::from_public_key(public_key), 0)
+            } else {
+                (AccountKey::read(buf)?, u64::read(buf)?)
+            };
+            (key, destination, value)
         };
         let tx = Self {
             sender,
@@ -322,6 +458,7 @@ mod test {
     use commonware_codec::{Copying, DecodeExt, EncodeSize};
     use commonware_cryptography::blake3;
     use commonware_cryptography_blake3::Blake3;
+    use commonware_utils::Participant;
 
     fn test_sender() -> TransactionPublicKey {
         TransactionPublicKey::from_root(blake3::Digest([7; 32]))
@@ -381,6 +518,87 @@ mod test {
         assert_eq!(decoded, tx);
     }
 
+    #[test]
+    fn mac_wire_is_canonical_and_has_no_signature() {
+        let channel = [0x24; 32].into();
+        let recipient = AccountKey::from([0x42; 32]);
+        for (scheme, sender, proposer) in [
+            (2, TransactionPublicKey::x25519(channel), None),
+            (
+                0x80,
+                TransactionPublicKey::local_mac(channel, Participant::new(0)),
+                Some(Participant::new(0)),
+            ),
+            (
+                0xb1,
+                TransactionPublicKey::local_mac(channel, Participant::new(49)),
+                Some(Participant::new(49)),
+            ),
+        ] {
+            let tx = Transaction::mac(sender.clone(), recipient, NonZeroU64::MIN, 87);
+            let tx = SignedTransaction::new_mac(tx.seal(&mut Blake3::default()));
+            let encoded = tx.encode();
+            let mut expected = vec![scheme];
+            expected.extend_from_slice(channel.as_ref());
+            expected.extend_from_slice(recipient.as_ref());
+            expected.extend_from_slice(&1u64.to_be_bytes());
+            expected.extend_from_slice(&87u64.to_be_bytes());
+            assert_eq!(encoded, expected);
+            assert_eq!(encoded.len(), Transaction::<blake3::Digest>::MAC_SIZE);
+            assert_eq!(encoded.len(), 81);
+            assert_eq!(tx.inner().encode(), encoded);
+
+            let decoded = SignedTransaction::<Blake3>::decode(encoded.clone()).unwrap();
+            assert_eq!(decoded, tx);
+            assert!(decoded.is_mac());
+            assert_eq!(decoded.is_local_mac(), proposer.is_some());
+            assert_eq!(decoded.value().nonce(), Some(87));
+            assert_eq!(decoded.value().sender(), Some(&sender));
+            assert_eq!(sender.as_local_mac(), proposer.map(|i| (channel, i)));
+            assert_eq!(sender.as_x25519(), proposer.is_none().then_some(channel));
+            assert!(decoded.wots_signature().is_none());
+
+            let mut trailing = encoded.to_vec();
+            trailing.push(0);
+            assert!(SignedTransaction::<Blake3>::decode(trailing).is_err());
+            assert!(SignedTransaction::<Blake3>::decode(encoded.slice(..80)).is_err());
+            let mut zero_value = encoded.to_vec();
+            zero_value[65..73].fill(0);
+            assert!(SignedTransaction::<Blake3>::decode(zero_value).is_err());
+            let mut unknown_scheme = encoded.to_vec();
+            unknown_scheme[0] = 0xb2;
+            assert!(TransactionPublicKey::decode(Copying(&unknown_scheme[..33])).is_err());
+            assert!(SignedTransaction::<Blake3>::decode(unknown_scheme).is_err());
+        }
+    }
+
+    #[test]
+    fn wots_opening_successor_and_reset_keep_their_wire_forms() {
+        let wallet = crate::Wallet::new([7; 32]);
+        let recipient = AccountKey::from([9; 32]);
+        let txs = [
+            wallet.sign_reserved(0, recipient, NonZeroU64::MIN).unwrap(),
+            wallet.sign_reserved(8, recipient, NonZeroU64::MIN).unwrap(),
+            wallet.reset().unwrap(),
+        ];
+        for ((tx, action), size) in txs.into_iter().zip([0, 0, 1]).zip([538, 410, 538]) {
+            let encoded = tx.encode();
+            assert_eq!(encoded.len(), size);
+            assert_eq!(encoded[0], 3);
+            assert_eq!(&encoded[1..33], wallet.public_key().root().as_ref());
+            assert_eq!(encoded[41], action);
+            assert_eq!(
+                &encoded[size - TransactionSignature::SIZE..],
+                tx.signature().as_ref()
+            );
+
+            let decoded = SignedTransaction::<Blake3>::decode(encoded.clone()).unwrap();
+            assert_eq!(decoded.encode(), encoded);
+            assert_eq!(decoded, tx);
+            assert!(!decoded.is_mac());
+            assert!(decoded.verify_signature(crate::TRANSACTION_NAMESPACE));
+        }
+    }
     #[test]
     fn transaction_encode_size_matches_written() {
         let tx = Transaction::<blake3::Digest>::new(

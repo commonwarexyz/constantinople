@@ -1,0 +1,39 @@
+# Run from the repository root with "just -f benchmarks/mac/justfile ...".
+set working-directory := "../.."
+set positional-arguments
+
+# Use a fresh source tree and the exact same measurement changes on either revision.
+build revision out cpu="znver5":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  ref=$(git rev-parse --verify "$1^{commit}")
+  mkdir -p "$2"
+  out=$(realpath "$2")
+  if [[ -e "$out/source" ]]; then
+    echo "Choose a fresh output directory" >&2
+    exit 1
+  fi
+  mkdir "$out/source"
+  git archive "$ref" | tar -x -C "$out/source"
+  patch -s -d "$out/source" -p1 --fuzz=0 < benchmarks/mac/measurement.patch
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$out/target}"
+  mkdir -p "$CARGO_TARGET_DIR"
+  CARGO_TARGET_DIR=$(realpath "$CARGO_TARGET_DIR")
+  export RUSTFLAGS="--cfg commonware_stability_WIP -C target-cpu=$3"
+  {
+    echo "$ref"
+    rustc -Vv
+    echo "$RUSTFLAGS"
+    sha256sum benchmarks/mac/measurement.patch
+  } > "$out/provenance"
+  cd "$out/source"
+  cargo build --locked --release -p constantinople-deploy -p constantinople-validator -p constantinople-spammer
+  cd "$out"
+  for bin in constantinople-deploy constantinople constantinople-spammer; do
+    install -m 755 "$CARGO_TARGET_DIR/release/$bin" "$bin"
+    sha256sum "$bin" >> provenance
+  done
+
+# Exercise the measurement reducer on a full synthetic committee.
+test:
+  python3 -B -m unittest discover -s benchmarks/mac -p 'test_*.py'

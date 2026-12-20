@@ -1,6 +1,8 @@
 //! Proposal budgets for the canonical BLAKE3 and SLH-DSA validator stack.
 
-use crate::{StateSyncProof, Transaction, TransactionSignature, epoch::Identity};
+use crate::{
+    StateSyncProof, Transaction, TransactionSignature, approval::MAX_BLOCK_MACS, epoch::Identity,
+};
 use commonware_codec::{EncodeSize, FixedSize, varint::UInt};
 use commonware_consensus::types::coding::COMMITMENT_SIZE;
 use commonware_cryptography::blake3;
@@ -16,12 +18,7 @@ pub const MAXIMUM_MESSAGE_SIZE: u32 = 32 * 1024 * 1024;
 /// Returns `None` if the block budget exceeds the consensus limit or cannot
 /// accommodate the largest header and an empty body.
 pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
-    if block_bytes > MAXIMUM_BLOCK_SIZE {
-        return None;
-    }
-    let body_bytes = block_bytes
-        .checked_sub(maximum_header_size())?
-        .checked_sub(StateSyncProof::<blake3::Digest>::max_encode_size())?;
+    let body_bytes = body_budget(block_bytes)?;
 
     // The shortest payment needs the most two-byte prefixes per block.
     let minimum_transaction = Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE;
@@ -29,6 +26,31 @@ pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
     let framing = max_transaction_count.encode_size()
         + max_transaction_count * minimum_transaction.encode_size();
     body_bytes.checked_sub(framing)
+}
+
+/// Transaction and approval byte budget for a block that can carry MAC and WOTS+C payments.
+///
+/// Approval bytes include any increase to the leading transaction's length prefix.
+/// The budget also keeps a selection of the shortest payments within the MAC entry limit.
+pub fn max_mac_transaction_bytes(block_bytes: usize) -> Option<usize> {
+    let body_bytes = body_budget(block_bytes)?;
+    let mac_size = Transaction::<blake3::Digest>::MAC_SIZE;
+    // Every MAC payment uses one base prefix byte per 81 payload bytes. WOTS+C pays
+    // two base prefix bytes per 410 bytes or more, so MAC bounds the overhead.
+    let max_count = body_bytes / (mac_size + 1);
+    let framed = body_bytes.checked_sub(max_count.encode_size())?;
+    let transaction_bytes = framed - framed.div_ceil(mac_size + 1);
+    let max_mac_bytes = (MAX_BLOCK_MACS + 1) * mac_size - 1;
+    Some(transaction_bytes.min(max_mac_bytes))
+}
+
+fn body_budget(block_bytes: usize) -> Option<usize> {
+    if block_bytes > MAXIMUM_BLOCK_SIZE {
+        return None;
+    }
+    block_bytes
+        .checked_sub(maximum_header_size())?
+        .checked_sub(StateSyncProof::<blake3::Digest>::max_encode_size())
 }
 
 fn maximum_header_size() -> usize {
@@ -45,7 +67,7 @@ fn maximum_header_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Block, Header, SealedBlock, SignedTransaction, StateSyncProof};
+    use crate::{Block, Header, Sealable, SealedBlock, SignedTransaction, StateSyncProof};
     use commonware_codec::Encode;
     use commonware_coding_reed_solomon::ReedSolomon;
     use commonware_consensus::{
@@ -124,7 +146,9 @@ mod tests {
             block.encode().len()
         );
         assert_eq!(max_transaction_bytes(block.encode().len()), Some(0));
+        assert_eq!(max_mac_transaction_bytes(block.encode().len()), Some(0));
         assert_eq!(max_transaction_bytes(block.encode().len() - 1), None);
+        assert_eq!(max_mac_transaction_bytes(block.encode().len() - 1), None);
     }
 
     #[test]
@@ -166,9 +190,51 @@ mod tests {
     }
 
     #[test]
+    fn mixed_selection_budget_fits_at_mac_frame_boundaries() {
+        let channel = constantinople_auth::PrivateKey::from([5; 32]).public_key();
+        let tx = Transaction::mac(
+            crate::TransactionPublicKey::x25519(channel),
+            crate::AccountKey::from([1; 32]),
+            NonZeroU64::MIN,
+            0,
+        );
+        let mac = SignedTransaction::new_mac(tx.seal(&mut Blake3::default()));
+        let [wots, _] = transaction_size_extremes();
+        let mixed = [mac.clone(), wots];
+        let framing = maximum_header_size() + StateSyncProof::<blake3::Digest>::max_encode_size();
+        let mac_frame = mac.encode_size() + mac.encode_size().encode_size();
+        for pattern in [std::slice::from_ref(&mac), &mixed] {
+            // Check both sides of lazy-frame boundaries and the two-byte body count.
+            for body_bytes in (0..=2 * mac_frame).chain(127 * mac_frame..=129 * mac_frame) {
+                let block_budget = framing + 1 + body_bytes;
+                let budget = max_mac_transaction_bytes(block_budget).unwrap();
+                let mut filled = 0;
+                let mut body = Vec::new();
+                for tx in pattern.iter().cycle() {
+                    let size = tx.encode_size();
+                    if filled + size > budget {
+                        break;
+                    }
+                    filled += size;
+                    body.push(tx.clone());
+                }
+                let block = Block::new(maximum_header(), body, maximum_state_sync());
+                assert!(block.encode_size() <= block_budget);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_invalid_block_budgets() {
         for budget in [0, MAXIMUM_BLOCK_SIZE + 1, usize::MAX] {
             assert_eq!(max_transaction_bytes(budget), None);
+            assert_eq!(max_mac_transaction_bytes(budget), None);
         }
+    }
+
+    #[test]
+    fn mixed_selection_budget_respects_mac_entry_limit() {
+        let budget = max_mac_transaction_bytes(MAXIMUM_BLOCK_SIZE).unwrap();
+        assert!(budget / Transaction::<blake3::Digest>::MAC_SIZE <= MAX_BLOCK_MACS);
     }
 }
