@@ -21,6 +21,8 @@ mod application;
 mod block;
 mod engine;
 mod epochs;
+mod mac_gate;
+mod prefetch;
 mod shard_filter;
 
 #[doc(inline)]
@@ -29,6 +31,7 @@ pub use engine::{
     MARSHAL_RESOLVER_CHANNEL, MAX_PENDING_ACKS, PROBE_CHANNEL, RESOLVER_CHANNEL,
     STATE_RESOLVER_CHANNEL, StartupMode, TRANSACTION_RESOLVER_CHANNEL, VOTE_CHANNEL,
 };
+pub use mac_gate::MacGate;
 
 #[cfg(all(test, feature = "test-utils"))]
 mod tests;

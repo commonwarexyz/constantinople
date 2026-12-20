@@ -187,6 +187,7 @@ where
     genesis_transactions_target: TransactionHistoryTarget<H::Digest>,
     proposed_transactions: Counter,
     mac: Option<Arc<MacAuthorization<P>>>,
+    coded_macs: Option<Arc<AtomicBool>>,
     /// Whether a proposal build ends after a selection round that keeps every candidate.
     skip_final_refill: bool,
     _marker: PhantomData<(E, C, S, I)>,
@@ -212,6 +213,7 @@ where
             genesis_transactions_target: self.genesis_transactions_target.clone(),
             proposed_transactions: self.proposed_transactions.clone(),
             mac: self.mac.clone(),
+            coded_macs: self.coded_macs.clone(),
             skip_final_refill: self.skip_final_refill,
             _marker: PhantomData,
         }
@@ -251,6 +253,7 @@ where
             genesis_transactions_target,
             proposed_transactions,
             mac: None,
+            coded_macs: None,
             skip_final_refill: PROPOSE_SKIP_FINAL_REFILL.load(Ordering::Relaxed),
             _marker: PhantomData,
         }
@@ -276,6 +279,24 @@ where
             committee,
             participants,
         }));
+        self
+    }
+
+    /// Enables bare MAC candidates in a distinct consensus namespace.
+    ///
+    /// Bare MAC candidate verification checks transaction structure, WOTS+C signatures, and
+    /// execution. Before signing a Notarize vote for a bare MAC candidate, every non-leader voter
+    /// must use the caller's outer gate to authenticate 41 passing reports for the exact full block.
+    /// The caller also owns durable local signing. The caller may irreversibly set `fallback` to
+    /// build new local proposals with detached certificates. Candidate verification accepts both
+    /// formats throughout the switch.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless called after [`Self::with_mac`].
+    pub fn with_coded_macs(mut self, fallback: Arc<AtomicBool>) -> Self {
+        assert!(self.mac.is_some(), "coded MACs require a MAC committee");
+        self.coded_macs = Some(fallback);
         self
     }
 

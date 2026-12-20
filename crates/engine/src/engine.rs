@@ -5,6 +5,7 @@ use crate::{
     application::{EngineApplication, EngineReporter},
     block::ApplicationBlock,
     epochs::{Boundary, Epochs},
+    mac_gate::{Gated, MacGate, Proposals},
     shard_filter::ShardFilter,
     types::*,
 };
@@ -187,6 +188,8 @@ where
     pub simplex_observer: Option<O>,
     /// Voter keys for detached transaction authentication, in consensus order.
     pub mac_committee: Option<Arc<constantinople_auth::approval::Committee>>,
+    /// Required on every voting participant in the coded MAC namespace.
+    pub mac_gate: Option<MacGate<H, C::PublicKey>>,
     /// Optional hook that observes finalized blocks after local database
     /// application and before state pruning.
     pub finalized_hook: Option<EngineFinalizedHook<H, C::PublicKey>>,
@@ -326,6 +329,20 @@ where
             page_cache("history", config.history_page_cache_bytes, BLOB_PAGE_SIZE);
         let epocher = FixedEpocher::new(NZU64!(EPOCH_LENGTH));
         let provider = config.schedule;
+        let coded = provider.coded_macs();
+        let member = provider
+            .participants()
+            .iter()
+            .any(|p| p == &config.signer.public_key());
+        assert_eq!(
+            config.mac_gate.is_some(),
+            coded && member,
+            "MAC voting domain and gate mismatch"
+        );
+        assert!(
+            !coded || config.mac_committee.is_some(),
+            "missing MAC verifier"
+        );
 
         // Publish both databases at the same applied height. Each resolver serves only its member.
         let (snapshot_publisher, snapshots) =
@@ -489,12 +506,8 @@ where
 
         // The shards engine requires at least 2 * (max(1, optimistic_views) + 2) records.
         let elector = L::default();
-        let optimistic_views = elector
-            .clone()
-            .build(provider.participants())
-            .terms()
-            .optimistic_views()
-            .get();
+        let terms = elector.clone().build(provider.participants()).terms();
+        let optimistic_views = terms.optimistic_views().get();
         let shard_records = optimistic_views
             .max(1)
             .checked_add(2)
@@ -530,11 +543,26 @@ where
             Some(committee) => application.with_mac(committee, provider.participants().clone()),
             None => application,
         };
-        let application = EngineApplication::new(
+        let application = if coded {
+            // Secondaries have no vote, but execute the same candidates.
+            let fallback = config
+                .mac_gate
+                .as_ref()
+                .map(|gate| gate.fallback.clone())
+                .unwrap_or_default();
+            application.with_coded_macs(fallback)
+        } else {
+            application
+        };
+        let proposals = Proposals::new();
+        let mut application = EngineApplication::new(
             application,
             config.finalized_hook,
             config.finalized_transactions_hook,
         );
+        if config.mac_gate.is_some() {
+            application = application.with_proposals(proposals.clone());
+        }
         let (stateful, stateful_mailbox) = Stateful::new(
             context.child("stateful"),
             StatefulConfig {
@@ -569,6 +597,15 @@ where
                 strategy: config.strategy.clone(),
                 epocher,
             },
+        );
+        let application = Gated::new(
+            context.child("mac_gate"),
+            application,
+            config.mac_gate,
+            proposals,
+            shard_mailbox.clone(),
+            provider.clone(),
+            terms,
         );
         // Simplex activity reaches marshal through the marshaled application,
         // which retires its proposal gates on finalization before forwarding.

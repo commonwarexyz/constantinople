@@ -71,6 +71,15 @@ use futures::future::{Either, ready};
 use std::{future::Future, sync::Arc, time::Duration};
 use tracing::{Instrument as _, info_span};
 
+/// The MAC rows a local proposal can select, fixed across all of its mempool refills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MacProposalMode {
+    Disabled,
+    Detached,
+    Coded,
+    Fallback,
+}
+
 pub(super) struct ProposalExecution<E, H, S>
 where
     E: Storage + Clock + Metrics + Spawner,
@@ -300,7 +309,7 @@ pub(super) async fn execute_proposal<E, C, P, H, S, I>(
     candidates: Vec<LazySignedTransaction<H>>,
     input: &mut I,
     skip_final_refill: bool,
-    mac_enabled: bool,
+    mac_mode: MacProposalMode,
 ) -> Result<ProposalExecution<E, H, S>, ExecutionError>
 where
     E: Storage + Clock + Metrics + Spawner,
@@ -345,13 +354,32 @@ where
         let accounts_span =
             info_span!("application.execute.accounts", keys = tracing::field::Empty);
         let work_size = candidates.len();
-        let (candidates_back, prepared, selection_back, touched) = strategy
+        let (candidates_back, prepared, selection_back, touched, filtered) = strategy
             .spawn(work_size, {
                 let accounts_span = accounts_span.clone();
                 let mut selection = selection;
+                let mut candidates = candidates;
                 move |s: S| {
-                    let prepared: Vec<Candidate<H::Digest>> = prepare_span.in_scope(|| {
-                        s.map_collect_vec(&candidates, |lazy| {
+                    let (prepared, filtered) = prepare_span.in_scope(|| {
+                        let count = candidates.len();
+                        // The pool can still hold rows from the other mode. Drop them before
+                        // computing the proposal's transfer plan or detached proof reservation.
+                        if matches!(mac_mode, MacProposalMode::Coded | MacProposalMode::Fallback) {
+                            candidates.retain(|lazy| {
+                                !lazy.has_approval()
+                                    && lazy.get().is_some_and(|tx| {
+                                        !tx.is_mac()
+                                            || match mac_mode {
+                                                MacProposalMode::Coded => tx.mac_fields().is_some(),
+                                                MacProposalMode::Fallback => {
+                                                    tx.has_mac_authorization()
+                                                }
+                                                _ => true,
+                                            }
+                                    })
+                            });
+                        }
+                        let prepared: Vec<_> = s.map_collect_vec(&candidates, |lazy| {
                             if lazy.has_approval() {
                                 return Candidate(None);
                             }
@@ -365,10 +393,11 @@ where
                                     )
                                 })
                             }))
-                        })
+                        });
+                        (prepared, candidates.len() != count)
                     });
                     let touched = accounts_span.in_scope(|| selection.touch(&prepared));
-                    (candidates, prepared, selection, touched)
+                    (candidates, prepared, selection, touched, filtered)
                 }
             })
             .await;
@@ -430,7 +459,11 @@ where
                 move |_: S| {
                     span.in_scope(|| {
                         let applied = selection.apply(&prepared);
-                        let mut included = if mac_enabled {
+                        let detached = matches!(
+                            mac_mode,
+                            MacProposalMode::Detached | MacProposalMode::Fallback
+                        );
+                        let mut included = if detached {
                             approval::reservation(&candidates)
                         } else {
                             0
@@ -455,7 +488,7 @@ where
                                 dropped += size;
                                 // A dropped MAC payment becomes a positional hole in the
                                 // group proof. Keep its raw bytes reserved for this refill.
-                                if is_mac {
+                                if is_mac && mac_mode != MacProposalMode::Coded {
                                     included += size;
                                 }
                             }
@@ -482,7 +515,7 @@ where
         // The mempool serves whole batches while they fit the headroom it is told about, so a
         // non-empty round that kept every candidate left less headroom than its next batch and
         // another request would come back empty unless the pool was dry and refilled meanwhile.
-        if skip_final_refill && dropped_bytes == 0 {
+        if skip_final_refill && dropped_bytes == 0 && !filtered {
             break;
         }
 

@@ -131,6 +131,9 @@ pub struct ValidatorConfig {
     /// Whether local MAC transactions are enabled throughout the deployment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_mac_enabled: bool,
+    /// Use the single coded body and gate follower votes on signed MAC reports.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coded_macs: bool,
     /// Hex-encoded X25519 secret, present only on MAC-enabled primaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_private_key: Option<String>,
@@ -566,8 +569,16 @@ fn decode_with_network(
     let mac = decode_mac(&config, &primary_participants, &public_key);
     // A node can sign only for its own registered voting trees.
     let encoded = decode_hex("vote_schedule", &config.vote_schedule);
-    let mut schedule: Schedule = Schedule::decode_cfg(Copying(&encoded), &config.num_validators)
-        .expect("invalid voting schedule");
+    let mut schedule: Schedule = if config.coded_macs {
+        assert!(
+            mac.mac_committee.is_some(),
+            "coded MACs require a report committee"
+        );
+        Schedule::decode_coded_macs(&encoded, config.num_validators)
+    } else {
+        Schedule::decode_cfg(Copying(&encoded), &config.num_validators)
+    }
+    .expect("invalid voting schedule");
     let peers = |names: Vec<Identity>| -> Map<Identity, Address> {
         names
             .into_iter()
@@ -941,6 +952,7 @@ mod tests {
                 mac_enabled: false,
                 mac_key_cache: super::default_mac_key_cache(),
                 local_mac_enabled: false,
+                coded_macs: false,
                 tag_private_key: None,
                 primary_tag_keys: Vec::new(),
                 report_private_key: None,
@@ -984,6 +996,7 @@ mod tests {
                 mac_enabled: false,
                 mac_key_cache: super::default_mac_key_cache(),
                 local_mac_enabled: false,
+                coded_macs: false,
                 tag_private_key: None,
                 primary_tag_keys: Vec::new(),
                 report_private_key: None,

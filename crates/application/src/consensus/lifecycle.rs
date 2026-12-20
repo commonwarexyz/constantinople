@@ -5,7 +5,8 @@ use super::{
     body::{verify_authentication, wait_for_timestamp},
     db::MerkleizedDatabases,
     execution::{
-        apply_prepared_body, commitments_match, execute_body, execute_proposal, prepare_lazy,
+        MacProposalMode, apply_prepared_body, commitments_match, execute_body, execute_proposal,
+        prepare_lazy,
     },
     history::parent_transactions_inactivity_floor,
     invalid, reject_verify, time,
@@ -29,7 +30,10 @@ use constantinople_primitives::{
 };
 use futures::TryFutureExt as _;
 use rand::{CryptoRng, Rng};
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, atomic::Ordering},
+};
 use tracing::{Instrument as _, error, info, info_span, warn};
 
 impl<E, H, C, S, P, I, St> Application<E, H, C, S, P, I, St>
@@ -86,6 +90,14 @@ where
             return Ok(None);
         }
 
+        // Hold the admission mode fixed even if fallback starts during a mempool refill.
+        let mac_mode = match &self.coded_macs {
+            Some(fallback) if fallback.load(Ordering::Acquire) => MacProposalMode::Fallback,
+            Some(_) => MacProposalMode::Coded,
+            None if self.mac.is_some() => MacProposalMode::Detached,
+            None => MacProposalMode::Disabled,
+        };
+
         // Select from the mempool, then execute the selection best effort
         // against the parent's state: anything inapplicable there fails its
         // position or balance check and is dropped, and the block tops up from
@@ -106,7 +118,7 @@ where
             seed,
             input,
             self.skip_final_refill,
-            self.mac.is_some(),
+            mac_mode,
         )
         .await?;
 
@@ -150,9 +162,16 @@ where
             };
             let namespace = self.transaction_namespace;
             let mut body = execution.body;
+            let body_size = execution.body_size;
             let Some(result) = self
                 .strategy
                 .spawn(body.len(), move |strategy| {
+                    if mac_mode == MacProposalMode::Coded {
+                        return approval::verify_coded(
+                            namespace, &body, &committee, proposer, &strategy,
+                        )
+                        .then_some((body, body_size));
+                    }
                     (approval::attach(Arc::make_mut(&mut body).as_mut_slice())
                         && approval::verify(namespace, &body, &committee, proposer, &strategy))
                     .then(|| {
@@ -284,6 +303,7 @@ where
             self.transaction_namespace,
             Arc::clone(&body),
             self.mac_proposer(&header.context.leader),
+            self.coded_macs.is_some(),
             &self.strategy,
         );
 

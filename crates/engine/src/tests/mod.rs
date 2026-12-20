@@ -411,6 +411,7 @@ impl EngineDefinition for TestEngineDefinition {
                     probe: probe_mailbox.clone(),
                     simplex_observer: None,
                     mac_committee: None,
+                    mac_gate: None,
                     finalized_hook: None,
                     finalized_transactions_hook: None,
                 },

@@ -322,9 +322,11 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             .map(|(_, view_clock)| view_clock.clone());
         let relayer_observer = relayer_view.map(|(observer, _)| observer);
 
+        let mut mac_gate = None;
         let mac_service = if let Some(channel) = mac_channel {
             let peers = decoded.schedule.participants().clone();
             let setup = mac::Setup {
+                coded: decoded.schedule.coded_macs(),
                 me: peers
                     .index(&decoded.public_key)
                     .expect("primary belongs to committee"),
@@ -340,15 +342,15 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 key_cache_size: decoded.mac_key_cache,
                 transaction_budget,
             };
-            Some(
-                mac::open(
-                    context.child("mac"),
-                    setup,
-                    channel,
-                    ingress_strategy.clone(),
-                )
-                .await,
+            let (admission, authorizer, gate, task) = mac::open(
+                context.child("mac"),
+                setup,
+                channel,
+                ingress_strategy.clone(),
             )
+            .await;
+            mac_gate = gate;
+            Some((admission, authorizer, task))
         } else {
             None
         };
@@ -478,6 +480,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 probe: Some(probe_mailbox.clone()),
                 simplex_observer: relayer_observer,
                 mac_committee: decoded.mac_committee,
+                mac_gate,
                 finalized_hook,
                 finalized_transactions_hook: evidence.as_ref().map(Evidence::hook),
             },

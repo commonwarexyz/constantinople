@@ -11,8 +11,12 @@ use commonware_codec::{Buf, DecodeExt, EncodeSize, Error, FixedSize, Read, ReadE
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::Participant;
-use constantinople_auth::approval::{Certificate, Committee, Id, MAX_BATCH};
-use std::{collections::HashSet, fmt, ops::Range, sync::Arc};
+use constantinople_auth::{
+    Tags,
+    approval::{Certificate, Committee, Id, MAX_BATCH},
+    local::VALIDATORS,
+};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 /// Maximum number of MAC transactions a block may apply.
 pub const MAX_BLOCK_MACS: usize = constantinople_auth::MAX_ENTRIES;
@@ -46,18 +50,35 @@ struct Batch {
     certificate: Certificate,
 }
 
-/// A transaction's position in its admitted batch. This token is never written to the wire.
+/// A transaction's position in its admitted detached-approval batch.
 #[derive(Clone)]
-pub(crate) struct Authorization {
+pub(crate) struct BatchAuthorization {
     batch: Arc<Batch>,
     position: u16,
 }
 
-impl fmt::Debug for Authorization {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Authorization")
-            .field("position", &self.position)
-            .finish_non_exhaustive()
+/// Private in-memory MAC metadata attached on the proposer and never written to the wire.
+#[derive(Clone)]
+pub(crate) enum Authorization {
+    /// Position in an admitted detached-approval batch.
+    Batch(BatchAuthorization),
+    /// Proposer-only private MAC fields for single RS-coded blocks.
+    Fields(Arc<Tags>),
+}
+
+impl Authorization {
+    pub(crate) const fn batch(&self) -> Option<&BatchAuthorization> {
+        match self {
+            Self::Batch(batch) => Some(batch),
+            Self::Fields(_) => None,
+        }
+    }
+
+    pub(crate) fn mac_fields(&self) -> Option<&Tags> {
+        match self {
+            Self::Batch(_) => None,
+            Self::Fields(fields) => Some(fields),
+        }
     }
 }
 
@@ -106,10 +127,10 @@ pub fn authorize<H: Hasher>(
         certificate,
     });
     for (position, tx) in rows.iter_mut().enumerate() {
-        tx.authorization = Some(Authorization {
+        tx.authorization = Some(Authorization::Batch(BatchAuthorization {
             batch: Arc::clone(&batch),
             position: position as u16,
-        });
+        }));
     }
     Some(rows)
 }
@@ -136,7 +157,7 @@ impl Selection<'_> {
                 .iter()
                 .map(|row| {
                     row.get()
-                        .and_then(|tx| tx.authorization.as_ref())
+                        .and_then(SignedTransaction::batch_authorization)
                         .expect("selection holds only authorized rows")
                         .position
                 })
@@ -161,13 +182,12 @@ fn selections<H: Hasher>(body: &[LazySignedTransaction<H>]) -> Option<Vec<Select
             return None;
         }
         let tx = row.get()?;
-        let Some(authorization) = &tx.authorization else {
+        let Some(BatchAuthorization { batch, position }) = tx.batch_authorization() else {
             if tx.is_mac() {
                 return None;
             }
             continue;
         };
-        let Authorization { batch, position } = authorization;
         let current = groups
             .last_mut()
             .filter(|group| group.rows.end == index && Arc::ptr_eq(group.batch, batch));
@@ -358,7 +378,7 @@ fn verify_mixed<H: Hasher>(
         // complete signed order (including the omitted rows) and compare the
         // exact certificate before reusing the collector's signature checks.
         // The admission constructor required every original row to pass.
-        if tx.authorization.as_ref().is_some_and(|auth| {
+        if tx.batch_authorization().is_some_and(|auth| {
             auth.batch.certificate == proof.certificate
                 && auth
                     .batch
@@ -383,6 +403,80 @@ fn verify_mixed<H: Hasher>(
         body = &body[kept..];
     }
 
+    verify_signatures(namespace, &wots, |tx| Some(*tx), strategy).then_some(())
+}
+
+/// Verifies WOTS+C signatures and bare MAC structure for a single RS-coded block body.
+///
+/// Every frame must carry no detached approval evidence, every WOTS+C transaction must pass full
+/// signature verification, and every MAC transaction must be a bare canonical 81-byte frame using
+/// an enabled MAC mode, a valid committee proposer ordinal, a local proposer ordinal matching
+/// `proposer` (the elected header leader), unique MAC digests across the block, and at most
+/// [`MAX_BLOCK_MACS`] MAC rows in aggregate.
+///
+/// # Security
+///
+/// This function validates only block structure and WOTS+C signatures. It does **not** verify
+/// cryptographic MAC authorization; callers MUST additionally gate 41 authenticated voter reports
+/// before follower notarization.
+pub fn verify_coded<H: Hasher>(
+    namespace: &[u8],
+    body: &[LazySignedTransaction<H>],
+    committee: &Committee,
+    proposer: Participant,
+    strategy: &impl Strategy,
+) -> bool {
+    verify_coded_inner(namespace, body, committee, proposer, strategy).is_some()
+}
+
+fn verify_coded_inner<H: Hasher>(
+    namespace: &[u8],
+    body: &[LazySignedTransaction<H>],
+    committee: &Committee,
+    proposer: Participant,
+    strategy: &impl Strategy,
+) -> Option<()> {
+    let mut macs = HashSet::new();
+    let mut wots = Vec::new();
+
+    for row in body {
+        if row.has_approval() {
+            return None;
+        }
+        let tx = row.get()?;
+        if !tx.is_mac() {
+            wots.push(tx);
+            continue;
+        }
+        if usize::from(proposer) >= VALIDATORS
+            || row.payload_size() != SignedTransaction::<H>::MIN_SIZE
+            || !tx.value().valid_action()
+        {
+            return None;
+        }
+        let local = tx.is_local_mac();
+        if !committee.supports(local) {
+            return None;
+        }
+        let sender = tx.value().sender()?;
+        if local {
+            if sender.as_local_mac()?.1 != proposer {
+                return None;
+            }
+        } else if sender.as_x25519().is_none() {
+            return None;
+        }
+        if macs.len() >= MAX_BLOCK_MACS {
+            return None;
+        }
+        if !macs.insert(digest(tx)?) {
+            return None;
+        }
+    }
+
+    if wots.is_empty() {
+        return Some(());
+    }
     verify_signatures(namespace, &wots, |tx| Some(*tx), strategy).then_some(())
 }
 
@@ -736,5 +830,338 @@ mod tests {
         assert!(Lazy::read(&mut wire).is_err());
         assert_eq!(wire.len(), payload_size);
         assert!(!accepted(&[wots]));
+    }
+
+    fn committee_with_modes(macs: bool, local_macs: bool) -> Committee {
+        let (base, secrets) = committee();
+        let keys = secrets.iter().map(Signer::public_key).collect();
+        Committee::new(base.network(), keys, macs, local_macs).unwrap()
+    }
+
+    fn sample_tags(seed: u8, bits: u32) -> Tags {
+        let mut tags = Tags::with_capacity(bits, 3);
+        for slot in 0..3 {
+            let key = PrivateKey::from([seed.wrapping_add(slot); 32]);
+            let shared = key
+                .with_validator(b"coded-test", &key.public_key())
+                .unwrap();
+            let tag = shared
+                .tag
+                .tag(Participant::new(u32::from(slot)), &[seed; 32], bits);
+            tags.push(&tag);
+        }
+        tags
+    }
+
+    fn accepted_coded(body: &[Lazy]) -> bool {
+        verify_coded(
+            TRANSACTION_NAMESPACE,
+            body,
+            &committee().0,
+            PROPOSER,
+            &Sequential,
+        )
+    }
+
+    #[test]
+    fn coded_body_keeps_proposer_fields_through_pack_filter_and_reorder_with_zero_reservation() {
+        let short_tags0 = sample_tags(0x10, 21);
+        let short_tags1 = sample_tags(0x20, 21);
+        let local_tags0 = sample_tags(0x30, 96);
+        let local_tags1 = sample_tags(0x40, 96);
+
+        let bare_short0 = mac(false, 0, PROPOSER);
+        let bare_local1 = mac(true, 1, PROPOSER);
+        let wots_row = Lazy::new(wots());
+        let wots_wire = wots_row.encode();
+
+        let mut offered = vec![
+            Lazy::new(bare_short0.clone().with_mac_fields(short_tags0.clone())),
+            Lazy::new(mac(false, 1, PROPOSER).with_mac_fields(short_tags1)),
+            Lazy::new(mac(true, 0, PROPOSER).with_mac_fields(local_tags0)),
+            Lazy::new(bare_local1.clone().with_mac_fields(local_tags1.clone())),
+        ];
+        let short0_ptr = core::ptr::from_ref(offered[0].get().unwrap().mac_fields().unwrap());
+        let local1_ptr = core::ptr::from_ref(offered[3].get().unwrap().mac_fields().unwrap());
+
+        // Coded MACs require zero detached reservation and refuse detached attach.
+        assert_eq!(reservation(&offered), 0);
+        assert!(!attach(&mut offered));
+        assert!(offered.iter().all(|row| !row.has_approval()));
+
+        // Mempool packs canonical bytes; proposer filters, reorders with WOTS+C, and repacks.
+        Lazy::pack(&mut offered);
+        let mut body = vec![offered[3].clone(), wots_row, offered[0].clone()];
+        drop(offered);
+        Lazy::pack(&mut body);
+
+        assert_eq!(reservation(&body), 0);
+        assert!(!attach(&mut body));
+        assert!(body.iter().all(|row| !row.has_approval()));
+        assert_eq!(body[0].encoded_signed_transaction().len(), 81);
+        assert_eq!(body[0].encode_size(), 82);
+        assert_eq!(body[0].encode()[0], 81);
+        assert_eq!(body[1].encode(), wots_wire);
+        assert_eq!(body[2].encoded_signed_transaction().len(), 81);
+        assert_eq!(body[2].encode_size(), 82);
+        assert_eq!(body[2].encode()[0], 81);
+
+        // Private fields survive packing, filtering, and reordering via Arc without leaking.
+        let kept_local = body[0].get().unwrap();
+        let kept_short = body[2].get().unwrap();
+        assert_eq!(kept_local.mac_fields(), Some(&local_tags1));
+        assert_eq!(kept_short.mac_fields(), Some(&short_tags0));
+        assert!(core::ptr::eq(kept_local.mac_fields().unwrap(), local1_ptr));
+        assert!(core::ptr::eq(kept_short.mac_fields().unwrap(), short0_ptr));
+        assert_eq!(kept_local, &bare_local1);
+        assert_eq!(kept_short, &bare_short0);
+        assert_eq!(kept_local.message_digest(), bare_local1.message_digest());
+        assert_eq!(kept_short.message_digest(), bare_short0.message_digest());
+        assert_eq!(format!("{kept_local:?}"), format!("{bare_local1:?}"));
+        assert_eq!(format!("{kept_short:?}"), format!("{bare_short0:?}"));
+        assert!(body[1].get().unwrap().mac_fields().is_none());
+
+        // Bare coded MACs are accepted only by verify_coded, never by verify or WOTS batch.
+        assert!(accepted_coded(&body));
+        assert!(!accepted(&body));
+        assert!(!verify_transaction_batch(
+            TRANSACTION_NAMESPACE,
+            &body,
+            &Sequential
+        ));
+
+        // Wire round trip keeps the canonical bytes and drops all proposer-only private fields.
+        let wire = body.encode();
+        let decoded = Vec::<Lazy>::decode_range(wire.clone(), 0..=3).unwrap();
+        assert_eq!(decoded.encode(), wire);
+        assert_eq!(decoded, body);
+        assert_eq!(reservation(&decoded), 0);
+        for row in &decoded {
+            assert!(!row.has_approval());
+            assert!(row.get().unwrap().mac_fields().is_none());
+        }
+        assert!(accepted_coded(&decoded));
+        assert!(!accepted(&decoded));
+        assert!(!verify_transaction_batch(
+            TRANSACTION_NAMESPACE,
+            &decoded,
+            &Sequential
+        ));
+    }
+
+    #[test]
+    fn verify_coded_enforces_modes_proposer_uniqueness_and_aggregate_cap() {
+        let wots_only = vec![Lazy::new(wots())];
+        let short_only = vec![Lazy::new(mac(false, 0, PROPOSER))];
+        let local_only = vec![Lazy::new(mac(true, 0, PROPOSER))];
+        let mixed = vec![
+            Lazy::new(mac(false, 0, PROPOSER)),
+            Lazy::new(wots()),
+            Lazy::new(mac(true, 1, PROPOSER)),
+        ];
+
+        // Disabled deployment accepts empty and WOTS-only bodies, rejects all MAC rows.
+        let disabled = committee_with_modes(false, false);
+        assert!(verify_coded::<Blake3>(
+            TRANSACTION_NAMESPACE,
+            &[],
+            &disabled,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(verify_coded(
+            TRANSACTION_NAMESPACE,
+            &wots_only,
+            &disabled,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &short_only,
+            &disabled,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &local_only,
+            &disabled,
+            PROPOSER,
+            &Sequential
+        ));
+
+        // Mode-specific committees accept only their enabled MAC mode.
+        let short_committee = committee_with_modes(true, false);
+        assert!(verify_coded(
+            TRANSACTION_NAMESPACE,
+            &short_only,
+            &short_committee,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &local_only,
+            &short_committee,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &mixed,
+            &short_committee,
+            PROPOSER,
+            &Sequential
+        ));
+
+        let local_committee = committee_with_modes(false, true);
+        assert!(verify_coded(
+            TRANSACTION_NAMESPACE,
+            &local_only,
+            &local_committee,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &short_only,
+            &local_committee,
+            PROPOSER,
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &mixed,
+            &local_committee,
+            PROPOSER,
+            &Sequential
+        ));
+
+        // Wrong local proposer and out-of-roster proposer are rejected.
+        let wrong_local = vec![Lazy::new(mac(true, 0, Participant::new(8)))];
+        assert!(!accepted_coded(&wrong_local));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &local_only,
+            &committee().0,
+            Participant::new(8),
+            &Sequential
+        ));
+        assert!(!verify_coded(
+            TRANSACTION_NAMESPACE,
+            &short_only,
+            &committee().0,
+            Participant::new(VALIDATORS as u32),
+            &Sequential
+        ));
+
+        // Duplicate MAC digests fail whether adjacent or separated by WOTS+C rows.
+        for local in [false, true] {
+            let row = Lazy::new(mac(local, 9, PROPOSER));
+            assert!(!accepted_coded(&[row.clone(), row.clone()]));
+            assert!(!accepted_coded(&[row.clone(), Lazy::new(wots()), row]));
+        }
+
+        // Aggregate MAX_BLOCK_MACS holds across mixed short and local MAC rows.
+        let short_sender = TransactionPublicKey::x25519([3; 32].into());
+        let local_sender = TransactionPublicKey::local_mac([3; 32].into(), PROPOSER);
+        let recipient = AccountKey::from([4; 32]);
+        let half = MAX_BLOCK_MACS / 2;
+        let capped: Vec<_> = (0..=MAX_BLOCK_MACS)
+            .map(|index| {
+                let sender = if index < half {
+                    short_sender.clone()
+                } else {
+                    local_sender.clone()
+                };
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+                let tx = Transaction::mac(sender, recipient, NonZeroU64::MIN, index as u64);
+                Lazy::new(Tx::new_mac(Sealed::new_unchecked(tx, id.into())))
+            })
+            .collect();
+        assert!(accepted_coded(&capped[..MAX_BLOCK_MACS]));
+        assert!(!accepted_coded(&capped));
+    }
+
+    #[test]
+    fn verify_coded_rejects_malformed_rows_bad_wots_and_detached_evidence() {
+        let valid_wots = wots();
+        let valid_mixed = vec![
+            Lazy::new(mac(false, 0, PROPOSER)),
+            Lazy::new(valid_wots.clone()),
+            Lazy::new(mac(true, 1, PROPOSER)),
+        ];
+        assert!(accepted_coded(&valid_mixed));
+        assert!(!verify_coded(
+            b"wrong-namespace",
+            &valid_mixed,
+            &committee().0,
+            PROPOSER,
+            &Sequential
+        ));
+
+        // Mutating a WOTS+C signature byte in a mixed coded body fails verification.
+        let mut bad_wots_bytes = valid_wots.encode().to_vec();
+        *bad_wots_bytes.last_mut().unwrap() ^= 1;
+        let mut bad_wots_frame = Vec::new();
+        bad_wots_bytes.len().write(&mut bad_wots_frame);
+        bad_wots_frame.extend_from_slice(&bad_wots_bytes);
+        let bad_wots = Lazy::decode(Bytes::from(bad_wots_frame)).unwrap();
+        assert!(!accepted_coded(&[
+            Lazy::new(mac(false, 0, PROPOSER)),
+            bad_wots,
+            Lazy::new(mac(true, 1, PROPOSER)),
+        ]));
+
+        // A malformed deferred frame (zero payment value) in a mixed body fails.
+        let mut malformed_bytes = mac(false, 2, PROPOSER).encode().to_vec();
+        malformed_bytes[65..73].fill(0);
+        let mut malformed_frame = Vec::new();
+        malformed_bytes.len().write(&mut malformed_frame);
+        malformed_frame.extend_from_slice(&malformed_bytes);
+        let malformed = Lazy::decode(Bytes::from(malformed_frame)).unwrap();
+        assert!(!accepted_coded(&[
+            Lazy::new(mac(true, 0, PROPOSER)),
+            malformed,
+        ]));
+
+        // Detached evidence is accepted only by verify, never by verify_coded.
+        let raw: Vec<_> = (0..2).map(|nonce| mac(true, nonce, PROPOSER)).collect();
+        let cert = certificate(&raw, &[true; 2]);
+        assert!(!raw[0].has_mac_authorization());
+        assert!(!valid_wots.has_mac_authorization());
+        let rows = authorize(raw.clone(), cert.clone()).unwrap();
+        assert!(rows[0].has_mac_authorization());
+        assert!(rows[0].mac_fields().is_none());
+        let mut detached = select(&rows, &[0, 1]);
+        assert!(attach(&mut detached));
+        assert!(accepted(&detached));
+        assert!(!accepted_coded(&detached));
+        let detached_wire = Vec::<Lazy>::decode_range(detached.encode(), 0..=2).unwrap();
+        assert!(accepted(&detached_wire));
+        assert!(!accepted_coded(&detached_wire));
+
+        // Detached evidence on a WOTS+C frame is also rejected by verify_coded.
+        let mut tainted_wots = Lazy::new(valid_wots);
+        tainted_wots.approval = detached[0].approval.clone();
+        assert!(!accepted_coded(&[tainted_wots]));
+
+        // A transaction with private MAC fields cannot enter detached authorize.
+        let with_fields = vec![
+            raw[0].clone().with_mac_fields(sample_tags(1, 96)),
+            raw[1].clone(),
+        ];
+        assert!(authorize(with_fields, cert).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "detached approval authorization")]
+    fn with_mac_fields_rejects_detached_authorized_transaction() {
+        let raw = vec![mac(true, 0, PROPOSER)];
+        let cert = certificate(&raw, &[true]);
+        let authorized = authorize(raw, cert).unwrap().pop().unwrap();
+        let _ = authorized.with_mac_fields(sample_tags(7, 96));
     }
 }

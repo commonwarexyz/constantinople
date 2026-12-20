@@ -213,8 +213,10 @@ pub(crate) type ShardsMailbox<H, P> = shards::Mailbox<EngineBlock<H, P>, ReedSol
 
 /// Reporter combinator that fans simplex activity to the marshaled
 /// application and an optional external observer.
-pub(crate) type SimplexReporter<E, H, P, V, I, St, O> =
-    Reporters<MarshaledApp<E, H, P, V, I, St>, O>;
+pub(crate) type VotingApp<E, H, P, V, I, St> =
+    crate::mac_gate::Gated<E, H, P, V, MarshaledApp<E, H, P, V, I, St>>;
+
+pub(crate) type SimplexReporter<E, H, P, V, I, St, O> = Reporters<VotingApp<E, H, P, V, I, St>, O>;
 
 pub(crate) type SimplexEngine<E, B, H, P, V, L, St, I, O> = simplex::Engine<
     E,
@@ -222,8 +224,8 @@ pub(crate) type SimplexEngine<E, B, H, P, V, L, St, I, O> = simplex::Engine<
     L,
     B,
     EngineCommitment<H, P>,
-    MarshaledApp<E, H, P, V, I, St>,
-    MarshaledApp<E, H, P, V, I, St>,
+    VotingApp<E, H, P, V, I, St>,
+    VotingApp<E, H, P, V, I, St>,
     SimplexReporter<E, H, P, V, I, St, O>,
     St,
 >;

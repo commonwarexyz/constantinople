@@ -189,6 +189,9 @@ pub(crate) struct GenerateArgs {
     /// Enable local MAC transactions on a 50-primary deployment.
     #[arg(long)]
     local_mac: bool,
+    /// Reuse the erasure-coded block for MAC approval in a distinct voting domain.
+    #[arg(long)]
+    coded_macs: bool,
     /// Transaction authentication used by the spammer.
     #[arg(long, value_enum, default_value_t = SpammerMode::Signatures)]
     spammer_mode: SpammerMode,
@@ -546,6 +549,8 @@ pub(crate) struct ValidatorConfig {
     /// Whether local MAC transactions are enabled throughout the deployment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_mac_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    coded_macs: bool,
     /// Hex-encoded X25519 secret, present only on MAC-enabled primaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tag_private_key: Option<String>,
@@ -902,6 +907,10 @@ pub(crate) fn validate_generate_args(args: &GenerateArgs) {
     assert!(
         !args.spammer || args.relayer,
         "--spammer requires --relayer"
+    );
+    assert!(
+        !args.coded_macs || args.mac_enabled() || args.local_mac_enabled(),
+        "--coded-macs requires a MAC mode"
     );
     assert!(
         !(args.mac_enabled() || args.local_mac_enabled())

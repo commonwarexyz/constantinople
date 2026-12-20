@@ -20,6 +20,7 @@ pub(super) fn verify_authentication<H, St>(
     namespace: &'static [u8],
     body: PreparedBody<H>,
     mac: Option<(Arc<Committee>, Participant)>,
+    coded_macs: bool,
     strategy: &St,
 ) -> impl Future<Output = Result<()>> + Send + 'static
 where
@@ -34,12 +35,24 @@ where
             if !preload_transaction_slice(transactions, &strategy) {
                 return Err(MALFORMED_TRANSACTION);
             }
-            if let Some((committee, proposer)) = mac
-                && transactions.iter().any(LazySignedTransaction::has_approval)
-            {
-                return approval::verify(namespace, transactions, &committee, proposer, &strategy)
-                    .then_some(())
-                    .ok_or(INVALID_APPROVAL);
+            if let Some((committee, proposer)) = mac {
+                // A proof anywhere requires detached verification of every MAC. A bare body
+                // in a coded deployment gets a structural check before the outer vote gate.
+                let has_proofs = transactions.iter().any(LazySignedTransaction::has_approval);
+                if has_proofs || coded_macs {
+                    let valid = if has_proofs {
+                        approval::verify(namespace, transactions, &committee, proposer, &strategy)
+                    } else {
+                        approval::verify_coded(
+                            namespace,
+                            transactions,
+                            &committee,
+                            proposer,
+                            &strategy,
+                        )
+                    };
+                    return valid.then_some(()).ok_or(INVALID_APPROVAL);
+                }
             }
             verify_transaction_batch::<H, _>(namespace, transactions, &strategy)
                 .then_some(())
@@ -108,8 +121,13 @@ mod tests {
 
             // Start verification, then drop the caller's body and the future
             // while the job is still queued.
-            let future =
-                verify_authentication(b"queued-body-test", Arc::clone(&body), None, &strategy);
+            let future = verify_authentication(
+                b"queued-body-test",
+                Arc::clone(&body),
+                None,
+                false,
+                &strategy,
+            );
 
             drop(body);
             drop(future);

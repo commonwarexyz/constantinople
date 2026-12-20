@@ -46,6 +46,7 @@ where
     St: Strategy,
 {
     inner: InnerApplication<E, H, P, V, I, St>,
+    proposals: Option<crate::mac_gate::Proposals<H, P>>,
     finalized_hook: Option<FinalizedHookFn<EngineCommitment<H, P>, H, P>>,
     transactions_hook: Option<FinalizedTransactionsHookFn<EngineCommitment<H, P>, H, P>>,
 }
@@ -110,9 +111,23 @@ where
     ) -> Self {
         Self {
             inner,
+            proposals: None,
             finalized_hook,
             transactions_hook,
         }
+    }
+
+    pub(crate) fn with_proposals(mut self, proposals: crate::mac_gate::Proposals<H, P>) -> Self {
+        self.proposals = Some(proposals);
+        self
+    }
+
+    fn stage(&self, block: ApplicationBlock<H, P>) -> EngineBlock<H, P> {
+        let block = EngineBlock::from(block);
+        if let Some(cache) = &self.proposals {
+            cache.insert(block.clone());
+        }
+        block
     }
 }
 
@@ -127,6 +142,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            proposals: self.proposals.clone(),
             finalized_hook: self.finalized_hook.clone(),
             transactions_hook: self.transactions_hook.clone(),
         }
@@ -245,7 +261,7 @@ where
             .prepare(context, InnerAncestry::new(ancestry), batches, input)
             .await?
             .map(|proposed| Proposed {
-                block: proposed.block.into(),
+                block: self.stage(proposed.block),
                 merkleized: proposed.merkleized,
             }))
     }
@@ -262,7 +278,7 @@ where
             .propose(context, InnerAncestry::new(ancestry), batches, input)
             .await?;
         Ok(proposed.map(|proposed| Proposed {
-            block: proposed.block.into(),
+            block: self.stage(proposed.block),
             merkleized: proposed.merkleized,
         }))
     }

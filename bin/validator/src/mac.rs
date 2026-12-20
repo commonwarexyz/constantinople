@@ -1,10 +1,11 @@
 //! Collect transaction reports independently of WOTS+C consensus votes.
 //!
 //! The HTTP handler hands off only channel-authenticated, admitted batches.
-//! Each voter receives the common transaction bytes plus its own column. It
-//! authenticates the requester by the peer channel, never by a claimed ordinal.
-//! A quorum's reports travel with the selected transactions in the proposal.
+//! In the default path voters authorize batches before block construction.
+//! In the coded path voters join private columns to reconstructed proposals.
+//! Both paths use the same durable, single-writer voter.
 
+mod coded;
 mod dispersal;
 mod voter;
 
@@ -37,7 +38,10 @@ use constantinople_mempool::webserver::{Admission, Authorizer, LocalAdmission};
 use constantinople_primitives::{SignedTransaction, approval, epoch::Identity};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -59,6 +63,7 @@ type Transaction = SignedTransaction<Blake3>;
 type Upload = Vec<(Transaction, Tags)>;
 
 pub struct Setup {
+    pub coded: bool,
     pub me: Participant,
     pub peers: Set<Identity>,
     pub secret: PrivateKey,
@@ -434,6 +439,7 @@ impl<S: Sender<Name = Identity>, St: Strategy> Proposer<S, St> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive(
     mut receiver: impl Receiver<Name = Identity>,
     peers: Set<Identity>,
@@ -442,6 +448,7 @@ async fn receive(
     me: Participant,
     mut sender: impl Sender<Name = Identity>,
     transport: dispersal::Metrics,
+    router: Option<coded::Router>,
 ) {
     let mut parts = dispersal::Parts::default();
     while let Ok((peer, mut bytes)) = receiver.recv().await {
@@ -449,6 +456,11 @@ async fn receive(
             continue;
         };
         match u8::read(&mut bytes) {
+            Ok(kind @ (coded::COLUMN | coded::REPORT)) => {
+                if let Some(router) = &router {
+                    router.receive(peer, kind, bytes);
+                }
+            }
             Ok(COLUMN) => {
                 // A full queue drops an unanswered request, never a decision.
                 // Requests include at most one 81-byte transfer and 96 bits of
@@ -499,9 +511,15 @@ struct Responder<E: Context, S, St> {
 }
 
 impl<E: Context, S: Sender<Name = Identity>, St: Strategy> Responder<E, S, St> {
-    async fn run(mut self, inbox: Arc<Inbox>) {
+    async fn run(mut self, inbox: Arc<Inbox>, mut coded: Option<coded::Writer<S>>) {
         loop {
-            let inputs = inbox.next().await;
+            let inputs = tokio::select! {
+                jobs = coded::Writer::next(&mut coded) => {
+                    self.answer_block(jobs, &coded.as_ref().expect("coded work has a writer").net).await;
+                    continue;
+                }
+                inputs = inbox.next() => inputs,
+            };
             let requests = self
                 .strategy
                 .spawn(inputs.len(), move |strategy| {
@@ -548,6 +566,35 @@ impl<E: Context, S: Sender<Name = Identity>, St: Strategy> Responder<E, S, St> {
             }
         }
     }
+
+    async fn answer_block(&mut self, jobs: Vec<coded::Work>, net: &coded::Network<S>) {
+        let (binding, requests): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .map(|job| ((job.id, job.batch), job.request))
+            .unzip();
+        let start = Instant::now();
+        let reports = self.voter.block_reports(requests, &self.strategy).await;
+        self.report_duration.observe(start.elapsed().as_secs_f64());
+        self.report_batches.inc_by(reports.len() as u64);
+        self.score_count.set(self.voter.score_count() as i64);
+        let signer = self.signer.clone();
+        let me = self.me;
+        let inputs: Vec<_> = binding.into_iter().zip(reports).collect();
+        let votes = self
+            .strategy
+            .spawn(inputs.len(), move |st| {
+                st.map_collect_vec(inputs, |((id, expected), report)| {
+                    let (batch, report) = report?;
+                    // The voter independently recomputes the ordered batch from
+                    // the rows evaluated at each column position.
+                    (batch == expected).then(|| (id, Vote::sign_coded(&signer, me, &id, report)))
+                })
+            })
+            .await;
+        for (id, vote) in votes.into_iter().flatten() {
+            net.multicast(id, vote);
+        }
+    }
 }
 
 /// Open all durable state before allowing any client or voter requests.
@@ -556,7 +603,12 @@ pub async fn open<E, S, R, St>(
     setup: Setup,
     (sender, receiver): (S, R),
     strategy: St,
-) -> (Admission, Authorizer<Blake3>, CriticalTask)
+) -> (
+    Admission,
+    Authorizer<Blake3>,
+    Option<constantinople_engine::MacGate<Blake3, Identity>>,
+    CriticalTask,
+)
 where
     E: Context,
     S: Sender<Name = Identity>,
@@ -564,6 +616,7 @@ where
     St: Strategy,
 {
     let Setup {
+        coded,
         me,
         peers,
         secret,
@@ -628,6 +681,21 @@ where
     });
     let pending = Pending::default();
     let transport = dispersal::Metrics::new(&context);
+    let fallback = Arc::new(AtomicBool::new(!coded));
+    let (gate, writer) = if coded {
+        let (gate, writer) = coded::open(
+            &context,
+            me,
+            peers.clone(),
+            sender.clone(),
+            strategy.clone(),
+            committee.clone(),
+            fallback.clone(),
+        );
+        (Some(gate), Some(writer))
+    } else {
+        (None, None)
+    };
     let collector = Arc::new(Proposer {
         me,
         peers: peers.clone(),
@@ -655,7 +723,18 @@ where
     });
     let authorizer = Authorizer::new(move |rows| {
         let collector = collector.clone();
-        async move { collector.authorize(rows).await }
+        let certified = fallback.load(Ordering::Acquire);
+        async move {
+            if certified {
+                return collector.authorize(rows).await;
+            }
+            // Admission has already authenticated the client and durably
+            // committed the screen. Authorization waits for the exact block.
+            Ok(rows
+                .into_iter()
+                .map(|(tx, fields)| tx.with_mac_fields(fields))
+                .collect())
+        }
     });
     let responder = Responder {
         voter,
@@ -689,15 +768,16 @@ where
         me,
         sender,
         transport,
+        writer.as_ref().map(|writer| writer.net.router.clone()),
     ));
-    let writer = tokio::spawn(responder.run(inbox));
+    let writer = tokio::spawn(responder.run(inbox, writer));
     let task = Box::pin(async move {
         tokio::select! {
             result = reader => panic!("MAC peer channel closed: {result:?}"),
             result = writer => panic!("MAC responder stopped: {result:?}"),
         }
     });
-    (admission, authorizer, task)
+    (admission, authorizer, gate, task)
 }
 
 #[cfg(test)]

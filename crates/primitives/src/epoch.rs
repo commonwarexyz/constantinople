@@ -6,7 +6,7 @@
 //!   light client     one trusted checkpoint and a proof for each later boundary
 //! ```
 
-use bytes::BufMut;
+use bytes::{Buf as _, BufMut};
 use commonware_codec::{Buf, Error, FixedSize, RangeCfg, Read, ReadExt, Write};
 use commonware_consensus::{simplex::scheme::wots_c, types::Epoch};
 use commonware_cryptography::{
@@ -30,6 +30,9 @@ pub type LightVerifier<P = Identity, V = VoteTree> = wots_c::LightVerifier<P, Wo
 pub type Roster<P = Identity, V = VoteTree> = BiMap<P, EpochRoots<WotsCBlake3W256, V>>;
 pub type SuperTree<P = Identity, V = VoteTree> = EpochSuperTree<P, WotsCBlake3W256, V>;
 
+/// In this namespace every follower checks a quorum of reports on the
+/// reconstructed payment body before it can notarize a MAC proposal.
+pub const CODED_MAC_NAMESPACE: &[u8] = b"constantinople_CONSENSUS_coded_mac_v1";
 pub const CONSENSUS_NAMESPACE: &[u8] = b"constantinople_CONSENSUS";
 /// Two votes per successful view leave half of the tree for retries and skipped views.
 pub const EPOCH_LENGTH: u64 = 256;
@@ -50,10 +53,15 @@ impl Checkpoint {
     }
 
     pub fn verifier(&self) -> Option<LightVerifier> {
+        self.verifier_with_namespace(CONSENSUS_NAMESPACE)
+    }
+
+    /// Build a verifier for a deployment with a caller-pinned voting domain.
+    pub fn verifier_with_namespace(&self, namespace: &[u8]) -> Option<LightVerifier> {
         if !(1..=MAX_PARTICIPANTS).contains(&self.participants) {
             return None;
         }
-        LightVerifier::<Identity, VoteTree>::new(CONSENSUS_NAMESPACE, self.root, self.participants)
+        LightVerifier::<Identity, VoteTree>::new(namespace, self.root, self.participants)
     }
 }
 
@@ -254,6 +262,31 @@ impl<P: PublicKey, V: EpochConfig> Provider for Schedule<P, V> {
 impl<P: PublicKey, V: EpochConfig> Read for Schedule<P, V> {
     type Cfg = u32;
     fn read_cfg(buf: &mut impl Buf, participants: &u32) -> Result<Self, Error> {
+        Self::read_rosters(buf, participants, CONSENSUS_NAMESPACE)
+    }
+}
+
+impl<P: PublicKey, V: EpochConfig> Schedule<P, V> {
+    /// Decode a fresh voting schedule in the single-distribution MAC domain.
+    /// A signing tree and its journal must never be reused across protocols.
+    pub fn decode_coded_macs(bytes: &[u8], participants: u32) -> Result<Self, Error> {
+        let mut input = commonware_codec::Copying(bytes);
+        let schedule = Self::read_rosters(&mut input, &participants, CODED_MAC_NAMESPACE)?;
+        if input.has_remaining() {
+            return Err(Error::Invalid("Schedule", "trailing roster bytes"));
+        }
+        Ok(schedule)
+    }
+
+    pub fn coded_macs(&self) -> bool {
+        self.namespace.as_ref() == CODED_MAC_NAMESPACE
+    }
+
+    fn read_rosters(
+        buf: &mut impl Buf,
+        participants: &u32,
+        namespace: &[u8],
+    ) -> Result<Self, Error> {
         if !(1..=MAX_PARTICIPANTS).contains(participants) {
             return Err(Error::Invalid("Schedule", "invalid committee size"));
         }
@@ -265,7 +298,7 @@ impl<P: PublicKey, V: EpochConfig> Read for Schedule<P, V> {
                 (RangeCfg::new(size..=size), (), ()),
             ),
         )?;
-        Self::new(CONSENSUS_NAMESPACE, rosters).ok_or(Error::Invalid(
+        Self::new(namespace, rosters).ok_or(Error::Invalid(
             "Schedule",
             "invalid roster or duplicate voting tree",
         ))

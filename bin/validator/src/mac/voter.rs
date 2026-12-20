@@ -37,11 +37,16 @@ struct Batch {
 }
 
 impl Batch {
-    fn validate(request: Request, committee: &Committee, short_bits: u32) -> Option<Self> {
+    fn validate(
+        request: Request,
+        committee: &Committee,
+        short_bits: u32,
+        limit: usize,
+    ) -> Option<Self> {
         let proposer = request.proposer;
         let count = request.transactions.len();
         if usize::from(proposer) >= VALIDATORS
-            || !(1..=MAX_BATCH).contains(&count)
+            || !(1..=limit).contains(&count)
             || request.fields.len() != count
         {
             return None;
@@ -143,9 +148,29 @@ impl<E: Context> Voter<E> {
         requests: Vec<Request>,
         strategy: &impl Strategy,
     ) -> Vec<Option<(Id, Report)>> {
+        self.resolve(requests, strategy, MAX_BATCH).await
+    }
+
+    /// Block columns are constructed from a local RS reconstruction, never a
+    /// peer-supplied transaction list. They span a whole mode in the block.
+    pub(super) async fn block_reports(
+        &mut self,
+        requests: Vec<Request>,
+        strategy: &impl Strategy,
+    ) -> Vec<Option<(Id, Report)>> {
+        self.resolve(requests, strategy, constantinople_auth::MAX_ENTRIES)
+            .await
+    }
+
+    async fn resolve(
+        &mut self,
+        requests: Vec<Request>,
+        strategy: &impl Strategy,
+        limit: usize,
+    ) -> Vec<Option<(Id, Report)>> {
         let batches: Vec<_> = requests
             .into_iter()
-            .map(|request| Batch::validate(request, &self.committee, self.short_bits))
+            .map(|request| Batch::validate(request, &self.committee, self.short_bits, limit))
             .collect();
 
         let local_scores = if let Some(Local { node, scores }) = &mut self.local {

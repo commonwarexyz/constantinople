@@ -299,7 +299,9 @@ where
 
     /// Moves the encodings of `transactions` into one shared buffer, in order.
     ///
-    /// Packing changes neither the bytes a transaction encodes to nor its decoded value. A
+    /// Packing changes neither the bytes a transaction encodes to nor its decoded value, so
+    /// proposer-only in-memory metadata on decoded transactions (such as MAC fields and detached
+    /// authorization tokens) stays intact while the buffer holds only canonical wire bytes. A
     /// packed transaction encodes by copying its range of the buffer, so encoding the list
     /// reads one allocation instead of visiting every decoded value. The buffer holds exactly
     /// the encoded transactions. It stays alive while any of them does, or any value later
@@ -314,7 +316,7 @@ where
     }
 
     /// Returns the size of the encoded signed transaction without the lazy length prefix.
-    fn payload_size(&self) -> usize {
+    pub(crate) fn payload_size(&self) -> usize {
         if let Some(pending) = &self.pending {
             return pending.len();
         }
@@ -969,6 +971,112 @@ mod test {
 
         // An empty list packs to nothing.
         LazySignedTransaction::<Blake3>::pack(&mut []);
+    }
+
+    #[test]
+    fn packed_coded_mac_transactions_keep_fields_locally_through_filter_and_reorder() {
+        use commonware_codec::DecodeRangeExt as _;
+        use commonware_utils::Participant;
+        use constantinople_auth::{PrivateKey as ChannelSecret, Tags};
+
+        let make_tags = |seed: u8, bits: u32| {
+            let mut tags = Tags::with_capacity(bits, 3);
+            for slot in 0..3 {
+                let key = ChannelSecret::from([seed.wrapping_add(slot); 32]);
+                let shared = key.with_validator(b"pack-test", &key.public_key()).unwrap();
+                let tag = shared
+                    .tag
+                    .tag(Participant::new(u32::from(slot)), &[seed; 32], bits);
+                tags.push(&tag);
+            }
+            tags
+        };
+        let make_mac = |local: bool, nonce: u64, tags: Tags| {
+            let sender = if local {
+                TransactionPublicKey::local_mac([3; 32].into(), Participant::new(7))
+            } else {
+                TransactionPublicKey::x25519([3; 32].into())
+            };
+            let tx = Transaction::mac(
+                sender,
+                crate::AccountKey::from([4; 32]),
+                NonZeroU64::MIN,
+                nonce,
+            );
+            SignedTransaction::new_mac(tx.seal(&mut Blake3::default())).with_mac_fields(tags)
+        };
+
+        let [wots_tx, _] = lazy_signed_view_fixtures();
+        let tags0 = make_tags(0x11, 21);
+        let tags1 = make_tags(0x22, 96);
+        let tags2 = make_tags(0x33, 96);
+        let mut mempool = vec![
+            LazySignedTransaction::new(make_mac(false, 0, tags0.clone())),
+            LazySignedTransaction::new(make_mac(true, 1, tags1)),
+            LazySignedTransaction::new(wots_tx),
+            LazySignedTransaction::new(make_mac(true, 2, tags2.clone())),
+        ];
+        let ptr0 = core::ptr::from_ref(mempool[0].get().unwrap().mac_fields().unwrap());
+        let ptr2 = core::ptr::from_ref(mempool[3].get().unwrap().mac_fields().unwrap());
+
+        // First pack (mempool admission): canonical 81-byte MAC payloads + 1-byte frame.
+        LazySignedTransaction::pack(&mut mempool);
+        for &index in &[0usize, 1, 3] {
+            assert!(!mempool[index].has_approval());
+            assert_eq!(mempool[index].encoded_signed_transaction().len(), 81);
+            assert_eq!(mempool[index].encode_size(), 82);
+            assert_eq!(mempool[index].encode()[0], 81);
+        }
+        let first_packed: Vec<_> = mempool
+            .iter()
+            .map(LazySignedTransaction::encoded_signed_transaction)
+            .collect();
+        for pair in first_packed.windows(2) {
+            assert_eq!(pair[0].as_ptr_range().end, pair[1].as_ptr());
+        }
+
+        // Proposer filters out row 1, reorders rows [3, 2, 0], and repacks.
+        let mut proposed = vec![mempool[3].clone(), mempool[2].clone(), mempool[0].clone()];
+        drop(mempool);
+        LazySignedTransaction::pack(&mut proposed);
+
+        let repacked: Vec<_> = proposed
+            .iter()
+            .map(LazySignedTransaction::encoded_signed_transaction)
+            .collect();
+        for pair in repacked.windows(2) {
+            assert_eq!(pair[0].as_ptr_range().end, pair[1].as_ptr());
+        }
+        // Surviving MAC rows keep the exact Arc-backed Tags allocation in memory.
+        let kept2 = proposed[0].get().unwrap().mac_fields().unwrap();
+        let kept0 = proposed[2].get().unwrap().mac_fields().unwrap();
+        assert_eq!(kept2, &tags2);
+        assert_eq!(kept0, &tags0);
+        assert!(core::ptr::eq(kept2, ptr2));
+        assert!(core::ptr::eq(kept0, ptr0));
+        assert!(proposed[1].get().unwrap().mac_fields().is_none());
+        assert_eq!(
+            proposed[0].clone().into_value().unwrap().mac_fields(),
+            Some(&tags2)
+        );
+        assert_eq!(
+            proposed[2].clone().into_value().unwrap().mac_fields(),
+            Some(&tags0)
+        );
+
+        // Wire round trip preserves canonical bytes and equality, never private fields.
+        let wire = proposed.encode();
+        let decoded =
+            Vec::<LazySignedTransaction<Blake3>>::decode_range(wire.clone(), 0..=3).unwrap();
+        assert_eq!(decoded.encode(), wire);
+        assert_eq!(decoded, proposed);
+        assert_eq!(format!("{decoded:?}"), format!("{proposed:?}"));
+        for row in &decoded {
+            assert!(!row.has_approval());
+            assert!(row.get().unwrap().mac_fields().is_none());
+        }
+        assert_eq!(decoded[0].encoded_signed_transaction().len(), 81);
+        assert_eq!(decoded[2].encoded_signed_transaction().len(), 81);
     }
 
     fn invalid_public_key_bytes() -> [u8; TransactionPublicKey::SIZE] {

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 const BATCH_DOMAIN: &str = "constantinople mac approval batch v1";
 const VOTE_DOMAIN: &[u8] = b"constantinople mac approval vote v1";
+const CODED_VOTE_DOMAIN: &[u8] = b"constantinople coded mac report v1";
 
 /// Maximum number of original entries an approval certificate can cover.
 pub const MAX_BATCH: usize = 16_384;
@@ -76,6 +77,16 @@ pub fn subject(network: Network, proposer: Participant, local: bool, digests: &[
     *hash.finalize().as_bytes()
 }
 
+/// Derive a report subject for one mode in an exact coded proposal. The batch
+/// subject binds the deployment, elected proposer, mode, count and ordered
+/// digests. The commitment additionally binds the other rows, coding root,
+/// round, leader and parent, even when all MAC rows happen to be identical.
+pub fn coded_subject(commitment: &[u8], batch: &Id) -> Id {
+    let mut hash = blake3::Hasher::new_derive_key("constantinople coded mac proposal v1");
+    hash.update(batch).update(commitment);
+    *hash.finalize().as_bytes()
+}
+
 /// A validator's independently signed report on one batch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Vote {
@@ -87,6 +98,37 @@ pub struct Vote {
 }
 
 impl Vote {
+    /// Upper bound for one honest report in the coded proposal protocol.
+    pub fn coded_limit(count: usize) -> usize {
+        // Signer, at most three header bytes, five bits per row, signature.
+        1 + 3 + (5 * count.min(MAX_ENTRIES)).div_ceil(8) + Signature::<FnDsa512>::SIZE
+    }
+
+    /// Sign a positive or negative report only after the first decision is durable.
+    pub fn sign_coded(secret: &Secret, signer: Participant, id: &Id, report: Report) -> Self {
+        let signature = secret.sign(CODED_VOTE_DOMAIN, &vote_message(signer, id, &report));
+        Self {
+            signer,
+            report,
+            signature,
+        }
+    }
+
+    /// Check a report in the coded-block domain. A detached vote cannot be
+    /// substituted even if its caller supplies the same subject bytes.
+    pub fn verify_coded(&self, committee: &Committee, id: &Id) -> bool {
+        committee
+            .keys
+            .get(usize::from(self.signer))
+            .is_some_and(|key| {
+                key.verify(
+                    CODED_VOTE_DOMAIN,
+                    &vote_message(self.signer, id, &self.report),
+                    &self.signature,
+                )
+            })
+    }
+
     /// Maximum encoded size produced by the report constructors for a supported batch.
     /// A transport with a smaller certificate budget can cap incoming votes at this size.
     pub const MAX_BATCH_ENCODED_SIZE: usize = {
@@ -295,6 +337,18 @@ impl Certificate {
         if !(1..=MAX_BATCH).contains(&count) {
             return Vec::new();
         }
+        self.reduce(local, count)
+    }
+
+    /// Reduce a quorum of already authenticated block reports. Every position
+    /// must pass. A malformed signed report occupies its slot and scores zero.
+    pub fn all_approved(&self, local: bool, count: usize) -> bool {
+        (1..=MAX_ENTRIES).contains(&count)
+            && (self.votes.iter().all(|vote| vote.report.is_empty())
+                || self.reduce(local, count).into_iter().all(|ok| ok))
+    }
+
+    fn reduce(&self, local: bool, count: usize) -> Vec<bool> {
         // The empty report explicitly approves every position. Avoid expanding
         // the same score vector 41 times on the usual all-approval path.
         if self.votes.iter().all(|vote| vote.report.is_empty()) {
@@ -379,6 +433,24 @@ mod tests {
         let digests = [[1; 32], [2; 32]];
         let short_subject = subject(network, proposer, false, &digests);
         let local_subject = subject(network, proposer, true, &digests);
+        let id = coded_subject(b"commitment one", &short_subject);
+        let signer = Participant::new(0);
+        let report = Report::new(&[true, true]);
+        let detached = Vote::sign(&secrets[0], signer, &id, report.clone());
+        let coded = Vote::sign_coded(&secrets[0], signer, &id, report);
+        assert!(coded.verify_coded(&committee, &id));
+        assert!(!detached.verify_coded(&committee, &id));
+        assert!(!coded.verify(&committee, &id));
+        for other in [
+            coded_subject(b"commitment two", &short_subject),
+            coded_subject(b"commitment one", &local_subject),
+            coded_subject(
+                b"commitment one",
+                &subject(network, proposer, false, &[digests[1], digests[0]]),
+            ),
+        ] {
+            assert!(!coded.verify_coded(&committee, &other));
+        }
 
         for (local, id) in [(false, short_subject), (true, local_subject)] {
             let votes = secrets[..QUORUM]

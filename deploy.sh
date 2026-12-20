@@ -25,6 +25,7 @@ usage() {
     echo "  MAC deployments omit the WOTS+C-only indexer and explorer." >&2
     echo "  The local-macs workload uses a c8a.24xlarge spammer for wallet credentials." >&2
     echo "  --mac                                  provision legacy MACs on 50 primaries" >&2
+    echo "  --coded-macs                           gate MAC votes on the coded block" >&2
     echo "  --local-mac                            provision local MACs on 50 primaries" >&2
     echo "  --max-pool-bytes <bytes>                default deploy CLI value rotating, 536870912 stable" >&2
     echo "  --storage-size <gib>                    default 300" >&2
@@ -48,6 +49,7 @@ reset_options() {
     WITH_INDEXER=1
     MAC=
     LOCAL_MAC=
+    CODED_MACS=
     MAX_POOL_BYTES=
     # Validators retain up to about 10,500 blocks, which is 164 GiB of full
     # 16 MiB blocks, beside their state.
@@ -108,6 +110,11 @@ parse_options() {
                 ;;
             --mac)
                 MAC=1
+                shift
+                continue
+                ;;
+            --coded-macs)
+                CODED_MACS=1
                 shift
                 continue
                 ;;
@@ -239,6 +246,9 @@ prepare_deployment() {
     fi
     if [ -n "$MAC" ]; then
         GENERATE_ARGS+=(--mac)
+    fi
+    if [ -n "$CODED_MACS" ]; then
+        GENERATE_ARGS+=(--coded-macs)
     fi
     if [ -n "$LOCAL_MAC" ]; then
         GENERATE_ARGS+=(--local-mac)

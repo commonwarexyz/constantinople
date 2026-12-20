@@ -2,17 +2,18 @@
 
 use crate::{
     AccountKey, KeyUse, Sealable, Sealed, TransactionPublicKey, TransactionSignature,
-    approval::Authorization,
+    approval::{Authorization, BatchAuthorization},
 };
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy,
 };
 use commonware_cryptography::{Digest, Hasher};
-use core::num::NonZeroU64;
+use constantinople_auth::Tags;
+use core::{fmt, num::NonZeroU64};
+use std::sync::Arc;
 
 /// A transaction in the canonical block format, with a signature for WOTS+C.
-#[derive(Debug)]
 pub struct SignedTransaction<H>
 where
     H: Hasher,
@@ -20,6 +21,18 @@ where
     inner: Sealed<Transaction<H::Digest>, H>,
     signature: Option<TransactionSignature>,
     pub(crate) authorization: Option<Authorization>,
+}
+
+impl<H> fmt::Debug for SignedTransaction<H>
+where
+    H: Hasher,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedTransaction")
+            .field("inner", &self.inner)
+            .field("signature", &self.signature)
+            .finish()
+    }
 }
 
 impl<H: Hasher> Clone for SignedTransaction<H> {
@@ -131,6 +144,43 @@ where
     /// Returns the signature if the transaction uses WOTS+C.
     pub const fn wots_signature(&self) -> Option<&TransactionSignature> {
         self.signature.as_ref()
+    }
+
+    /// Attaches proposer-only private MAC fields to a MAC transaction.
+    ///
+    /// Fields are shared via [`Arc`] in memory and are never written to the wire, formatted by
+    /// [`fmt::Debug`], compared by [`PartialEq`], or included in the transaction seal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not a MAC transaction or already carries detached batch authorization.
+    pub fn with_mac_fields(mut self, fields: Tags) -> Self {
+        assert!(self.is_mac(), "expected a MAC transaction");
+        assert!(
+            self.batch_authorization().is_none(),
+            "MAC transaction already carries detached approval authorization"
+        );
+        self.authorization = Some(Authorization::Fields(Arc::new(fields)));
+        self
+    }
+
+    /// Returns the proposer-only private MAC fields, if attached locally.
+    pub fn mac_fields(&self) -> Option<&Tags> {
+        self.authorization
+            .as_ref()
+            .and_then(Authorization::mac_fields)
+    }
+
+    /// Whether this transaction carries private detached batch approval authorization.
+    pub const fn has_mac_authorization(&self) -> bool {
+        self.batch_authorization().is_some()
+    }
+
+    pub(crate) const fn batch_authorization(&self) -> Option<&BatchAuthorization> {
+        match &self.authorization {
+            Some(authorization) => authorization.batch(),
+            None => None,
+        }
     }
 }
 
@@ -658,5 +708,82 @@ mod test {
             .expect("decoding should defer sender validation");
 
         assert!(decoded.sender().is_none());
+    }
+
+    fn sample_tags(seed: u8, bits: u32, count: usize) -> constantinople_auth::Tags {
+        let mut tags = constantinople_auth::Tags::with_capacity(bits, count);
+        for index in 0..count {
+            let key = constantinople_auth::PrivateKey::from([seed.wrapping_add(index as u8); 32]);
+            let shared = key.with_validator(b"test-tags", &key.public_key()).unwrap();
+            let tag = shared
+                .tag
+                .tag(Participant::new(index as u32), &[seed; 32], bits);
+            tags.push(&tag);
+        }
+        tags
+    }
+
+    #[test]
+    fn mac_fields_stay_local_via_arc_and_never_leak_to_wire_debug_equality_or_seal() {
+        let channel = [0x24; 32].into();
+        let recipient = AccountKey::from([0x42; 32]);
+        for (sender, bits) in [
+            (TransactionPublicKey::x25519(channel), 21),
+            (
+                TransactionPublicKey::local_mac(channel, Participant::new(7)),
+                96,
+            ),
+        ] {
+            let tx = Transaction::mac(sender, recipient, NonZeroU64::MIN, 5);
+            let bare = SignedTransaction::new_mac(tx.seal(&mut Blake3::default()));
+            assert!(bare.mac_fields().is_none());
+
+            let fields = sample_tags(0xa5, bits, 4);
+            let other_fields = sample_tags(0x5a, bits, 4);
+            assert_ne!(fields, other_fields);
+
+            let tagged = bare.clone().with_mac_fields(fields.clone());
+            let other_tagged = bare.clone().with_mac_fields(other_fields.clone());
+            assert!(!bare.has_mac_authorization());
+            assert!(!tagged.has_mac_authorization());
+            assert_eq!(tagged.mac_fields(), Some(&fields));
+            assert_eq!(other_tagged.mac_fields(), Some(&other_fields));
+
+            // Clones share the underlying Tags allocation via Arc.
+            let cloned = tagged.clone();
+            assert!(core::ptr::eq(
+                tagged.mac_fields().unwrap(),
+                cloned.mac_fields().unwrap()
+            ));
+
+            // Wire encoding, size, seal, equality, and Debug ignore private fields.
+            let wire = tagged.encode();
+            assert_eq!(wire, bare.encode());
+            assert_eq!(wire.len(), Transaction::<blake3::Digest>::MAC_SIZE);
+            assert_eq!(
+                tagged.encode_size(),
+                Transaction::<blake3::Digest>::MAC_SIZE
+            );
+            assert_eq!(tagged.message_digest(), bare.message_digest());
+            assert_eq!(tagged, bare);
+            assert_eq!(tagged, other_tagged);
+            let debug = format!("{tagged:?}");
+            assert_eq!(debug, format!("{bare:?}"));
+            assert!(!debug.contains(&format!("{fields:?}")));
+
+            // Wire round trip never reconstructs proposer-only private fields.
+            let decoded = SignedTransaction::<Blake3>::decode(wire).unwrap();
+            assert_eq!(decoded, tagged);
+            assert!(decoded.mac_fields().is_none());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected a MAC transaction")]
+    fn with_mac_fields_rejects_wots_transaction() {
+        let wots = crate::Wallet::new([7; 32])
+            .sign_reserved(0, AccountKey::from([9; 32]), NonZeroU64::MIN)
+            .unwrap();
+        let _ = wots.with_mac_fields(sample_tags(1, 21, 1));
     }
 }
