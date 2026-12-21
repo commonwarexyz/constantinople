@@ -12,6 +12,10 @@ The WOTS+C run passed all checks. Both coded runs exceeded the one-block
 post-stop lag limit. The 35.2% observed advantage for short MAC is therefore
 a flagged result.
 
+In a [separate experiment](PRESCREEN.md), we moved the local MAC screen
+before the measurement window. The tables here retain ordinary online
+screening throughout.
+
 The [benchmark procedure](README.md) specifies the builds, machine sizes,
 leader presets and sample checks. The rates here come from fresh 180-second
 windows on 25 voting hosts in each region, a nonvoting relayer and a load

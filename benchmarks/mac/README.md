@@ -4,6 +4,10 @@ The [measured results](RESULTS.md) cover 22 three-minute windows on 50
 voters. They include both leader schedules, the load sweep, proposer and
 voter egress, and the admission timings behind the local MAC results.
 
+The [pre-screening experiment](PRESCREEN.md) isolates the cost of the
+local MAC proposer screen under each schedule. It uses a finite list of
+exact requests and reports preparation time and traffic separately.
+
 The control is `95feeac` on `pq-stable-leader`. Run it independently of
 the two MAC modes. All three use Simplex with WOTS+C votes and the same
 50 primary validators. Simplex needs 34 votes. The two MAC workloads also
