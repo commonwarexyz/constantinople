@@ -11,7 +11,6 @@ import { Age } from './Age';
 import { formatClock } from './time';
 import { SearchForm, type SearchHandle } from './SearchForm';
 import {
-    accountKeyFromPublicKey,
     encodeSignedTransaction,
     encodeTransactionBatch,
     fromHex,
@@ -206,9 +205,7 @@ export default function App() {
     const searchRef = useRef<SearchHandle>(null);
     const [wallet, setWallet] = useState<ActiveWallet | null>(null);
 
-    // The address is tagged with its wallet so a late derivation cannot label a newer wallet.
-    const [walletAddress, setWalletAddress] = useState<{ wallet: ActiveWallet; key: string } | null>(null);
-    const walletAccountKey = walletAddress && walletAddress.wallet === wallet ? walletAddress.key : null;
+    const walletAccountKey = wallet ? toHex(wallet.publicKey) : null;
 
     const [walletMessage, setWalletMessage] = useState('');
     const openingWallet = useRef<AbortController | null>(null);
@@ -354,29 +351,6 @@ export default function App() {
         setHistory(restored);
         setLoadedHistoryKey(historyKey);
     }, [historyKey]);
-
-    useEffect(() => {
-        if (!wallet) {
-            setWalletAddress(null);
-            return;
-        }
-
-        let cancelled = false;
-        accountKeyFromPublicKey(wallet.publicKey)
-            .then((accountKey) => {
-                if (cancelled) return;
-                setWalletAddress({ wallet, key: toHex(accountKey) });
-            })
-            .catch((error) => {
-                if (cancelled) return;
-                setWalletAddress(null);
-                setWalletMessage(error instanceof Error ? error.message : String(error));
-            });
-
-        return () => {
-            cancelled = true;
-        };
-    }, [wallet]);
 
     useEffect(() => {
         if (historyKey === null) return;
@@ -1725,7 +1699,7 @@ function WalletChooser({ message, spinner, onOpen, busy }: {
                         {wallets.map((id) => (
                             <button key={id} type="button" className="wallet-chooser__row"
                                 disabled={busy} onClick={() => onOpen({ kind: 'open', id })}>
-                                <span>{shortHex(id.slice(2))}</span>
+                                <span>{shortHex(id)}</span>
                                 <span className="wallet-chooser__open">sign in with passkey</span>
                             </button>
                         ))}

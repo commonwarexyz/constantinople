@@ -18,8 +18,8 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use constantinople_primitives::{
-    Account, SLOT_COUNT, SignedTransaction, TransactionPublicKey, TransactionSignature,
-    VerifiedTransaction, verify_transactions,
+    Account, AccountKey, SLOT_COUNT, SignedTransaction, TransactionSignature, VerifiedTransaction,
+    verify_transactions,
 };
 use std::{
     fmt::Display,
@@ -401,28 +401,21 @@ where
     ok_json(&status.to_wire())
 }
 
-/// Returns the committed account for a hex-encoded public key.
+/// Returns the committed account for a hex-encoded address.
 /// A missing account returns 404. An unavailable database returns 503.
 pub async fn fetch_account(
     State(readers): State<AccountReaderCell>,
-    Path(public_key): Path<String>,
+    Path(address): Path<String>,
 ) -> (StatusCode, String) {
-    let Some(bytes) = from_hex(&public_key) else {
+    let Some(address) = from_hex(&address).and_then(|bytes| AccountKey::decode(bytes).ok()) else {
         return (StatusCode::BAD_REQUEST, String::new());
-    };
-    if bytes.len() != TransactionPublicKey::SIZE {
-        return (StatusCode::BAD_REQUEST, String::new());
-    }
-    let public_key = match TransactionPublicKey::decode(bytes) {
-        Ok(public_key) => public_key,
-        Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
     };
 
     let Some(reader) = readers.get() else {
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     };
 
-    match reader.get(public_key).await {
+    match reader.get(address).await {
         Ok(Some(account)) => ok_json(&AccountResponse::from(account)),
         Ok(None) => (StatusCode::NOT_FOUND, String::new()),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
@@ -562,7 +555,10 @@ mod tests {
                 owner.upgrade().is_none(),
                 "transaction retained request body"
             );
-            assert!(transaction.value().sender().is_some());
+            assert_eq!(
+                transaction.value().sender(),
+                constantinople_primitives::fixtures::wallet(1).public_key()
+            );
         });
     }
 
@@ -731,16 +727,13 @@ mod tests {
     fn account_lookup_distinguishes_missing_state_from_a_failed_read() {
         use crate::webserver::AccountReader;
         use axum::extract::{Path, State};
-        use constantinople_primitives::{Account, TransactionPublicKey};
+        use constantinople_primitives::{Account, AccountKey};
         use futures::future::BoxFuture;
 
         struct Reader(Result<Option<Account>, &'static str>);
 
         impl AccountReader for Reader {
-            fn get(
-                &self,
-                _: TransactionPublicKey,
-            ) -> BoxFuture<'_, Result<Option<Account>, axum::BoxError>> {
+            fn get(&self, _: AccountKey) -> BoxFuture<'_, Result<Option<Account>, axum::BoxError>> {
                 Box::pin(std::future::ready(self.0.map_err(Into::into)))
             }
         }
@@ -748,6 +741,11 @@ mod tests {
         commonware_runtime::tokio::Runner::default().start(|_| async move {
             let key = constantinople_primitives::fixtures::wallet(1).public_key();
             let path = commonware_formatting::hex(&key.encode());
+            assert_eq!(path.len(), 64);
+            let cell = Arc::new(std::sync::OnceLock::new());
+            let (status, _) = super::fetch_account(State(cell), Path(format!("03{path}"))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
             for (result, expected) in [
                 (Ok(Some(Account::default())), StatusCode::OK),
                 (Ok(None), StatusCode::NOT_FOUND),

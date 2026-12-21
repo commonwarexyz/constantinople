@@ -514,7 +514,7 @@ where
 mod tests {
     use super::*;
     use crate::epoch::{Identity, PrivateKey};
-    use commonware_codec::{Decode, FixedSize};
+    use commonware_codec::Decode;
     use commonware_consensus::{
         simplex::types::Context,
         types::{Epoch, Round, View},
@@ -639,17 +639,10 @@ mod tests {
     fn cloned_block_shares_body_and_preserves_deferred_wire_bytes() {
         type TestBlock = Block<blake3::Digest, Identity, Blake3>;
 
-        // Frame two minimum-size transactions of filler bytes that never
-        // decode, so the block holds only deferred wire bytes.
-        let payload_size =
-            crate::Transaction::<blake3::Digest>::MIN_SIZE + crate::TransactionSignature::SIZE;
+        // The block can retain a framed payment even when the witness is invalid.
         let mut encoded = test_header().encode().to_vec();
         StateSyncProof::initial::<Blake3>().write(&mut encoded);
-        2usize.write(&mut encoded);
-        for fill in [0xfe, 0xff] {
-            payload_size.write(&mut encoded);
-            encoded.resize(encoded.len() + payload_size, fill);
-        }
+        vec![crate::fixtures::malformed_payment(core::num::NonZeroU64::MIN); 2].write(&mut encoded);
         let block = TestBlock::decode_cfg(encoded.clone(), &BlockCfg::default()).unwrap();
         let weak = Arc::downgrade(&block.body);
 
@@ -677,7 +670,7 @@ mod tests {
         let signer = crate::Wallet::new([31; 32]);
         let key = signer.public_key();
         let transaction =
-            crate::Transaction::<blake3::Digest>::new(key.clone(), key, core::num::NonZeroU64::MIN)
+            crate::Transaction::<blake3::Digest>::new(key, key, core::num::NonZeroU64::MIN)
                 .seal_and_sign(
                     &signer,
                     crate::TRANSACTION_NAMESPACE,
@@ -706,7 +699,7 @@ mod tests {
 
         // Mix an opening, its successor and a reset in one packed block.
         let wallet = crate::Wallet::new([3; 32]);
-        let to = crate::AccountKey::from_public_key(&wallet.public_key());
+        let to = wallet.public_key();
         let pay = |position| {
             wallet
                 .sign_reserved(position, to, core::num::NonZeroU64::MIN)

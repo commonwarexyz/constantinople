@@ -48,8 +48,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{DecodeExt as _, Write as _};
-    use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::NZUsize;
@@ -82,14 +80,9 @@ mod tests {
             }
             let strategy = Rayon::with_pool(Arc::new(pool));
 
-            // A lazily decoded transaction defers parsing, so any payload of
-            // a valid length gives the job a body to own.
-            let payload_size = constantinople_primitives::SignedTransaction::<Blake3>::MIN_SIZE;
-            let mut encoded = Vec::new();
-            payload_size.write(&mut encoded);
-            encoded.resize(encoded.len() + payload_size, 0xff);
+            // Keep a deferred witness in the queued job.
             let body = Arc::new(vec![
-                LazySignedTransaction::<Blake3>::decode(encoded).unwrap(),
+                constantinople_primitives::fixtures::malformed_payment(std::num::NonZeroU64::MIN),
             ]);
             let weak = Arc::downgrade(&body);
 

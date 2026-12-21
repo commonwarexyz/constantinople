@@ -631,10 +631,8 @@ async fn fixture_with_counts(
     // Derive deterministic consensus, transaction, and leader keys.
     let committee = Committee::new(0);
     let signer = constantinople_primitives::Wallet::new([7; 32]);
-    let sender = signer.public_key();
-    let receiver = wallet(8).public_key();
-    let account = AccountKey::from_public_key(&sender);
-    let recipient = AccountKey::from_public_key(&receiver);
+    let account = signer.public_key();
+    let recipient = wallet(8).public_key();
     let leader = PrivateKey::from_seed(9).public_key();
 
     let page_cache = CacheRef::new(NZU16!(88), NZUsize!(8));
@@ -708,14 +706,14 @@ async fn fixture_with_counts(
                     return transaction;
                 }
                 let to = if index + 1 == count {
-                    sender.clone()
+                    account
                 } else {
-                    receiver.clone()
+                    recipient
                 };
-                if to != sender {
+                if to != account {
                     balance -= 1;
                 }
-                let transaction = Transaction::<Digest>::new(sender.clone(), to, NonZeroU64::MIN)
+                let transaction = Transaction::<Digest>::new(account, to, NonZeroU64::MIN)
                     .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
                     .unwrap();
                 assert!(signing.apply(&transaction.value().key));
@@ -764,7 +762,7 @@ async fn fixture_with_counts(
             let mut signing = constantinople_primitives::SigningState::INITIAL;
             assert!(signing.apply(&transactions[1].value().key));
             batch = batch.write(
-                AccountKey::from_public_key(transactions[1].value().sender().unwrap()),
+                transactions[1].value().sender(),
                 Some(Account {
                     signing,
                     balance: 100,
@@ -1964,7 +1962,7 @@ fn publisher_bundles_cover_descendants_empty_blocks_and_fixed_account_pages() {
             ..Default::default()
         };
         assert_not_found(router, &unknown).await;
-        let future_key = AccountKey::from_public_key(fixture.blocks[3].transactions[1].value().sender().unwrap());
+        let future_key = fixture.blocks[3].transactions[1].value().sender();
         let future_request = proto::GetAccountRequest {
             account: future_key.as_ref().to_vec(), at: Some(3),
             digest: Some(fixture.blocks[2].block.seal().as_ref().to_vec()),

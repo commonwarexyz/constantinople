@@ -130,7 +130,7 @@ pub fn verify_transaction(bytes: &[u8]) -> Result<JsValue, JsValue> {
     let tx = finality::verify_transaction(bytes)
         .ok_or_else(|| invalid("invalid transaction signature or wallet proof"))?;
     let value = tx.value();
-    let sender = value.sender().ok_or_else(|| invalid("invalid sender"))?;
+    let sender = value.sender();
     let recipient = value.recipient();
 
     // Use the same decoder for draft checks, history and proof verification.

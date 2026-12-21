@@ -6,6 +6,7 @@
 //!   light client     one trusted checkpoint and a proof for each later boundary
 //! ```
 
+use crate::WotsProfile;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error, FixedSize, RangeCfg, Read, ReadExt, Write};
 use commonware_consensus::{simplex::scheme::wots_c, types::Epoch};
@@ -16,19 +17,18 @@ use commonware_cryptography::{
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_slh_dsa::{self as slh, SlhDsaBlake3_128f};
 pub use commonware_cryptography_wots_c::consensus::{Epoch2p10Roots4 as VoteTree, EpochConfig};
-use commonware_cryptography_wots_c::{
-    WotsCBlake3W256,
-    consensus::{EpochRoots, EpochSuperRoot, EpochSuperTree, EpochTree},
+use commonware_cryptography_wots_c::consensus::{
+    EpochRoots, EpochSuperRoot, EpochSuperTree, EpochTree,
 };
 use commonware_parallel::Sequential;
 use commonware_utils::ordered::{BiMap, Set};
 use std::sync::Arc;
 pub type Identity = slh::PublicKey<SlhDsaBlake3_128f>;
 pub type PrivateKey = slh::PrivateKey<SlhDsaBlake3_128f>;
-pub type VoteScheme<P = Identity, V = VoteTree> = wots_c::Scheme<P, WotsCBlake3W256, V>;
-pub type LightVerifier<P = Identity, V = VoteTree> = wots_c::LightVerifier<P, WotsCBlake3W256, V>;
-pub type Roster<P = Identity, V = VoteTree> = BiMap<P, EpochRoots<WotsCBlake3W256, V>>;
-pub type SuperTree<P = Identity, V = VoteTree> = EpochSuperTree<P, WotsCBlake3W256, V>;
+pub type VoteScheme<P = Identity, V = VoteTree> = wots_c::Scheme<P, WotsProfile, V>;
+pub type LightVerifier<P = Identity, V = VoteTree> = wots_c::LightVerifier<P, WotsProfile, V>;
+pub type Roster<P = Identity, V = VoteTree> = BiMap<P, EpochRoots<WotsProfile, V>>;
+pub type SuperTree<P = Identity, V = VoteTree> = EpochSuperTree<P, WotsProfile, V>;
 
 pub const CONSENSUS_NAMESPACE: &[u8] = b"constantinople_CONSENSUS";
 /// Two votes per successful view leave half of the tree for retries and skipped views.
@@ -125,7 +125,7 @@ pub(crate) fn derive<P: PublicKey>(
     let id = epoch.to_be_bytes();
     let key = seed.expose(|s| {
         Blake3::hash(&[
-            b"constantinople/votes/w256/seed/v1",
+            b"constantinople/votes/w512/seed/v1",
             s,
             identity.as_ref(),
             &id,
@@ -143,7 +143,7 @@ pub fn roots<P: PublicKey, V: EpochConfig>(
     seed: &VoteSeed,
     identity: &P,
     epoch: u64,
-) -> EpochRoots<WotsCBlake3W256, V> {
+) -> EpochRoots<WotsProfile, V> {
     let (key, label) = derive(seed, identity, epoch);
     EpochTree::build(key, label).roots()
 }

@@ -18,7 +18,7 @@ mod history;
 pub use history::TransactionHistoryEntry;
 
 mod auth;
-pub use auth::{KeyUse, SLOT_COUNT, TransactionPublicKey, TransactionSignature, Wallet};
+pub use auth::{KeyUse, SLOT_COUNT, TransactionSignature, Wallet};
 
 pub mod epoch;
 
@@ -33,8 +33,11 @@ pub mod proposal;
 mod transaction;
 pub use transaction::{SignedTransaction, Transaction, VerifiedTransaction};
 
+/// Wallets, consensus votes and peer records use the same WOTS+C profile.
+pub type WotsProfile = commonware_cryptography_wots_c::WotsCBlake3W512;
+
 /// Signing namespace for transaction signatures.
-pub const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-tx/v3";
+pub const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-tx/v5";
 
 // Finalization consumes the hasher and returns it reset for the next caller.
 fn finalize_in_place<H: commonware_cryptography::Hasher>(hasher: &mut H) -> H::Digest {

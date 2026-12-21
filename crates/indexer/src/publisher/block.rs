@@ -204,10 +204,7 @@ where
     // Decode only the signed message. A wallet reset belongs to the sender alone.
     let tx = Transaction::<H::Digest>::decode(Copying(transaction_bytes))
         .map_err(|_| invalid("invalid payment or wallet reset"))?;
-    let sender = AccountKey::from_public_key(
-        tx.sender()
-            .ok_or_else(|| invalid("sender public key bytes cannot derive an account key"))?,
-    );
+    let sender = tx.sender();
     let to = tx
         .recipient()
         .as_ref()
@@ -241,7 +238,7 @@ mod tests {
     use constantinople_engine::types::{EngineBlock, EngineCommitment};
     use constantinople_primitives::{
         Block, Header, LazySignedTransaction, Sealable, Sealed, SignedTransaction, StateSyncProof,
-        TRANSACTION_NAMESPACE, Transaction, TransactionPublicKey,
+        TRANSACTION_NAMESPACE, Transaction,
         epoch::{Identity, PrivateKey},
     };
     use core::num::NonZeroU64;
@@ -255,7 +252,6 @@ mod tests {
         let signer = constantinople_primitives::fixtures::wallet(21);
         let sender = signer.public_key();
         let recipient = constantinople_primitives::fixtures::wallet(22).public_key();
-        let sender_account = AccountKey::from_public_key(&sender);
         let transaction = Transaction::<blake3::Digest>::new(
             sender,
             recipient,
@@ -275,7 +271,7 @@ mod tests {
 
         let rows = encode_block_rows(&block, 1_000, 0, &[entry(digest, 0, 0)])
             .expect("block should index");
-        assert_activity_sender(&rows, sender_account.as_ref());
+        assert_activity_sender(&rows, sender.as_ref());
     }
 
     #[test]
@@ -445,11 +441,7 @@ mod tests {
                 matches!(row.values.get(5), Some(CellValue::UInt64(value)) if *value == recipient_index)
             );
         }
-        let account = |seed| {
-            AccountKey::from_public_key(
-                &constantinople_primitives::fixtures::wallet(seed).public_key(),
-            )
-        };
+        let account = |seed| constantinople_primitives::fixtures::wallet(seed).public_key();
         let activity: Vec<_> = rows
             .iter()
             .filter(|row| row.table == TX_ACTIVITY_TABLE)
@@ -535,46 +527,34 @@ mod tests {
         let mut encoded = Vec::with_capacity(valid.encode_size());
         valid.write(&mut encoded);
 
-        let value_start = encoded.len() - TransactionSignature::SIZE - u64::SIZE;
-        let mut zero_value = encoded.clone();
-        zero_value[value_start..value_start + u64::SIZE].fill(0);
-        let mut unknown_scheme = encoded;
-        unknown_scheme[0] = u8::MAX;
-
-        for (malformed, reason) in [
-            (zero_value, "invalid payment or wallet reset"),
-            (
-                unknown_scheme,
-                "sender public key bytes cannot derive an account key",
+        // A one-byte amount follows the opening tag and slot.
+        encoded[2] = 0;
+        let block = unchecked_block(
+            vec![
+                LazySignedTransaction::new(valid.clone()),
+                lazy_from_bytes(&encoded),
+            ],
+            non_empty_range!(0u64, 3u64),
+        );
+        let Err(error) = encode_block_rows(
+            &block,
+            1_000,
+            0,
+            &[entry(digest, 0, 0), entry(digest, 0, 0)],
+        ) else {
+            panic!("invalid block should not index");
+        };
+        assert!(
+            matches!(
+                error,
+                PublishError::InvalidTransaction {
+                    height: 7,
+                    index: 1,
+                    reason: "invalid payment or wallet reset",
+                }
             ),
-        ] {
-            let block = unchecked_block(
-                vec![
-                    LazySignedTransaction::new(valid.clone()),
-                    lazy_from_bytes(&malformed),
-                ],
-                non_empty_range!(0u64, 3u64),
-            );
-            let Err(error) = encode_block_rows(
-                &block,
-                1_000,
-                0,
-                &[entry(digest, 0, 0), entry(digest, 0, 0)],
-            ) else {
-                panic!("invalid block should not index");
-            };
-            assert!(
-                matches!(
-                    error,
-                    PublishError::InvalidTransaction {
-                        height: 7,
-                        index: 1,
-                        reason: actual,
-                    } if actual == reason
-                ),
-                "{error}"
-            );
-        }
+            "{error}"
+        );
     }
 
     #[test]
@@ -594,10 +574,8 @@ mod tests {
 
         let mut transaction = Vec::with_capacity(signed.encode_size());
         signed.write(&mut transaction);
-        let sender_bytes = constantinople_primitives::fixtures::wallet(23).public_key();
-        let sender_account = AccountKey::from_public_key_bytes(sender_bytes.as_ref())
-            .expect("a tagged wallet root defines an account key");
-        transaction[..TransactionPublicKey::SIZE].copy_from_slice(sender_bytes.as_ref());
+        let sender = AccountKey::from([0xff; 32]);
+        transaction[3..3 + AccountKey::SIZE].copy_from_slice(sender.as_ref());
         let lazy = lazy_from_bytes(&transaction);
 
         // The append digest covers the unsigned transaction bytes.
@@ -614,7 +592,7 @@ mod tests {
 
         let rows = encode_block_rows(&block, 1_000, 0, &[entry(digest, 0, 0)])
             .expect("block should index");
-        assert_activity_sender(&rows, sender_account.as_ref());
+        assert_activity_sender(&rows, sender.as_ref());
         assert_tx_meta_body(&rows, &transaction);
     }
 
@@ -638,21 +616,13 @@ mod tests {
         let signer = constantinople_primitives::fixtures::wallet(seed);
         let recipient = constantinople_primitives::fixtures::wallet(recipient).public_key();
         signer
-            .sign_reserved(
-                position,
-                AccountKey::from_public_key(&recipient),
-                NonZeroU64::MIN,
-            )
+            .sign_reserved(position, recipient, NonZeroU64::MIN)
             .unwrap()
     }
 
-    // Decoding defers validation, so arbitrary bytes can stand in for a body entry.
     fn lazy_from_bytes(transaction: &[u8]) -> LazySignedTransaction<Blake3> {
-        let mut encoded = Vec::with_capacity(transaction.len().encode_size() + transaction.len());
-        transaction.len().write(&mut encoded);
-        encoded.extend_from_slice(transaction);
-        LazySignedTransaction::<Blake3>::decode(encoded)
-            .expect("outer lazy transaction should decode")
+        LazySignedTransaction::<Blake3>::decode(Copying(transaction))
+            .expect("valid transaction frame")
     }
 
     fn unchecked_block(

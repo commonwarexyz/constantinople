@@ -174,10 +174,9 @@ prepare_deployment() {
         return 2
     fi
 
-    # Reserve 512 bytes for the header, proof and count. Each fresh slot
-    # uses 538 bytes. Three more cover the mempool's framing allowance,
-    # which budgets two bytes per minimum-size transaction.
-    local block_transfers=$(((max_propose_bytes - 512) / 541))
+    # Reserve 512 bytes for the header, proof and count. Each opening
+    # with the load generator's one-unit payment uses 483 bytes.
+    local block_transfers=$(((max_propose_bytes - 512) / 483))
     local default_accounts=$((block_transfers / 8 * 10 / 11))
     if ((default_accounts >= 100)); then
         default_accounts=$((default_accounts / 100 * 100))

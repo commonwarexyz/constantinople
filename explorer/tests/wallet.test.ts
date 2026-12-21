@@ -121,10 +121,12 @@ test('eight signatures can be in flight while only one slot confirms', async (t)
     const claims = await Promise.all(Array.from({ length: SLOT_COUNT }, () => w.reserve()));
     assert.equal(new Set(claims.map((claim) => claim.position)).size, SLOT_COUNT);
     await assert.rejects(w.reserve(), /All slots are waiting/);
-    const payments = await Promise.all(claims.map((claim) => claim.sign(w.publicKey.slice(1), 1n)));
+    const payments = await Promise.all(claims.map((claim) => claim.sign(w.publicKey, 1n)));
     for (const bytes of payments) {
         const tx = verifyTransaction(bytes);
         assert.equal(tx.generation, 0n);
+        assert.deepEqual(tx.senderPublicKey, w.publicKey);
+        assert.deepEqual(tx.recipient, w.publicKey);
         assert.equal(saved().slots[Number(tx.position)].payment, toHex(bytes));
     }
     assert.ok(w.signingSlots().every((head) => head.status === 'pending'));
@@ -136,7 +138,7 @@ test('eight signatures can be in flight while only one slot confirms', async (t)
     const next = await w.reserve();
     assert.equal(next.position, 11n);
     await assert.rejects(w.reserve(), /All slots are waiting/);
-    assert.equal(verifyTransaction(await next.sign(w.publicKey.slice(1), 2n)).position, 11n);
+    assert.equal(verifyTransaction(await next.sign(w.publicKey, 2n)).position, 11n);
 
     // A different untouched key or recovery authority cannot unlock this wallet.
     for (const change of ['label', 'recovery', 'slot']) {
@@ -152,11 +154,11 @@ test('eight signatures can be in flight while only one slot confirms', async (t)
 function openingState(bytes: Uint8Array) {
     const index = Number(verifyTransaction(bytes).position);
     return {
-        generation: 0n, label: bytes.slice(42, 58),
-        recovery: bytes.slice(98 + index * 16, 114 + index * 16),
+        generation: 0n, label: bytes.slice(35, 51),
+        recovery: bytes.slice(83 + index * 16, 99 + index * 16),
         slots: Array.from({ length: SLOT_COUNT }, (_, i) => i === index
-            ? { step: 1n, commitment: bytes.slice(82, 98) }
-            : { step: 0n, commitment: bytes.slice(98 + i * 16, 114 + i * 16) }),
+            ? { step: 1n, commitment: bytes.slice(67, 83) }
+            : { step: 0n, commitment: bytes.slice(83 + i * 16, 99 + i * 16) }),
     };
 }
 
@@ -173,7 +175,7 @@ test('a delayed tab snapshot cannot undo a reservation, signature or verified su
     const claim = await w.reserve();
     const reserved = saved();
     receive(idle);
-    const bytes = await claim.sign(w.publicKey.slice(1), 1n);
+    const bytes = await claim.sign(w.publicKey, 1n);
     receive(reserved);
     const index = Number(verifyTransaction(bytes).position);
     assert.equal(w.signingSlots()[index].status, 'pending');

@@ -8,36 +8,32 @@ use commonware_cryptography::Hasher;
 use commonware_cryptography_blake3::Blake3;
 use commonware_utils::TryCollect;
 
-/// A body of exactly `size` encoded bytes near the block limit. Only the framing is valid.
-pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>> {
-    use crate::{LazySignedTransaction, Transaction, TransactionSignature};
-    use commonware_codec::{DecodeExt as _, EncodeSize as _, FixedSize as _, Write as _};
+/// A frame whose current and successor keys coincide, so materialization fails.
+pub fn malformed_payment(value: std::num::NonZeroU64) -> crate::LazySignedTransaction<Blake3> {
+    use crate::{AccountKey, LazySignedTransaction, Transaction, TransactionSignature};
+    use commonware_codec::{DecodeExt, FixedSize, Write};
     use commonware_cryptography::blake3;
 
-    // Clone a minimum frame to share its deferred payload across most of the body.
-    let filler = |len: usize| {
-        let mut encoded = Vec::new();
-        len.write(&mut encoded);
-        encoded.resize(encoded.len() + len, 0xff);
-        LazySignedTransaction::decode(encoded).expect("valid lazy transaction frame")
-    };
-    let minimum = Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE;
-    let transaction = filler(minimum);
-    let frame = transaction.encode_size();
-    let count = (size - (size / frame).encode_size()) / frame;
-    let mut body = vec![transaction; count];
+    let account = AccountKey::from([1; 32]);
+    let mut encoded = Vec::new();
+    Transaction::<blake3::Digest>::new(account, account, value).write(&mut encoded);
+    encoded.extend_from_slice(&[0xff; TransactionSignature::SIZE]);
+    LazySignedTransaction::decode(encoded).expect("valid payment frame")
+}
 
-    // Keep each lazy payload within the signed transaction size bounds.
-    let mut tail = size - count.encode_size() - count * frame;
-    for item in &mut body {
-        if tail == 0 {
-            break;
-        }
-        let extra = tail
-            .min(Transaction::<blake3::Digest>::MAX_SIZE - Transaction::<blake3::Digest>::MIN_SIZE);
-        *item = filler(minimum + extra);
-        tail -= extra;
-    }
+/// A body of exactly `size` encoded bytes near the block limit. Only the framing is valid.
+pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>> {
+    use commonware_codec::EncodeSize;
+    use std::num::NonZeroU64;
+
+    // A two-byte amount adds one byte to an otherwise identical frame.
+    let small = malformed_payment(NonZeroU64::MIN);
+    let large = malformed_payment(NonZeroU64::new(128).unwrap());
+    let frame = small.encode_size();
+    let count = (size - (size / frame).encode_size()) / frame;
+    let mut body = vec![small; count];
+    let extra = size - count.encode_size() - count * frame;
+    body[..extra].fill(large);
     assert_eq!(body.encode_size(), size);
     body
 }

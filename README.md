@@ -44,14 +44,16 @@ one slot's WOTS+C key. The maintenance key can reset all eight slots without
 moving funds. The [wallet guide](explorer/README.md#wallet-access-and-recovery)
 covers passkey sign-in and offline recovery.
 
-Wallet payments and consensus votes use WOTS+C W256. Peer streams use
-W256Balanced. See [wallet authorization](crates/primitives/README.md#wallet-authorization)
+Wallets, consensus votes and peer streams use WOTS+C W512. All validators
+must agree on the stream profile and register W512 voting roots.
+See [wallet authorization](crates/primitives/README.md#wallet-authorization)
 for the signed fields and sizes.
 
 Start a new network with fresh keys, empty storage directories and new wallets.
-Wallet scheme `03` uses a 216-byte account and a distinct signing namespace
-and key derivation. Older accounts, wallet codes, transaction bytes and
-indexer tables are incompatible. Keep their storage separate.
+Payments use the same 32-byte address for either role. The signing namespace
+and wallet key derivation are specific to this format. Older accounts, wallet
+codes, transaction bytes and indexer tables are incompatible. Keep their
+storage separate.
 
 ## Packages
 

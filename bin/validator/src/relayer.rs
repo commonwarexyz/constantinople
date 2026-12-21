@@ -238,8 +238,7 @@ async fn submit_transactions<St: Strategy>(
 
     // Decoding seal-hashes every transaction, so it runs on the strategy's
     // pool with the owned permit riding in the job to bound concurrent
-    // decode CPU. Decoding stays single-threaded because the wire format has
-    // no per-transaction framing to split on.
+    // decode CPU. Each transaction starts where the preceding one ends.
     let Ok(permit) = state.decode_permits.clone().acquire_owned().await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
     };
@@ -667,8 +666,7 @@ mod tests {
 
     fn signed_transfer(seed: u64, position: u64) -> SignedTransaction<Blake3> {
         let sender = wallet(seed);
-        let recipient =
-            constantinople_primitives::AccountKey::from_public_key(&wallet(seed + 1).public_key());
+        let recipient = wallet(seed + 1).public_key();
         sender
             .sign_reserved(position, recipient, core::num::NonZeroU64::MIN)
             .unwrap()

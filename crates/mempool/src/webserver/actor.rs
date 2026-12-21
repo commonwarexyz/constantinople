@@ -1541,7 +1541,7 @@ mod tests {
             .map(|_| {
                 Transaction::new(
                     signer.public_key(),
-                    recipient.clone(),
+                    recipient,
                     NonZeroU64::new(1).expect("non-zero"),
                 )
                 .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())

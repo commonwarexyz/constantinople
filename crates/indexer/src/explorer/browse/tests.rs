@@ -263,8 +263,7 @@ impl Chain {
         let committees = (0..=last_epoch).map(Committee::new).collect::<Vec<_>>();
         let coding = coding_config_for_participants(committees[0].signers.len() as u16);
         let signer = constantinople_primitives::Wallet::new([7; 32]);
-        let sender = signer.public_key();
-        let account = AccountKey::from_public_key(&sender);
+        let account = signer.public_key();
         let leader = PrivateKey::from_seed(9).public_key();
 
         // The deterministic runner must not inherit this Tokio task's cooperative budget.
@@ -302,7 +301,7 @@ impl Chain {
             parent_transaction_start = transaction_end;
             let body = (0..count)
                 .map(|_| {
-                    Transaction::<Digest>::new(sender.clone(), sender.clone(), NonZeroU64::MIN)
+                    Transaction::<Digest>::new(account, account, NonZeroU64::MIN)
                         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
                         .unwrap()
                 })

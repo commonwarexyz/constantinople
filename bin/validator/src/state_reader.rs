@@ -6,7 +6,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
 use constantinople_engine::types::StateSyncDb;
 use constantinople_mempool::webserver::AccountReader;
-use constantinople_primitives::{Account, AccountKey, TransactionPublicKey};
+use constantinople_primitives::{Account, AccountKey};
 use futures::future::{BoxFuture, FutureExt};
 
 /// Forwards [`AccountReader::get`] to the attached state database.
@@ -38,11 +38,11 @@ where
 {
     fn get<'a>(
         &'a self,
-        public_key: TransactionPublicKey,
+        address: AccountKey,
     ) -> BoxFuture<'a, Result<Option<Account>, axum::BoxError>> {
         async move {
             let db = self.db.read().await?;
-            Ok(db.get(&AccountKey::from_public_key(&public_key)).await?)
+            Ok(db.get(&address).await?)
         }
         .boxed()
     }

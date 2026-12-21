@@ -79,7 +79,7 @@ assert_pair --indexer-publisher-rayon-threads 4 "${GENERATE_ARGS[@]}"
 assert_pair --epochs 64 "${GENERATE_ARGS[@]}"
 assert_pair --leader-term-length 1 "${GENERATE_ARGS[@]}"
 assert_pair --spammer-submitters 500 "${GENERATE_ARGS[@]}"
-assert_pair --spammer-accounts 3500 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-accounts 3900 "${GENERATE_ARGS[@]}"
 assert_pair --max-propose-bytes 16777216 "${GENERATE_ARGS[@]}"
 assert_excludes --leader-optimistic-views "${GENERATE_ARGS[@]}"
 assert_excludes --mempool-propose-priority "${GENERATE_ARGS[@]}"
@@ -95,12 +95,12 @@ assert_pair --leader-optimistic-views 16 "${GENERATE_ARGS[@]}"
 assert_contains --mempool-propose-priority "${GENERATE_ARGS[@]}"
 assert_contains --propose-skip-final-refill "${GENERATE_ARGS[@]}"
 assert_pair --spammer-submitters 200 "${GENERATE_ARGS[@]}"
-assert_pair --spammer-accounts 1700 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-accounts 1900 "${GENERATE_ARGS[@]}"
 assert_pair --max-propose-bytes 8388608 "${GENERATE_ARGS[@]}"
 
 prepare_case --leader stable --max-propose-bytes 16777216
 assert_pair --max-propose-bytes 16777216 "${GENERATE_ARGS[@]}"
-assert_pair --spammer-accounts 3500 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-accounts 3900 "${GENERATE_ARGS[@]}"
 assert_pair --max-pool-bytes 536870912 "${GENERATE_ARGS[@]}"
 
 prepare_case --leader stable --max-pool-bytes 1073741824
@@ -114,12 +114,12 @@ for leader in rotating stable; do
     assert_pair --spammer-accounts 2048 "${GENERATE_ARGS[@]}"
 done
 
-for mapping in "168000 34" "1048576 200" "2097152 400" "4194304 800" "8388608 1700" "16777216 3500" "32505856 6800"; do
+for mapping in "168000 39" "1048576 200" "2097152 400" "4194304 900" "8388608 1900" "16777216 3900" "32505856 7600"; do
     read -r cap accounts <<< "$mapping"
     prepare_case --max-propose-bytes "$cap"
     assert_pair --max-propose-bytes "$cap" "${GENERATE_ARGS[@]}"
     assert_pair --spammer-accounts "$accounts" "${GENERATE_ARGS[@]}"
-    (( 8 * (accounts + accounts / 10) * 538 + 2 * (cap / 410) + 512 <= cap )) ||
+    (( 8 * (accounts + accounts / 10) * 483 + 512 <= cap )) ||
         fail "eight full batches exceed $cap bytes"
 done
 

@@ -3,7 +3,7 @@
 use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Strategy;
 use constantinople_primitives::{
-    SignedTransaction, TRANSACTION_NAMESPACE, Transaction, TransactionPublicKey, Wallet,
+    AccountKey, SignedTransaction, TRANSACTION_NAMESPACE, Transaction, Wallet,
 };
 use core::num::NonZeroU64;
 
@@ -11,7 +11,7 @@ use core::num::NonZeroU64;
 pub type Tx = SignedTransaction<Blake3>;
 
 /// Signs one transaction for a single sender in the ring.
-fn sign_one(sender: &Wallet, recipient: TransactionPublicKey, value: NonZeroU64) -> Tx {
+fn sign_one(sender: &Wallet, recipient: AccountKey, value: NonZeroU64) -> Tx {
     let tx = Transaction::new(sender.public_key(), recipient, value);
     tx.seal_and_sign(sender, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .expect("the current ring has a slot for every transfer")

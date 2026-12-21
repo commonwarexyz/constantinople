@@ -2805,7 +2805,7 @@ mod tests {
                 state_fixtures(vec![vec![(key, Some(Account::default()))]]).remove(0);
             let signer = wallet(7);
             let public_key = signer.public_key();
-            let transaction = constantinople_primitives::Transaction::new(public_key.clone(), public_key, std::num::NonZeroU64::MIN)
+            let transaction = constantinople_primitives::Transaction::new(public_key, public_key, std::num::NonZeroU64::MIN)
             .seal_and_sign(&signer, b"metadata-proof-test", &mut Blake3::default())
             .unwrap();
             let transaction_operations = encode_operations(&[
@@ -2891,7 +2891,7 @@ mod tests {
         use crate::sql_schema::ACCOUNT_META_TABLE;
         use exoware_sql::CellValue;
 
-        let key = AccountKey::from_public_key(&wallet(7).public_key());
+        let key = wallet(7).public_key();
         let account = Account {
             signing: constantinople_primitives::SigningState {
                 generation: 13,
@@ -2951,7 +2951,7 @@ mod tests {
             let native_state = empty_states(1).remove(0);
             let signer = wallet(7);
             let key = signer.public_key();
-            let transaction = Transaction::<Blake3Digest>::new(key.clone(), key, NonZeroU64::MIN)
+            let transaction = Transaction::<Blake3Digest>::new(key, key, NonZeroU64::MIN)
                 .seal_and_sign(
                     &signer,
                     constantinople_primitives::TRANSACTION_NAMESPACE,
@@ -3086,8 +3086,8 @@ mod tests {
                 let sender_key = sender.public_key();
                 let receiver_key = receiver.public_key();
                 let transaction = Transaction::<Blake3Digest>::new(
-                    sender_key.clone(),
-                    receiver_key.clone(),
+                    sender_key,
+                    receiver_key,
                     NonZeroU64::new(1).unwrap(),
                 )
                 .seal_and_sign(&sender, b"request-size-test", &mut Blake3::default())
@@ -3096,13 +3096,13 @@ mod tests {
                     break;
                 }
                 body_bytes += transaction.encode_size();
-                for (key, balance) in [(&sender_key, 99), (&receiver_key, 101)] {
+                for (key, balance) in [(sender_key, 99), (receiver_key, 101)] {
                     let account = Account {
                         signing: Default::default(),
                         balance,
                         tx_count: 1,
                     };
-                    state_writes.push((AccountKey::from_public_key(key), Some(account)));
+                    state_writes.push((key, Some(account)));
                 }
                 transaction_ops.push(TransactionOperation::<Blake3>::Append(
                     TransactionHistoryEntry {
@@ -3199,7 +3199,7 @@ mod tests {
             let signer = wallet(7);
             let key = signer.public_key();
             let transaction = || {
-                Transaction::<Blake3Digest>::new(key.clone(), key.clone(), NonZeroU64::MIN)
+                Transaction::<Blake3Digest>::new(key, key, NonZeroU64::MIN)
                     .seal_and_sign(
                         &signer,
                         constantinople_primitives::TRANSACTION_NAMESPACE,
@@ -3214,10 +3214,9 @@ mod tests {
                 balance,
                 tx_count,
             };
-            let account_key = AccountKey::from_public_key(&key);
             let mut states = state_fixtures(vec![
-                vec![(account_key, Some(account(10, 1)))],
-                vec![(account_key, Some(account(9, 2)))],
+                vec![(key, Some(account(10, 1)))],
+                vec![(key, Some(account(9, 2)))],
             ]);
             let second_state = states.pop().unwrap();
             let first_state = states.pop().unwrap();

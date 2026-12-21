@@ -1,7 +1,7 @@
 import { bytesEqual, fromHex, toArrayBuffer, toHex } from './codec.ts';
 
 const STORE = 'wallets';
-const VERSION = 'constantinople.wallet.v3';
+const VERSION = 'constantinople.wallet.v5';
 const utf8 = new TextEncoder();
 
 interface Binding {
@@ -71,7 +71,7 @@ async function authenticate(binding: Binding, signal: AbortSignal) {
 async function enroll(id: string, signal: AbortSignal) {
     requirePasskey();
     const salt = random();
-    const name = `Constantinople · ${id.slice(2, 10)}…${id.slice(-8)}`;
+    const name = `Constantinople · ${id.slice(0, 8)}…${id.slice(-8)}`;
     const credential = await navigator.credentials.create({
         signal,
         publicKey: {
@@ -136,7 +136,7 @@ async function transact<T>(
 
 export async function listWallets(network: string): Promise<string[]> {
     const keys = await transact(network, 'readonly', (store) => store.getAllKeys());
-    return keys.filter((key): key is string => typeof key === 'string' && /^03[0-9a-f]{64}$/.test(key));
+    return keys.filter((key): key is string => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key));
 }
 
 async function read(network: string, id: string): Promise<Encrypted | undefined> {

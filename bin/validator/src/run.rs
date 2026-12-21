@@ -39,6 +39,7 @@ use constantinople_engine::{
 };
 use constantinople_mempool::webserver::{self, AccountReader, Mailbox};
 use constantinople_primitives::{
+    WotsProfile,
     epoch::{Identity, PrivateKey, VoteTree},
     proposal::{MAXIMUM_MESSAGE_SIZE, max_transaction_bytes},
 };
@@ -117,7 +118,7 @@ fn default_mempool_drop_grace_blocks(num_validators: usize) -> u64 {
 }
 
 // SLH-DSA authenticates the handshake. Each cleartext frame uses a fresh WOTS+C key.
-const fn network_upgrader(signer: PrivateKey) -> WotsC<PrivateKey> {
+const fn network_upgrader(signer: PrivateKey) -> WotsC<PrivateKey, WotsProfile> {
     WotsC::new(
         signer,
         StreamConfig {

@@ -138,7 +138,7 @@ mod tests {
         let hasher = &mut Blake3::default();
         let public_key = key.public_key();
         Transaction::new(
-            public_key.clone(),
+            public_key,
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
         )

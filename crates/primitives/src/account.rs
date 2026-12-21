@@ -1,7 +1,7 @@
 //! Account model for the Constantinople chain.
 
 use crate::{
-    KeyUse, SLOT_COUNT, TransactionPublicKey,
+    KeyUse, SLOT_COUNT,
     auth::{Keys, Update},
 };
 use bytes::BufMut;
@@ -34,19 +34,6 @@ impl PartialOrd for AccountKey {
     #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-impl AccountKey {
-    pub fn from_public_key(public_key: &TransactionPublicKey) -> Self {
-        Self::from(public_key.root().0)
-    }
-
-    pub fn from_public_key_bytes(bytes: &[u8]) -> Option<Self> {
-        use commonware_codec::{Copying, DecodeExt};
-        Some(Self::from_public_key(
-            &TransactionPublicKey::decode(Copying(bytes)).ok()?,
-        ))
     }
 }
 
@@ -288,7 +275,7 @@ impl Read for Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{Copying, DecodeExt, FixedSize};
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
 
     #[test]
     fn account_key_order_uses_the_first_differing_byte() {
@@ -318,13 +305,15 @@ mod tests {
     }
 
     #[test]
-    fn account_key_uses_the_wallet_root() {
-        let wallet = crate::Wallet::new([6; 32]);
-        let public_key = wallet.public_key();
-        let key = AccountKey::from_public_key(&public_key);
-        assert_eq!(key.as_ref(), public_key.root().as_ref());
-        assert_eq!(AccountKey::from_public_key_bytes(&public_key), Some(key));
-        assert_eq!(AccountKey::from_public_key_bytes(&public_key[1..]), None);
+    fn wallet_addresses_use_all_32_bytes() {
+        let address = crate::Wallet::new([6; 32]).public_key();
+        let encoded = address.encode();
+        assert_eq!(encoded.len(), 32);
+        assert_eq!(AccountKey::decode(encoded.clone()).unwrap(), address);
+        assert!(AccountKey::decode(encoded.slice(1..)).is_err());
+        let mut tagged = vec![3];
+        tagged.extend_from_slice(&encoded);
+        assert!(AccountKey::decode(tagged).is_err());
     }
 
     #[test]

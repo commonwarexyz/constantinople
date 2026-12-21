@@ -2,9 +2,7 @@ import { verify_transaction } from './gen/account_wasm/constantinople_account_pr
 import { EXHAUSTED_STEP, SLOT_COUNT } from './qmdb.ts';
 import { initAccountProofWasm } from './wasm.ts';
 
-const PUBLIC_KEY_BYTES = 33;
 const ACCOUNT_KEY_BYTES = 32;
-const WOTS_C_SCHEME = 3;
 const MAX_U64 = (1n << 64n) - 1n;
 
 export interface TransactionDraft {
@@ -59,7 +57,7 @@ export async function encodeSignedTransaction(
     sign: (recipient: Uint8Array, amount: bigint) => Promise<Uint8Array>,
 ): Promise<EncodedTransaction> {
     // Check every field before signing. WASM integers wrap at 64 bits.
-    await accountKeyFromPublicKey(draft.senderPublicKey);
+    assertByteLength(draft.senderPublicKey, ACCOUNT_KEY_BYTES, 'sender account key');
     assertByteLength(draft.toAccountKey, ACCOUNT_KEY_BYTES, 'recipient account key');
     if (draft.value <= 0n || draft.value > MAX_U64) throw new Error('invalid payment amount');
     if (draft.generation < 0n || draft.generation > MAX_U64) throw new Error('invalid wallet generation');
@@ -107,12 +105,6 @@ export function fromHex(value: string): Uint8Array {
         bytes[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
     }
     return bytes;
-}
-
-export async function accountKeyFromPublicKey(publicKey: Uint8Array): Promise<Uint8Array> {
-    assertByteLength(publicKey, PUBLIC_KEY_BYTES, 'public key');
-    if (publicKey[0] !== WOTS_C_SCHEME) throw new Error('unsupported wallet address format');
-    return publicKey.slice(1);
 }
 
 function encodeUsize(value: number): Uint8Array {

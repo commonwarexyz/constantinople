@@ -47,7 +47,7 @@ const CONFLICT = 'Signing state differs from this device. Stop using other copie
 
 function derive(code: string, network: string) {
     if (!/^[0-9a-f]{88}$/.test(network)) throw new Error('Missing network checkpoint.');
-    const input = new TextEncoder().encode('constantinople/wallet/network/v2');
+    const input = new TextEncoder().encode('constantinople/wallet/network/v4');
     return blake3(bytesConcat(input, fromHex(network), fromHex(code)));
 }
 
@@ -84,7 +84,7 @@ function signerFor(seed: string, network: string, generation: bigint) {
 function marker() {
     const signer = new SigningWallet(crypto.getRandomValues(new Uint8Array(32)), 0n);
     try {
-        return signer.sign(0n, signer.public_key().slice(1), 1n);
+        return signer.sign(0n, signer.public_key(), 1n);
     } finally {
         signer.free();
     }
@@ -92,7 +92,7 @@ function marker() {
 
 async function current(network: WalletNetwork, id: string, signal: AbortSignal) {
     try {
-        return await loadAccountBundle({ ...network, account: id.slice(2), includeTransactions: false, signal });
+        return await loadAccountBundle({ ...network, account: id, includeTransactions: false, signal });
     } catch (error) {
         if (accountLookupFailure(error).notFound) return null;
         throw error;

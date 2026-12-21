@@ -34,8 +34,8 @@ use commonware_storage::{
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, AccountKey, Block, Header, LazySignedTransaction, Sealable, SealedBlock,
-    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
+    Account, Block, Header, LazySignedTransaction, Sealable, SealedBlock, SignedTransaction,
+    StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
     epoch::{Identity, PrivateKey},
     fixtures::{key_use, sized_block_body, wallet},
     proposal::MAXIMUM_BLOCK_SIZE,
@@ -143,7 +143,7 @@ async fn verify_harness(context: &deterministic::Context) -> VerifyHarness {
     let (mut state_batch, transaction_batch) = batches(&dbs).await;
     for funded in [&sender, &alt_sender] {
         state_batch = state_batch.write(
-            AccountKey::from_public_key(&funded.public_key()),
+            funded.public_key(),
             Some(Account {
                 signing: Default::default(),
                 balance: 1_000_000,
@@ -1436,7 +1436,7 @@ fn parent_inactivity_floor_skips_the_parent_commit() {
             .map(|position| {
                 Transaction::new(
                     payer.public_key(),
-                    to.clone(),
+                    to,
                     NonZeroU64::new(position + 1).expect("test value should be non-zero"),
                 )
                 .seal_and_sign(

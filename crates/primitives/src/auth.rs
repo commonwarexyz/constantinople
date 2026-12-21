@@ -8,103 +8,30 @@
 //!   reset     generation g -> g + 1, fresh keys in all slots
 //! ```
 
-use crate::{AccountKey, Sealable, SignedTransaction, TRANSACTION_NAMESPACE, Transaction};
+use crate::{
+    AccountKey, Sealable, SignedTransaction, TRANSACTION_NAMESPACE, Transaction, WotsProfile,
+};
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, EncodeSize, Error, FixedSize, Read, ReadExt, Write,
+    Buf, Copying, DecodeExt as _, EncodeSize, Error, FixedSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::{Hasher, Secret, blake3::Digest};
 use commonware_cryptography_blake3::Blake3;
 use commonware_cryptography_wots_c::{
-    BatchItem, Label, PreparedKey, PublicKey, Signature, WotsCBlake3W256, verify_batch,
+    BatchItem, Label, PreparedKey, PublicKey, Signature, verify_batch,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Array, Span};
-use core::{
-    fmt,
-    ops::Deref,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const SCHEME: u8 = 3;
 pub const SLOT_COUNT: usize = 8;
 const STRIDE: u64 = SLOT_COUNT as u64;
 const MAINTENANCE: u64 = u64::MAX;
 const LAST_PAYMENT: u64 = u32::MAX as u64 * STRIDE - 1;
-type Key = PreparedKey<WotsCBlake3W256>;
-type PaymentKey = PublicKey<WotsCBlake3W256>;
+type Key = PreparedKey<WotsProfile>;
+type PaymentKey = PublicKey<WotsProfile>;
 type Head = [u8; PaymentKey::SIZE];
-pub type TransactionSignature = Signature<WotsCBlake3W256>;
-
-/// Scheme byte followed by the wallet's 32-byte payment address.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct TransactionPublicKey([u8; 33]);
-
-impl TransactionPublicKey {
-    pub fn from_root(root: Digest) -> Self {
-        let mut bytes = [SCHEME; Self::SIZE];
-        bytes[1..].copy_from_slice(root.as_ref());
-        Self(bytes)
-    }
-
-    pub fn root(&self) -> Digest {
-        Digest(self.0[1..].try_into().expect("fixed-width root"))
-    }
-}
-
-impl Write for TransactionPublicKey {
-    fn write(&self, buf: &mut impl BufMut) {
-        buf.put_slice(&self.0);
-    }
-}
-
-impl Read for TransactionPublicKey {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        let bytes = <[u8; Self::SIZE]>::read(buf)?;
-        if bytes[0] != SCHEME {
-            return Err(Error::Invalid(
-                "TransactionPublicKey",
-                "unknown wallet scheme",
-            ));
-        }
-        Ok(Self(bytes))
-    }
-}
-
-impl FixedSize for TransactionPublicKey {
-    const SIZE: usize = 1 + Digest::SIZE;
-}
-
-impl Span for TransactionPublicKey {}
-impl Array for TransactionPublicKey {}
-
-impl AsRef<[u8]> for TransactionPublicKey {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Deref for TransactionPublicKey {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-
-impl fmt::Debug for TransactionPublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl fmt::Display for TransactionPublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        commonware_formatting::Hex(&self.0).fmt(f)
-    }
-}
+pub type TransactionSignature = Signature<WotsProfile>;
 
 /// All public keys installed together at first use or recovery.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
@@ -119,23 +46,24 @@ impl Keys {
 
     fn payment_digest(&self) -> Digest {
         Blake3::hash(&[
-            b"constantinople/wallet/payments/v3",
+            b"constantinople/wallet/payments/v5",
             self.payments.as_flattened(),
         ])
     }
 
-    fn address(&self) -> Digest {
+    fn address(&self) -> AccountKey {
         address(self.label, self.recovery, self.payment_digest())
     }
 }
 
-fn address(label: Label, recovery: Head, payments: Digest) -> Digest {
-    Blake3::hash(&[
-        b"constantinople/wallet/address/v3",
+fn address(label: Label, recovery: Head, payments: Digest) -> AccountKey {
+    let root = Blake3::hash(&[
+        b"constantinople/wallet/address/v5",
         &label,
         &recovery,
         payments.as_ref(),
-    ])
+    ]);
+    AccountKey::from(root.0)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
@@ -181,9 +109,10 @@ impl Default for KeyUse {
 }
 
 impl KeyUse {
-    const PREFIX: usize = u64::SIZE + bool::SIZE + Label::SIZE + PaymentKey::SIZE;
-    pub(crate) const PAYMENT_SIZE: usize = Self::PREFIX + u64::SIZE + PaymentKey::SIZE;
-    pub(crate) const OPENING_SIZE: usize = SLOT_COUNT * PaymentKey::SIZE;
+    const BASE_SIZE: usize = Label::SIZE + PaymentKey::SIZE;
+    pub(crate) const PAYMENT_SIZE: usize = Self::BASE_SIZE + PaymentKey::SIZE;
+    pub(crate) const INITIAL_RESET_SIZE: usize = Self::BASE_SIZE + Keys::SIZE + Digest::SIZE;
+    const OPENING_SIZE: usize = SLOT_COUNT * PaymentKey::SIZE;
 
     pub const fn step(&self) -> u64 {
         self.position / STRIDE
@@ -222,21 +151,10 @@ impl KeyUse {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        match &self.update {
-            Update::Payment { next, opening } => {
-                self.position <= LAST_PAYMENT
-                    && self.current != *next
-                    && opening.is_some() == (self.generation == 0 && self.step() == 0)
-            }
-            Update::Reset(reset) => {
-                self.position == MAINTENANCE
-                    && self.generation != u64::MAX
-                    && reset.payments.is_some() == (self.generation == 0)
-            }
-        }
+        self.header().valid() && self.successor() != Some(self.current)
     }
 
-    fn public_key(&self, sender: &TransactionPublicKey) -> Option<PaymentKey> {
+    fn public_key(&self, sender: AccountKey) -> Option<PaymentKey> {
         if !self.valid() {
             return None;
         }
@@ -248,7 +166,7 @@ impl KeyUse {
                 Update::Reset(reset) => Some(address(self.label, self.current, reset.payments?)),
                 Update::Payment { .. } => self.opening().map(|keys| keys.address()),
             };
-            if root.is_some_and(|root| root != sender.root()) {
+            if root.is_some_and(|root| root != sender) {
                 return None;
             }
         }
@@ -256,28 +174,156 @@ impl KeyUse {
     }
 }
 
-impl EncodeSize for KeyUse {
-    fn encode_size(&self) -> usize {
-        match &self.update {
-            Update::Payment { opening, .. } => {
-                Self::PAYMENT_SIZE + usize::from(opening.is_some()) * Self::OPENING_SIZE
+/// The two initial forms imply generation zero. A reset has no payment position.
+#[derive(Clone, Copy, PartialEq, Eq, derive_more::TryFrom)]
+#[try_from(repr)]
+#[repr(u8)]
+enum Kind {
+    Payment = 0,
+    OpeningPayment = 1,
+    Reset = 2,
+    InitialReset = 3,
+}
+
+pub(crate) struct KeyHeader {
+    kind: Kind,
+    generation: u64,
+    position: u64,
+}
+
+impl KeyHeader {
+    // A signing position has one wire form, including on a restored wallet.
+    const fn valid(&self) -> bool {
+        match self.kind {
+            Kind::Payment => {
+                self.position <= LAST_PAYMENT && (self.generation != 0 || self.position >= STRIDE)
             }
-            Update::Reset(reset) => {
-                Self::PREFIX + Keys::SIZE + usize::from(reset.payments.is_some()) * Digest::SIZE
+            Kind::OpeningPayment => self.generation == 0 && self.position < STRIDE,
+            Kind::Reset => {
+                self.position == MAINTENANCE && self.generation != 0 && self.generation != u64::MAX
             }
+            Kind::InitialReset => self.position == MAINTENANCE && self.generation == 0,
+        }
+    }
+
+    pub(crate) const fn is_payment(&self) -> bool {
+        matches!(self.kind, Kind::Payment | Kind::OpeningPayment)
+    }
+
+    pub(crate) const fn witness_size(&self) -> usize {
+        match self.kind {
+            Kind::Payment => KeyUse::PAYMENT_SIZE,
+            Kind::OpeningPayment => KeyUse::PAYMENT_SIZE + KeyUse::OPENING_SIZE,
+            Kind::Reset => KeyUse::BASE_SIZE + Keys::SIZE,
+            Kind::InitialReset => KeyUse::INITIAL_RESET_SIZE,
+        }
+    }
+
+    const fn has_generation(&self) -> bool {
+        matches!(self.kind, Kind::Payment | Kind::Reset)
+    }
+
+    pub(crate) fn read_witness(self, buf: &mut impl Buf) -> Result<KeyUse, Error> {
+        let label = Label::read(buf)?;
+        let current = Head::read(buf)?;
+        let update = if self.is_payment() {
+            let next = Head::read(buf)?;
+            let opening = (self.kind == Kind::OpeningPayment)
+                .then(|| <[Head; SLOT_COUNT]>::read(buf).map(Arc::new))
+                .transpose()?;
+            Update::Payment { next, opening }
+        } else {
+            let keys = Keys {
+                label: Label::read(buf)?,
+                recovery: Head::read(buf)?,
+                payments: <[Head; SLOT_COUNT]>::read(buf)?,
+            };
+            let payments = (self.kind == Kind::InitialReset)
+                .then(|| Digest::read(buf))
+                .transpose()?;
+            Update::Reset(Arc::new(Reset { keys, payments }))
+        };
+        Ok(KeyUse {
+            generation: self.generation,
+            position: self.position,
+            label,
+            current,
+            update,
+        })
+    }
+}
+
+impl Read for KeyHeader {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+        let tag = u8::read(buf)?;
+        let kind = Kind::try_from(tag).map_err(|_| Error::InvalidEnum(tag))?;
+        let generation = match kind {
+            Kind::Payment | Kind::Reset => UInt::<u64>::read(buf)?.0,
+            Kind::OpeningPayment | Kind::InitialReset => 0,
+        };
+        let position = match kind {
+            Kind::Payment | Kind::OpeningPayment => UInt::<u64>::read(buf)?.0,
+            Kind::Reset | Kind::InitialReset => MAINTENANCE,
+        };
+
+        let header = Self {
+            kind,
+            generation,
+            position,
+        };
+        if !header.valid() {
+            return Err(Error::Invalid(
+                "KeyHeader",
+                "invalid generation or position",
+            ));
+        }
+        Ok(header)
+    }
+}
+
+impl Write for KeyHeader {
+    fn write(&self, buf: &mut impl BufMut) {
+        (self.kind as u8).write(buf);
+        if self.has_generation() {
+            UInt(self.generation).write(buf);
+        }
+        if self.is_payment() {
+            UInt(self.position).write(buf);
         }
     }
 }
 
-impl Write for KeyUse {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.generation.write(buf);
-        self.is_reset().write(buf);
+impl EncodeSize for KeyHeader {
+    fn encode_size(&self) -> usize {
+        1 + usize::from(self.has_generation()) * UInt(self.generation).encode_size()
+            + usize::from(self.is_payment()) * UInt(self.position).encode_size()
+    }
+}
+
+impl KeyUse {
+    pub(crate) fn header(&self) -> KeyHeader {
+        let kind = match &self.update {
+            Update::Payment {
+                opening: Some(_), ..
+            } => Kind::OpeningPayment,
+            Update::Payment { opening: None, .. } => Kind::Payment,
+            Update::Reset(reset) if reset.payments.is_some() => Kind::InitialReset,
+            Update::Reset(_) => Kind::Reset,
+        };
+        KeyHeader {
+            kind,
+            generation: self.generation,
+            position: self.position,
+        }
+    }
+
+    pub(crate) fn write_witness(&self, buf: &mut impl BufMut) {
         self.label.write(buf);
         self.current.write(buf);
         match &self.update {
             Update::Payment { next, opening } => {
-                self.position.write(buf);
                 next.write(buf);
                 if let Some(opening) = opening {
                     buf.put_slice(opening.as_flattened());
@@ -295,49 +341,25 @@ impl Write for KeyUse {
     }
 }
 
+impl EncodeSize for KeyUse {
+    fn encode_size(&self) -> usize {
+        let header = self.header();
+        header.encode_size() + header.witness_size()
+    }
+}
+
+impl Write for KeyUse {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.header().write(buf);
+        self.write_witness(buf);
+    }
+}
+
 impl Read for KeyUse {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        let generation = u64::read(buf)?;
-        let reset = bool::read(buf)?;
-        let label = Label::read(buf)?;
-        let current = Head::read(buf)?;
-
-        // Both optional openings have a single canonical length for the signing position.
-        let read_keys = |buf: &mut _| -> Result<_, Error> {
-            let mut keys = [Head::default(); SLOT_COUNT];
-            for key in &mut keys {
-                *key = Head::read(buf)?;
-            }
-            Ok(keys)
-        };
-        let (position, update) = if reset {
-            let keys = Keys {
-                label: Label::read(buf)?,
-                recovery: Head::read(buf)?,
-                payments: read_keys(buf)?,
-            };
-            let payments = (generation == 0).then(|| Digest::read(buf)).transpose()?;
-            (
-                MAINTENANCE,
-                Update::Reset(Arc::new(Reset { keys, payments })),
-            )
-        } else {
-            let position = u64::read(buf)?;
-            let next = Head::read(buf)?;
-            let opening = (generation == 0 && position < STRIDE)
-                .then(|| read_keys(buf).map(Arc::new))
-                .transpose()?;
-            (position, Update::Payment { next, opening })
-        };
-        Ok(Self {
-            generation,
-            position,
-            label,
-            current,
-            update,
-        })
+        KeyHeader::read(buf)?.read_witness(buf)
     }
 }
 
@@ -348,7 +370,7 @@ pub struct Wallet {
     generation: u64,
     seed: Secret<[u8; 32]>,
     keys: Keys,
-    public_key: TransactionPublicKey,
+    public_key: AccountKey,
     issued: AtomicU64,
     reserved: [AtomicU64; SLOT_COUNT],
 }
@@ -361,7 +383,7 @@ impl Wallet {
     /// Recovery uses the permanent address and the certified generation.
     pub fn restore(master: [u8; 32], generation: u64) -> Self {
         let (seed, keys) = Self::derive(&master, generation);
-        let root = if generation == 0 {
+        let public_key = if generation == 0 {
             keys.address()
         } else {
             Self::derive(&master, 0).1.address()
@@ -371,7 +393,7 @@ impl Wallet {
             generation,
             seed,
             keys,
-            public_key: TransactionPublicKey::from_root(root),
+            public_key,
             issued: AtomicU64::new(0),
             reserved: Default::default(),
         }
@@ -381,7 +403,7 @@ impl Wallet {
         // A key used under a different transaction format or generation must never sign again.
         let seed = Secret::new(
             Blake3::hash(&[
-                b"constantinople/wallet/w256/v3",
+                b"constantinople/wallet/w512/v5",
                 &generation.to_be_bytes(),
                 master,
             ])
@@ -400,8 +422,8 @@ impl Wallet {
         (seed, keys)
     }
 
-    pub fn public_key(&self) -> TransactionPublicKey {
-        self.public_key.clone()
+    pub const fn public_key(&self) -> AccountKey {
+        self.public_key
     }
 
     pub fn fresh_slots(&self) -> u32 {
@@ -439,7 +461,7 @@ impl Wallet {
         namespace: &[u8],
         hasher: &mut H,
     ) -> Option<SignedTransaction<H>> {
-        if tx.sender()? != &self.public_key || tx.value == 0 {
+        if tx.sender() != self.public_key || tx.value == 0 {
             return None;
         }
 
@@ -468,7 +490,7 @@ impl Wallet {
         {
             return None;
         }
-        let tx = Transaction::payment(self.public_key(), to, value);
+        let tx = Transaction::new(self.public_key(), to, value);
         self.spend(position, tx, TRANSACTION_NAMESPACE, &mut Blake3::default())
     }
 
@@ -549,7 +571,7 @@ impl<H: Hasher> SignedTransaction<H> {
         if !tx.valid_action() {
             return None;
         }
-        tx.key.public_key(tx.sender()?)
+        tx.key.public_key(tx.sender())
     }
 
     /// Settlement checks the authenticated position against the current account.
@@ -650,9 +672,9 @@ mod tests {
             );
         };
         verify(&payments, true);
-        assert_eq!(payments[0].encode_size(), 538);
-        assert_eq!(payments[8].encode_size(), 410);
-        assert_eq!(payments[130].encode_size(), 538);
+        assert_eq!(payments[0].encode_size(), 483);
+        assert_eq!(payments[8].encode_size(), 356);
+        assert_eq!(payments[130].encode_size(), 497);
 
         // Preserve the framing and key position while corrupting one witness at a time.
         for i in [0, 8, 127, 128, 129, 130] {
@@ -684,7 +706,7 @@ mod tests {
         );
         assert_eq!(
             first.encode_size() - next.encode_size(),
-            KeyUse::OPENING_SIZE
+            KeyUse::OPENING_SIZE - 1
         );
         assert!(pay(0).is_some());
         assert_eq!(wallet.fresh_slots(), 6);
@@ -695,10 +717,7 @@ mod tests {
         // Recovery never signs a second payment, even if every slot is in doubt.
         let reset = Wallet::restore(seed, 0).reset().unwrap();
         assert_eq!(reset.encode(), wallet.reset().unwrap().encode());
-        assert_eq!(
-            reset.value().recipient(),
-            AccountKey::from_public_key(&wallet.public_key())
-        );
+        assert_eq!(reset.value().recipient(), wallet.public_key());
         assert!(reset.verify_signature(TRANSACTION_NAMESPACE));
         let new = Wallet::restore(seed, 1);
         assert_eq!(new.public_key(), wallet.public_key());
@@ -707,7 +726,7 @@ mod tests {
         };
         assert_eq!(new.keys, change.keys);
         assert_ne!(new.keys, wallet.keys);
-        assert_eq!(new.reset().unwrap().encode_size(), 506);
+        assert_eq!(new.reset().unwrap().encode_size(), 466);
         assert!(Wallet::restore(seed, u64::MAX).reset().is_none());
     }
 
@@ -854,7 +873,7 @@ mod tests {
 
         // Check membership independently of the signature over the message.
         let key = &tx.value().key;
-        assert!(key.public_key(&sender).is_some());
+        assert!(key.public_key(sender).is_some());
         for slot in 0..SLOT_COUNT {
             let mut changed = key.clone();
             let Update::Payment {
@@ -865,7 +884,7 @@ mod tests {
                 unreachable!()
             };
             Arc::make_mut(opening)[slot][0] ^= 1;
-            assert!(changed.public_key(&sender).is_none());
+            assert!(changed.public_key(sender).is_none());
         }
         let reset = wallet.reset().unwrap();
         let mut changed = reset.value().key.clone();
@@ -873,7 +892,7 @@ mod tests {
             unreachable!()
         };
         Arc::make_mut(change).payments.as_mut().unwrap().0[0] ^= 1;
-        assert!(changed.public_key(&sender).is_none());
+        assert!(changed.public_key(sender).is_none());
     }
 
     #[test]

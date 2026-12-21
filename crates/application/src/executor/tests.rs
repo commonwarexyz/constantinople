@@ -275,13 +275,13 @@ fn slots_advance_independently_and_reset_retires_pending_payments() {
 
     // Proposers must refuse an early child and a repeated payment across refills.
     let wallet = Wallet::new([3; 32]);
-    let sender = AccountKey::from_public_key(&wallet.public_key());
+    let sender = wallet.public_key();
     let payment = |wallet: &Wallet, position| {
         let tx = wallet
             .sign_reserved(position, key(2), NonZeroU64::MIN)
             .unwrap();
         assert!(tx.verify_signature(TRANSACTION_NAMESPACE));
-        super::prepare_transfer(&tx).unwrap()
+        super::prepare_transfer(&tx)
     };
     let first = payment(&wallet, 0);
     let independent = payment(&wallet, 1);
@@ -310,7 +310,7 @@ fn slots_advance_independently_and_reset_retires_pending_payments() {
     }
 
     // A payment before recovery still counts. The reset moves no funds and retires every slot.
-    let reset = super::prepare_transfer(&wallet.reset().unwrap()).unwrap();
+    let reset = super::prepare_transfer(&wallet.reset().unwrap());
     assert_eq!(reset.sender, reset.recipient);
     let settled = verify(&empty, &[first.clone(), reset.clone()], 42, &Sequential).unwrap();
     let state = settled

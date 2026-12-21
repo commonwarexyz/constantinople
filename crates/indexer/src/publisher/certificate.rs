@@ -915,7 +915,7 @@ mod tests {
         let signer = wallet(2);
         let sender = signer.public_key();
         let transaction = Transaction::<Blake3Digest>::new(
-            sender.clone(),
+            sender,
             sender,
             NonZeroU64::new(1).expect("transaction value is non-zero"),
         )

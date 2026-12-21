@@ -23,12 +23,10 @@ pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
         .checked_sub(maximum_header_size())?
         .checked_sub(StateSyncProof::<blake3::Digest>::max_encode_size())?;
 
-    // The shortest payment needs the most two-byte prefixes per block.
+    // Only the transaction count precedes the signed messages.
     let minimum_transaction = Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE;
     let max_transaction_count = body_bytes / minimum_transaction;
-    let framing = max_transaction_count.encode_size()
-        + max_transaction_count * minimum_transaction.encode_size();
-    body_bytes.checked_sub(framing)
+    body_bytes.checked_sub(max_transaction_count.encode_size())
 }
 
 fn maximum_header_size() -> usize {
@@ -94,9 +92,7 @@ mod tests {
                 NonZeroU64::MIN,
             )
             .unwrap();
-        let maximum = crate::Wallet::new([7; 32])
-            .sign_reserved(0, crate::AccountKey::from([1; 32]), NonZeroU64::MIN)
-            .unwrap();
+        let maximum = wallet.reset().unwrap();
         assert_eq!(
             minimum.encode_size(),
             Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE
@@ -130,11 +126,6 @@ mod tests {
     #[test]
     fn selection_budget_fits_encoded_blocks() {
         let transactions = transaction_size_extremes();
-        let minimum_size = transactions[0].encode_size();
-        let maximum_size = transactions[1].encode_size();
-        assert_eq!(minimum_size.encode_size(), 2);
-        assert_eq!(maximum_size.encode_size(), 2);
-
         for pattern in [&transactions[..1], &transactions[1..], &transactions[..]] {
             for block_budget in [
                 512,

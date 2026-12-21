@@ -950,12 +950,12 @@ mod unit_tests {
 
     #[test]
     fn shard_limit_accepts_maximum_proposals() {
-        // A payment without an opening maximizes the prefix count.
+        // The shortest payment maximizes the transaction count.
         let signer = constantinople_primitives::Wallet::new([13; 32]);
         let transaction = signer
             .sign_reserved(
                 constantinople_primitives::SLOT_COUNT as u64,
-                constantinople_primitives::AccountKey::from_public_key(&signer.public_key()),
+                signer.public_key(),
                 NonZeroU64::MIN,
             )
             .unwrap();
@@ -993,8 +993,7 @@ mod unit_tests {
         .into();
         assert!(block.encode_size() <= MAXIMUM_BLOCK_SIZE);
 
-        // The budget reserves framing for minimum-size transactions, so the slack a maximum
-        // proposal leaves grows with the block size.
+        // Only the unused header allowance and a partial payment can remain.
         assert!(MAXIMUM_BLOCK_SIZE - block.encode_size() < MAXIMUM_BLOCK_SIZE / 4096);
         type TestShard = Shard<EngineBlock<Blake3, Identity>, ReedSolomon<Blake3>, Blake3>;
         for validators in [4, 7, 50] {

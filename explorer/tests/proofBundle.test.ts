@@ -135,7 +135,7 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
         { ...empty(), headers: Array(4097).fill('00') },
         { ...empty(), headers: ['00'.repeat(513)] },
         { ...empty(), transactions: Array(51).fill(rows[0]) },
-        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(539) }] },
+        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(498) }] },
         { ...empty(), transactions: [{ ...rows[0], location: 1 }] },
         ...['-1', '01', '18446744073709551616'].flatMap((value) => [
             { ...empty(), transactions: [{ ...rows[0], senderIndex: value }] },
@@ -156,7 +156,7 @@ test('typed proof inputs enforce bounds before certificate verification', () => 
         (bundle) => { bundle.headers = [new Uint8Array(513)]; },
         (bundle) => { bundle.sequenceNumber = 1n << 64n; },
         (bundle) => { bundle.transactions = Array(51).fill(bundle.transactions[0]); },
-        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(539); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(498); },
         (bundle) => { bundle.transactions[0]!.body = new Uint8Array(); },
         (bundle) => { bundle.transactions[0]!.index = 0x100000000; },
         (bundle) => { bundle.transactions[0]!.location = -1n; },
@@ -663,7 +663,7 @@ nativeTest('a first-use slot opening verifies alone and in its block', async () 
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     const wire = fixture.walletBundle;
-    assert.equal(wire.transactions[0]!.body.length / 2, 538);
+    assert.equal(wire.transactions[0]!.body.length / 2, 483);
     const proof = await verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, wire);
     assert.equal(proof.height, 4n);
     const block = await verifyBlockBundle({ ...opts, height: 4n }, fixture.walletBlock);
@@ -674,7 +674,7 @@ nativeTest('a first-use slot opening verifies alone and in its block', async () 
 
     // An initial payment fills the signed transaction budget exactly.
     const malformed = structuredClone(wire);
-    malformed.transactions[0]!.body = '00'.repeat(539);
+    malformed.transactions[0]!.body = '00'.repeat(498);
     await assert.rejects(verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, malformed), /oversized signed transaction/);
 });
 
@@ -838,10 +838,10 @@ nativeTest('real aggregate proofs reject altered certificates, ancestry, positio
         (wire: WireBundle) => { wire.transactions[0]!.index++; },
         (wire: WireBundle) => { wire.transactions[0]!.senderIndex = (BigInt(wire.transactions[0]!.senderIndex) + 1n).toString(); },
         (wire: WireBundle) => { wire.transactions[0]!.recipientIndex = (BigInt(wire.transactions[0]!.recipientIndex) + 1n).toString(); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 34); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 66); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 74); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 33); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 0); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 2); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 1); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 3); },
         (wire: WireBundle) => { wire.transactionsProof = mutated(wire.transactionsProof!); },
         (wire: WireBundle) => { wire.transactions.pop(); },
         (wire: WireBundle) => { wire.nextCursor = '49'; },

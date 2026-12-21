@@ -26,8 +26,8 @@ const MAX_HEADERS = MAX_ANCESTRY_HEADERS;
 /** A fixed update encodes a tag, the account key and its authenticated value. */
 const ACCOUNT_OPERATION_BYTES = 1 + 32 + ACCOUNT_VALUE_BYTES;
 
-/** The largest message is an initial payment or reset, followed by its WOTS+C signature. */
-const MAX_TRANSACTION_BYTES = 266 + 272;
+/** The initial reset carries both the replacement keys and the initial payment digest. */
+const MAX_TRANSACTION_BYTES = 257 + 240;
 
 // The block stream and balance reads need only the account and certificate verifier.
 let historyVerifier: Promise<QmdbProofVerifier> | undefined;
@@ -586,7 +586,7 @@ async function verifyTransactions(envelope: Envelope, target: LatestProofTarget)
 function decodeTransaction(row: TransactionRow): CanonicalTransaction {
     const tx = verifyTransaction(row.body);
     return {
-        digest: toHex(tx.digest), sender: toHex(tx.senderPublicKey.subarray(1)), recipient: toHex(tx.recipient),
+        digest: toHex(tx.digest), sender: toHex(tx.senderPublicKey), recipient: toHex(tx.recipient),
         value: tx.value, generation: tx.generation, position: tx.position, location: row.location,
     };
 }

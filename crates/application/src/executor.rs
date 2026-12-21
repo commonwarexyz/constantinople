@@ -37,18 +37,18 @@ pub struct PreparedTransfer {
     pub key: KeyUse,
 }
 
-/// Prepares one transaction for settlement, or returns `None` if its sender key does not decode.
-pub fn prepare_transfer<H>(transaction: &SignedTransaction<H>) -> Option<PreparedTransfer>
+/// Pairs the transfer with the key change applied to its sender.
+pub fn prepare_transfer<H>(transaction: &SignedTransaction<H>) -> PreparedTransfer
 where
     H: Hasher,
 {
     let transfer = transaction.value();
-    Some(PreparedTransfer {
-        sender: AccountKey::from_public_key(transfer.sender_lazy().get()?),
+    PreparedTransfer {
+        sender: transfer.sender(),
         recipient: transfer.recipient(),
         value: transfer.value,
         key: transfer.key.clone(),
-    })
+    }
 }
 
 /// A state account as [`commonware_glue::transfers`] settles it.

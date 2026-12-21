@@ -57,22 +57,33 @@ outstanding payment in that generation. The last generation cannot reset.
 
 ## Transaction encoding
 
-The sender is the scheme byte `03` followed by the permanent address.
-WOTS+C W256 signs the BLAKE3 digest of the entire message under
-`constantinople-tx/v3`. The payment position is the signature counter.
-A reset has an implicit zero amount and names its sender as the recipient.
+The first byte identifies the operation. The integers that follow it use
+canonical unsigned varints. Together they determine the full frame size,
+so a block reader can skip a signature without decoding it.
 
 ```text
-common    sender 33 | generation 8 | reset flag 1 | label 16 | current key 16
-payment   position 8 | successor 16 | [opening 128] | recipient 32 | amount 8
-reset     new label 16 | recovery key 16 | payment keys 128 | [payment digest 32]
-
-                                    message   signature   signed   in block
-generation 0, first use of a slot       266         272      538        540
-all other payments                      138         272      410        412
-generation 0 reset                      266         272      538        540
-later reset                             234         272      506        508
+tag   operation         integers                    after sender, label and current key
+00    payment           generation, position, amount successor, recipient
+01    opening payment   slot, amount                 successor, opening, recipient
+02    reset             generation                   replacement keys
+03    initial reset     none                         replacement keys, payment digest
 ```
 
-The flag, generation and position determine the length. The block adds
-a two-byte length prefix to each signed transaction.
+Each address is 32 bytes. The label and each key are 16 bytes. An opening
+takes 128 bytes, the replacement keys take 160 and the payment digest takes
+32. The two initial forms imply generation zero. A reset has an implicit
+zero amount and names its sender as the recipient.
+
+WOTS+C W512 signs the BLAKE3 digest of the entire message, including the
+tag, under `constantinople-tx/v5`. The payment position is the signature
+counter. The signature includes the salt and takes 240 bytes.
+
+```text
+                                  message bytes   signed bytes
+payment                               116..138       356..378
+opening payment                       243..252       483..492
+reset                                 226..235       466..475
+initial reset                              257            497
+
+block body    count | signed transaction | signed transaction | ...
+```

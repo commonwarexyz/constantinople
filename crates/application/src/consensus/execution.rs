@@ -211,19 +211,17 @@ where
 pub fn prepare_signed<H, S>(
     strategy: &S,
     txs: &[SignedTransaction<H>],
-) -> Option<(Vec<PreparedTransfer>, Vec<H::Digest>)>
+) -> (Vec<PreparedTransfer>, Vec<H::Digest>)
 where
     H: Hasher,
     S: Strategy,
 {
     strategy
-        .try_map_collect_vec(txs, |tx| {
-            executor::prepare_transfer(tx)
-                .map(|transfer| (transfer, *tx.message_digest()))
-                .ok_or(())
+        .map_collect_vec(txs, |tx| {
+            (executor::prepare_transfer(tx), *tx.message_digest())
         })
-        .ok()
-        .map(|prepared| prepared.into_iter().unzip())
+        .into_iter()
+        .unzip()
 }
 
 pub(super) fn prepare_lazy<H, S>(
@@ -237,7 +235,7 @@ where
     strategy
         .try_map_collect_vec(body, |lazy| {
             let tx = lazy.get().ok_or(MALFORMED_TRANSACTION)?;
-            let transfer = executor::prepare_transfer(tx).ok_or(MALFORMED_TRANSACTION)?;
+            let transfer = executor::prepare_transfer(tx);
             Ok((transfer, *tx.message_digest()))
         })
         .map(|prepared| prepared.into_iter().unzip())
@@ -306,12 +304,8 @@ where
     let mut staged: Option<StateStaged<E, H, EightCap, S>> = None;
     let mut selection: Selection<AccountKey, TransferAccount> = Selection::new();
     let mut body: Vec<LazySignedTransaction<H>> = Vec::new();
-    let mut accepted: Vec<(PreparedTransfer, H::Digest)> = Vec::new();
+    let mut accepted: Vec<Candidate<H::Digest>> = Vec::new();
     let mut included_bytes = 0usize;
-
-    // Each accepted transaction adds its length-prefixed encoding to the body's encoded size, so
-    // the block's size needs no pass over the body.
-    let mut framed_bytes = 0usize;
 
     // Every candidate a round receives is counted, so the finished body can tell whether it
     // kept them all.
@@ -326,9 +320,7 @@ where
         }
         offered += candidates.len();
 
-        // A proposer chooses its body, so candidates that fail to decode or
-        // prepare can be excluded. Keep one prepared candidate per transaction
-        // while recording first-touched accounts.
+        // Skip malformed candidates while preserving their positions for selection.
         let prepare_span = info_span!(
             "application.execute.prepare",
             txs = candidates.len().traced()
@@ -343,10 +335,12 @@ where
                 move |s: S| {
                     let prepared: Vec<Candidate<H::Digest>> = prepare_span.in_scope(|| {
                         s.map_collect_vec(&candidates, |lazy| {
-                            Candidate(lazy.get().and_then(|tx| {
-                                executor::prepare_transfer(tx).map(|transfer| {
-                                    (transfer, *tx.message_digest(), tx.encode_size())
-                                })
+                            Candidate(lazy.get().map(|tx| {
+                                (
+                                    executor::prepare_transfer(tx),
+                                    *tx.message_digest(),
+                                    tx.encode_size(),
+                                )
                             }))
                         })
                     });
@@ -396,45 +390,53 @@ where
             dropped = tracing::field::Empty,
         );
         let work_size = prepared.len();
-        let (selection_back, body_back, accepted_back, included_delta, framed_delta, dropped_bytes) =
-            strategy
-                .spawn(work_size, {
-                    let span = select_span.clone();
-                    let mut selection = selection;
-                    let mut body = body;
-                    let mut accepted = accepted;
-                    move |_: S| {
-                        span.in_scope(|| {
-                            let applied = selection.apply(&prepared);
-                            let mut included = 0usize;
-                            let mut framed = 0usize;
-                            let mut dropped = 0usize;
-                            let mut candidates = candidates.into_iter();
-                            for (prepared, &kept) in prepared.into_iter().zip(&applied) {
-                                let transaction =
-                                    candidates.next().expect("one candidate per transaction");
-                                let Candidate(Some((transfer, digest, size))) = prepared else {
-                                    continue;
-                                };
-                                if kept {
-                                    included += size;
-                                    framed += size.encode_size() + size;
-                                    accepted.push((transfer, digest));
-                                    body.push(transaction);
-                                } else {
-                                    dropped += size;
-                                }
+        let (selection_back, body_back, accepted_back, included_delta, dropped_bytes) = strategy
+            .spawn(work_size, {
+                let span = select_span.clone();
+                let mut selection = selection;
+                let mut body = body;
+                let mut accepted = accepted;
+                move |_: S| {
+                    span.in_scope(|| {
+                        let mut applied = selection.apply(&prepared);
+                        // Keep the original buffers when the whole round settles. A malformed
+                        // candidate has no changes, so its position must be cleared explicitly.
+                        let mut prepared = prepared;
+                        let mut candidates = candidates;
+                        let mut included = 0usize;
+                        let mut dropped = 0usize;
+                        let mut flags = applied.iter_mut();
+                        prepared.retain(|Candidate(row)| {
+                            let kept = flags.next().expect("one decision per candidate");
+                            match row {
+                                Some((_, _, size)) if *kept => included += size,
+                                Some((_, _, size)) => dropped += size,
+                                None => *kept = false,
                             }
-                            (selection, body, accepted, included, framed, dropped)
-                        })
-                    }
-                })
-                .await;
+                            *kept
+                        });
+
+                        // Apply the same mask to the signed body and preserve order across refills.
+                        if prepared.len() != candidates.len() {
+                            let mut flags = applied.into_iter();
+                            candidates.retain(|_| flags.next().expect("one decision per candidate"));
+                        }
+                        if body.is_empty() {
+                            body = candidates;
+                            accepted = prepared;
+                        } else {
+                            body.extend(candidates);
+                            accepted.extend(prepared);
+                        }
+                        (selection, body, accepted, included, dropped)
+                    })
+                }
+            })
+            .await;
         selection = selection_back;
         body = body_back;
         accepted = accepted_back;
         included_bytes += included_delta;
-        framed_bytes += framed_delta;
         select_span.record("dropped", dropped_bytes.traced());
 
         if clock.current() >= deadline {
@@ -486,7 +488,10 @@ where
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
         apply_span.in_scope(|| {
             let entries = history::entries(
-                accepted.iter().map(|(tx, digest)| (tx, *digest)),
+                accepted.iter().map(|Candidate(row)| {
+                    let (tx, digest, _) = row.as_ref().expect("selected transfers are prepared");
+                    (tx, *digest)
+                }),
                 &keys,
                 &counts,
             );
@@ -495,7 +500,7 @@ where
     });
 
     let transaction_count = body.len();
-    let body_size = transaction_count.encode_size() + framed_bytes;
+    let body_size = transaction_count.encode_size() + included_bytes;
 
     // A body that kept every candidate uses every byte of the buffers their encodings arrived
     // in. A body that left candidates out would keep their encodings alive for as long as the
