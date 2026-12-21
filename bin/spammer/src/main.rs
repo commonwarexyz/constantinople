@@ -235,6 +235,7 @@ async fn run_relayer_mode(
             finalized = totals.finalized,
             filtered = totals.filtered,
             dropped = totals.dropped,
+            unresolved = totals.unresolved,
             errors = totals.errors,
             unavailable = totals.unavailable,
             finalization_tps = format!("{finalization_tps:.0}"),

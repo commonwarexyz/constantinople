@@ -19,7 +19,7 @@ mod account_reader;
 pub use account_reader::AccountReader;
 
 mod actor;
-pub use actor::{Actor, Config, TxStatus};
+pub use actor::{Actor, BatchStatus, Config, TxStatus};
 
 mod mailbox;
 pub use mailbox::{ActorReceiver, Mailbox};

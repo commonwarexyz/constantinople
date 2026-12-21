@@ -20,6 +20,7 @@ struct Metrics {
     finalized_transactions: Counter,
     filtered_transactions: Counter,
     dropped_transactions: Counter,
+    unresolved_transactions: Counter,
     submit_errors: Counter,
     unavailable_responses: Counter,
 }
@@ -36,6 +37,10 @@ impl Metrics {
             filtered_transactions: context
                 .counter("filtered_transactions", "Filtered transactions"),
             dropped_transactions: context.counter("dropped_transactions", "Dropped transactions"),
+            unresolved_transactions: context.counter(
+                "unresolved_transactions",
+                "Transactions whose earlier submission could not be resolved",
+            ),
             submit_errors: context.counter("submit_errors", "Relayer submit errors"),
             unavailable_responses: context.counter(
                 "unavailable_responses",
@@ -56,6 +61,7 @@ pub struct Totals {
     pub finalized: u64,
     pub filtered: u64,
     pub dropped: u64,
+    pub unresolved: u64,
     pub errors: u64,
     pub unavailable: u64,
 }
@@ -72,6 +78,7 @@ impl Stats {
             finalized: self.metrics.finalized_transactions.get(),
             filtered: self.metrics.filtered_transactions.get(),
             dropped: self.metrics.dropped_transactions.get(),
+            unresolved: self.metrics.unresolved_transactions.get(),
             errors: self.metrics.submit_errors.get(),
             unavailable: self.metrics.unavailable_responses.get(),
         }
@@ -133,16 +140,16 @@ impl RelayerSubmitter {
         let mut failures = 0;
         loop {
             match self.submit_encoded(body.clone()).await {
-                Ok(TxStatus::Finalized { height }) => {
+                Ok(Some(TxStatus::Finalized { height })) => {
                     self.stats.record_finalized(count);
                     debug!(height, count, "relayed batch finalized");
                     return true;
                 }
-                Ok(TxStatus::PartiallyFinalized {
+                Ok(Some(TxStatus::PartiallyFinalized {
                     height,
                     included,
                     filtered,
-                }) => {
+                })) => {
                     self.stats.record_finalized(included);
                     self.stats.record_filtered(filtered);
                     info!(
@@ -151,9 +158,16 @@ impl RelayerSubmitter {
                     );
                     return false;
                 }
-                Ok(TxStatus::Dropped) => {
+                Ok(Some(TxStatus::Dropped)) => {
                     self.stats.record_dropped(count);
                     debug!(count, "relayed batch dropped, replacing ring");
+                    return false;
+                }
+                Ok(None) => {
+                    // The old copy may still finalize. Retire its signing slots
+                    // without recording a loss or waiting for that leader again.
+                    self.stats.metrics.unresolved_transactions.inc_by(count);
+                    info!(count, "relayed batch unresolved, replacing ring");
                     return false;
                 }
                 Err(error) if is_deterministic(&error) => {
@@ -188,7 +202,7 @@ impl RelayerSubmitter {
         }
     }
 
-    async fn submit_encoded(&self, body: bytes::Bytes) -> Result<TxStatus, SubmitError> {
+    async fn submit_encoded(&self, body: bytes::Bytes) -> Result<Option<TxStatus>, SubmitError> {
         let mut request = self
             .http
             .post(format!("{}/transactions", self.url))
@@ -201,8 +215,11 @@ impl RelayerSubmitter {
         match response.status().as_u16() {
             200 => {
                 let bytes = response.bytes().await?;
-                serde_json::from_slice(&bytes).map_err(SubmitError::InvalidResponse)
+                serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(SubmitError::InvalidResponse)
             }
+            202 if self.target_leader.is_some() => Ok(None),
             400 => Err(SubmitError::BadRequest),
             413 => Err(SubmitError::PayloadTooLarge),
             500 => Err(SubmitError::InternalServerError),
@@ -330,6 +347,36 @@ mod tests {
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[0], requests[1]);
         }
+    }
+
+    #[tokio::test]
+    async fn unresolved_retry_replaces_the_ring_without_counting_a_drop() {
+        let stats = test_stats();
+        let (url, requests) = spawn_response_server(vec![
+            empty_response("503 Service Unavailable"),
+            empty_response("202 Accepted"),
+        ])
+        .await;
+        let submitter = RelayerSubmitter::new(url, stats.clone(), Some("aa".to_string()));
+        let batch = test_batch();
+        let count = batch.len() as u64;
+
+        // The original may still finalize. Do not reuse its signing slots.
+        let complete = tokio::time::timeout(Duration::from_secs(2), submitter.submit(batch))
+            .await
+            .expect("one unresolved batch must not stall the stream");
+        assert!(!complete);
+        let totals = stats.totals();
+        assert_eq!(totals.unavailable, 1);
+        assert_eq!(totals.finalized, 0);
+        assert_eq!(totals.filtered, 0);
+        assert_eq!(totals.dropped, 0);
+        assert_eq!(totals.unresolved, count);
+        assert_eq!(totals.errors, 0);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(stats.metrics.submitted_transactions.get(), count);
     }
 
     #[tokio::test]

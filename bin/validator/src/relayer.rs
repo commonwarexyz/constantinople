@@ -17,12 +17,13 @@ use commonware_consensus::{
     Epochable, Reporter, Viewable,
     types::{Epoch, Round, TermLength, View},
 };
-use commonware_cryptography::blake3;
+use commonware_cryptography::{Hasher as _, blake3};
 use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::{from_hex, hex};
 use commonware_parallel::Strategy;
+use commonware_utils::{NZUsize, cache::Cache};
 use constantinople_engine::types::EngineActivity;
-use constantinople_mempool::webserver::{AccountReader, TxStatus, fetch_account};
+use constantinople_mempool::webserver::{AccountReader, BatchStatus, TxStatus, fetch_account};
 use constantinople_primitives::{
     SignedTransaction,
     epoch::{Identity, VoteTree},
@@ -32,7 +33,7 @@ use serde::Serialize;
 use std::{
     cmp::Reverse,
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -60,6 +61,11 @@ const LEADER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// owned permit moves into the pool job, so a client disconnect cannot
 /// release it while the job runs.
 const MAX_CONCURRENT_DECODES: usize = 1;
+
+/// Only interrupted forwards need a record. Keep the leader indices for each
+/// batch, bounded even when a client never retries.
+type InterruptedBatches = Cache<blake3::Digest, Vec<usize>>;
+const MAX_INTERRUPTED_BATCHES: std::num::NonZeroUsize = NZUsize!(4096);
 
 type Activity = EngineActivity<Identity, VoteTree>;
 
@@ -135,6 +141,7 @@ pub struct ServerConfig<St: Strategy> {
 #[derive(Clone)]
 struct AppState<St: Strategy> {
     leaders: Arc<Vec<Leader>>,
+    interrupted: Arc<Mutex<InterruptedBatches>>,
     max_batch_bytes: usize,
     account_reader: Arc<OnceLock<Arc<dyn AccountReader>>>,
     inclusion_prover: Option<Arc<dyn InclusionProver>>,
@@ -177,6 +184,7 @@ type Provable = (blake3::Digest, Arc<dyn InclusionProver>);
 pub async fn serve<St: Strategy>(config: ServerConfig<St>) {
     let state = AppState {
         leaders: Arc::new(normalize_leaders(config.relayer.leaders)),
+        interrupted: Arc::new(Mutex::new(Cache::new(MAX_INTERRUPTED_BATCHES))),
         max_batch_bytes: config.max_batch_bytes,
         account_reader: config.account_reader,
         inclusion_prover: config.inclusion_prover,
@@ -277,27 +285,152 @@ async fn submit_to_pinned_leader<St: Strategy>(
     };
     let term_length = state.view_clock.term_length;
     if term_length == TermLength::ONE {
-        return submit_background_to_leader(&state.http, named, body).await;
+        return submit_background_to_leader(&state.http, named, body)
+            .await
+            .unwrap_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, String::new()));
     }
 
-    // A pinned batch waits on one validator until it resolves. Under a term
-    // longer than one view the named validator may not lead for a long time,
-    // so the batch goes to the leader of the term containing the next view,
-    // whatever validator the client named.
+    // A term can outlast a submission, so send to the leader of the next view.
+    // Leaving the term interrupts the wait but cannot cancel an accepted batch.
     //
-    // If consensus leaves that term before the batch resolves, that leader may
-    // never propose it. The relayer then stops waiting and answers 503, and
-    // the client's retry reaches the leader of the new term.
+    //   client       relayer       leader A       leader B
+    //     |-- batch ---->|-- POST ---->|              |
+    //     |<-- 503 ------|  term ends  | finalizes    |
+    //     |-- retry ---->|----------- POST ---------->|
+    //     |              |<--------- dropped ---------|
+    //     |              |-- GET id -->|              |
+    //     |<- finalized -|<-- height --|              |
     let mut current_round = state.view_clock.current_round.subscribe();
     let view = *current_round.borrow_and_update();
     let term = next_term(view, term_length);
-    let leader = next_leaders(&state.leaders, view, term_length, 1).swap_remove(0);
-    tokio::select! {
-        response = submit_background_to_leader(&state.http, &leader, body) => response,
-        Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => {
-            (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    let index = first_leader(term, state.leaders.len());
+    let leader = &state.leaders[index];
+    let response = tokio::select! {
+        response = submit_background_to_leader(&state.http, leader, body.clone()) => response,
+        Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => None,
+    };
+
+    // Use the status endpoint's identifier. A successful batch or an explicit
+    // refusal for lack of room needs neither a hash nor a history lookup.
+    let batch_id = async move {
+        state
+            .strategy
+            .spawn(body.len(), move |_: St| Blake3::hash(&[&body]))
+            .await
+    };
+    let Some(response) = response else {
+        let id = batch_id.await;
+        let mut history = state
+            .interrupted
+            .lock()
+            .expect("batch history lock poisoned");
+        if let Some(indices) = history.get_mut(&id) {
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        } else {
+            history.put(id, vec![index]);
+        }
+        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+    };
+
+    // A full finalization settles every copy. A drop or a partial result
+    // describes only this leader's attempt.
+    if response.0 != StatusCode::OK {
+        return response;
+    }
+    let partial = match serde_json::from_str::<TxStatus>(&response.1) {
+        Ok(TxStatus::Dropped) => false,
+        Ok(TxStatus::PartiallyFinalized { .. }) => true,
+        _ => return response,
+    };
+    let id = batch_id.await;
+    let mut prior = state
+        .interrupted
+        .lock()
+        .expect("batch history lock poisoned")
+        .get(&id)
+        .cloned()
+        .unwrap_or_default();
+    prior.retain(|&other| other != index);
+    if prior.is_empty() {
+        return response;
+    }
+
+    // A partial POST only gives counts. Read its digest lists too so a payment
+    // observed at two leaders is counted once.
+    if partial {
+        prior.push(index);
+    }
+    tokio::time::timeout(
+        state.client_response_timeout,
+        reconcile_batch(state, id, prior),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map_or_else(|| (StatusCode::ACCEPTED, String::new()), status_response)
+}
+
+/// A former leader can keep an unproposed batch queued until its next term.
+/// Read its current status without submitting it again or waiting for a proposal.
+async fn reconcile_batch<St: Strategy>(
+    state: &AppState<St>,
+    id: blake3::Digest,
+    leaders: Vec<usize>,
+) -> Option<TxStatus> {
+    let mut reads = leaders
+        .into_iter()
+        .map(|index| async move {
+            let url = format!("{}/transactions/{id}", state.leaders[index].url);
+            let response = state.http.get(url).send().await.ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            response.json::<BatchStatus>().await.ok()
+        })
+        .collect::<FuturesUnordered<_>>();
+
+    // Every copy describes the same input. A digest is missing only if every
+    // partial report lists it as filtered. Preserve repeated input positions.
+    let mut partial: Option<(u64, usize, Vec<String>)> = None;
+    let mut uncertain = false;
+    while let Some(status) = reads.next().await {
+        match status {
+            Some(BatchStatus::Finalized { height }) => return Some(TxStatus::Finalized { height }),
+            Some(BatchStatus::Dropped) => {}
+            Some(BatchStatus::Accepted) | None => uncertain = true,
+            Some(BatchStatus::PartiallyFinalized {
+                height,
+                included,
+                filtered,
+            }) => {
+                if let Some((latest, _, missing)) = &mut partial {
+                    *latest = (*latest).max(height);
+                    let included = included.into_iter().collect::<ahash::AHashSet<_>>();
+                    missing.retain(|digest| !included.contains(digest));
+                    if missing.is_empty() {
+                        return Some(TxStatus::Finalized { height: *latest });
+                    }
+                } else {
+                    partial = Some((height, included.len() + filtered.len(), filtered));
+                }
+            }
         }
     }
+
+    // Without a definitive answer, the client cannot safely advance its wallet.
+    if uncertain {
+        return None;
+    }
+    Some(match partial {
+        Some((height, total, missing)) => TxStatus::PartiallyFinalized {
+            height,
+            included: (total - missing.len()) as u64,
+            filtered: missing.len() as u64,
+        },
+        None => TxStatus::Dropped,
+    })
 }
 
 async fn submit_to_public_leaders<St: Strategy>(
@@ -490,22 +623,15 @@ async fn submit_background_to_leader(
     http: &reqwest::Client,
     leader: &Leader,
     body: Bytes,
-) -> (StatusCode, String) {
-    let response = match http
+) -> Option<RelayResponse> {
+    let response = http
         .post(format!("{}/transactions/background", leader.url))
         .header("content-type", "application/octet-stream")
         .body(body)
         .send()
         .await
-    {
-        Ok(response) => response,
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, String::new()),
-    };
-    let status = response.status();
-    response.text().await.map_or_else(
-        |_| (StatusCode::SERVICE_UNAVAILABLE, String::new()),
-        |body| (status, body),
-    )
+        .ok()?;
+    Some((response.status(), response.text().await.ok()?))
 }
 
 /// Returns the batch's transaction count, and the digest of its transaction when it holds
@@ -608,6 +734,10 @@ const fn next_term(round: Round, term_length: TermLength) -> (Epoch, u64) {
 }
 
 /// Follow the same rotation as the unshuffled Simplex round-robin elector.
+const fn first_leader((epoch, term): (Epoch, u64), count: usize) -> usize {
+    (epoch.get().wrapping_add(term) % count as u64) as usize
+}
+
 fn next_leaders(
     leaders: &[Leader],
     round: Round,
@@ -617,8 +747,7 @@ fn next_leaders(
     if leaders.is_empty() {
         return Vec::new();
     }
-    let (epoch, term) = next_term(round, term_length);
-    let first = (epoch.get().wrapping_add(term) % leaders.len() as u64) as usize;
+    let first = first_leader(next_term(round, term_length), leaders.len());
     (0..fanout.min(leaders.len()))
         .map(|offset| leaders[(first + offset) % leaders.len()].clone())
         .collect()
@@ -701,6 +830,7 @@ mod tests {
         let (_, view_clock) = Observer::new(TermLength::ONE);
         AppState {
             leaders: Arc::new(leaders),
+            interrupted: Arc::new(Mutex::new(Cache::new(MAX_INTERRUPTED_BATCHES))),
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             account_reader: Arc::new(OnceLock::new()),
             inclusion_prover: None,
@@ -1089,7 +1219,10 @@ mod tests {
         for nullify in [true, false] {
             let (mut leaders, requests) = counted_leaders(3, "/transactions/background").await;
             let received = Arc::new(Notify::new());
-            let held = held_background_router(received.clone(), Arc::new(Notify::new()));
+            let held = held_background_router(received.clone(), Arc::new(Notify::new())).route(
+                "/transactions/{id}",
+                get(|| async { status_response(TxStatus::Dropped) }),
+            );
             leaders[1] = mock_leader("01", spawn_mock_leader(held).await);
             let mut state = test_state(
                 leaders,
@@ -1130,6 +1263,130 @@ mod tests {
                 "nullify {nullify}"
             );
         }
+    }
+
+    /// Each earlier leader receives the same signed batch and loses its reply
+    /// at an epoch boundary. The last attempt reaches leader zero.
+    async fn retry_after_handoffs(
+        earlier: Vec<Option<BatchStatus>>,
+        last: TxStatus,
+        details: Option<BatchStatus>,
+    ) -> RelayResponse {
+        let body = vec![
+            signed_transfer(1, 0),
+            signed_transfer(2, 0),
+            signed_transfer(3, 0),
+        ]
+        .encode();
+        let path = format!("/transactions/{}", Blake3::hash(&[&body]));
+        let received = Arc::new(Notify::new());
+        let mut leaders = Vec::new();
+        for (index, report) in std::iter::once(details).chain(earlier).enumerate() {
+            let mut router = if index == 0 {
+                Router::new().route(
+                    "/transactions/background",
+                    post(move || async move { status_response(last) }),
+                )
+            } else {
+                held_background_router(received.clone(), Arc::new(Notify::new()))
+            };
+            if let Some(report) = report {
+                router = router.route(
+                    &path,
+                    get(move || std::future::ready(axum::Json(report.clone()))),
+                );
+            }
+            leaders.push(mock_leader(
+                &format!("{index:02x}"),
+                spawn_mock_leader(router).await,
+            ));
+        }
+
+        // Interrupt each forward only once that leader has received the request.
+        let mut state = test_state(
+            leaders,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        );
+        state.view_clock = Observer::new(STABLE_TERM).1;
+        for epoch in 1..state.leaders.len() {
+            let wait = tokio::spawn(submit_transactions(
+                State(state.clone()),
+                pinned_headers(),
+                body.clone(),
+            ));
+            tokio::time::timeout(Duration::from_secs(1), received.notified())
+                .await
+                .unwrap();
+            state
+                .view_clock
+                .current_round
+                .send_replace(Round::new(Epoch::new(epoch as u64), View::zero()));
+            assert_eq!(wait.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // An unrelated body must still get the last leader's own result.
+        let other = vec![
+            signed_transfer(4, 0),
+            signed_transfer(5, 0),
+            signed_transfer(6, 0),
+        ]
+        .encode();
+        let response = submit_transactions(State(state.clone()), pinned_headers(), other).await;
+        assert_eq!(response, status_response(last));
+        submit_transactions(State(state), pinned_headers(), body).await
+    }
+
+    #[tokio::test]
+    async fn pinned_retry_honors_the_previous_leaders_finalization() {
+        let original = Some(BatchStatus::Finalized { height: 501 });
+        for earlier in [
+            vec![original.clone()],
+            vec![original, Some(BatchStatus::Dropped)],
+        ] {
+            let response = retry_after_handoffs(earlier, TxStatus::Dropped, None).await;
+            assert_eq!(
+                response,
+                status_response(TxStatus::Finalized { height: 501 })
+            );
+        }
+
+        // An earlier copy may still finalize after the retry was dropped.
+        for report in [Some(BatchStatus::Accepted), None] {
+            let earlier = vec![report, Some(BatchStatus::Dropped)];
+            let response = retry_after_handoffs(earlier, TxStatus::Dropped, None).await;
+            assert_eq!(response.0, StatusCode::ACCEPTED);
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_retry_combines_partial_reports_by_digest() {
+        let [a, b, c] = std::array::from_fn(|i| {
+            signed_transfer(i as u64 + 1, 0)
+                .message_digest()
+                .to_string()
+        });
+        let ab = BatchStatus::PartiallyFinalized {
+            height: 7,
+            included: vec![a.clone(), b.clone()],
+            filtered: vec![c.clone()],
+        };
+        let bc = BatchStatus::PartiallyFinalized {
+            height: 8,
+            included: vec![b, c],
+            filtered: vec![a],
+        };
+        let last = TxStatus::PartiallyFinalized {
+            height: 8,
+            included: 2,
+            filtered: 1,
+        };
+
+        // A+B and B+C cover three payments. Two reports of B+C still miss A.
+        let response = retry_after_handoffs(vec![Some(ab)], last, Some(bc.clone())).await;
+        assert_eq!(response, status_response(TxStatus::Finalized { height: 8 }));
+        let response = retry_after_handoffs(vec![Some(bc.clone())], last, Some(bc)).await;
+        assert_eq!(response, status_response(last));
     }
 
     #[tokio::test]

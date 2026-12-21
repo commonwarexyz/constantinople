@@ -419,7 +419,8 @@ where
                         // Apply the same mask to the signed body and preserve order across refills.
                         if prepared.len() != candidates.len() {
                             let mut flags = applied.into_iter();
-                            candidates.retain(|_| flags.next().expect("one decision per candidate"));
+                            candidates
+                                .retain(|_| flags.next().expect("one decision per candidate"));
                         }
                         if body.is_empty() {
                             body = candidates;
