@@ -207,14 +207,17 @@ for interactive traffic and has no global limit on outstanding forwarding tasks.
 
 When `--spammer` is set, the generated spammer command uses `--relayer-url`,
 `--relayer-submitters <validators>`, and `--relayer-targets <primary-keys>`.
-Each relayed submitter pins an exact primary validator target and uses its
-background queue. Each stream waits for a terminal result before submitting its
-next batch. Transient failures retry the same encoded batch with backoff, so a
-lost response never causes a second signature for the same position.
+Each submitter names a primary validator and uses the background queue. For
+single-view terms the relayer forwards to that validator. For longer terms it
+follows the current leader. If the term changes during the first attempt, the
+relayer can signal `Retry-After: 0` on a 503. Streams spread those retries over
+the next 500 ms. Other transient failures use exponential backoff. Retries send
+the same signed bytes so a lost response never requires signing a position twice.
+
 Pinned requests have a connection timeout but no finalization deadline. A stream
-waits while its leader is stalled or foreground traffic keeps its batch queued.
-Size the spammer below the background queue's drain rate. Capacity drops advance
-to the next batch immediately and still incur ingress verification work.
+advances its ring only when the whole batch finalizes. Leave room in the background
+queue for a batch from each stream. Temporary capacity refusals trigger retries.
+A batch too large for the empty lane is dropped and the stream replaces its ring.
 
 ### Local Deployment with Indexer + Explorer
 

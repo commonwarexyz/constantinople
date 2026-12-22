@@ -139,7 +139,7 @@ impl RelayerSubmitter {
 
         let mut failures = 0;
         loop {
-            match self.submit_encoded(body.clone()).await {
+            match self.submit_encoded(&body, failures == 0).await {
                 Ok(Some(TxStatus::Finalized { height })) => {
                     self.stats.record_finalized(count);
                     debug!(height, count, "relayed batch finalized");
@@ -202,15 +202,39 @@ impl RelayerSubmitter {
         }
     }
 
-    async fn submit_encoded(&self, body: bytes::Bytes) -> Result<Option<TxStatus>, SubmitError> {
-        let mut request = self
-            .http
-            .post(format!("{}/transactions", self.url))
-            .header("content-type", "application/octet-stream");
-        if let Some(target_leader) = &self.target_leader {
-            request = request.header("x-constantinople-relayer-target-leader", target_leader);
+    async fn submit_encoded(
+        &self,
+        body: &bytes::Bytes,
+        first_attempt: bool,
+    ) -> Result<Option<TxStatus>, SubmitError> {
+        let send = || {
+            let mut request = self
+                .http
+                .post(format!("{}/transactions", self.url))
+                .header("content-type", "application/octet-stream");
+            if let Some(target_leader) = &self.target_leader {
+                request = request.header("x-constantinople-relayer-target-leader", target_leader);
+            }
+            request.body(body.clone()).send()
+        };
+
+        // A handoff interrupts many streams at once. Spread their first retries
+        // over the initial backoff interval. A second refusal takes the usual backoff.
+        let mut response = send().await?;
+        if first_attempt
+            && self.target_leader.is_some()
+            && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .is_some_and(|value| value == "0")
+        {
+            drop(response);
+            self.stats.record_unavailable();
+            let delay = sys_rng().random_range(Duration::ZERO..INITIAL_SUBMIT_ERROR_BACKOFF);
+            tokio::time::sleep(delay).await;
+            response = send().await?;
         }
-        let response = request.body(body).send().await?;
 
         match response.status().as_u16() {
             200 => {
@@ -321,9 +345,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_retries_the_same_pinned_batch_once() {
+        let moved = empty_response("503 Service Unavailable\r\nRetry-After: 0");
+        let busy = empty_response("503 Service Unavailable");
+        let later = empty_response("503 Service Unavailable\r\nRetry-After: 1");
+        let body = test_batch().encode();
+        let target = Some("aa".to_string());
+        for (responses, target, first_attempt, expected) in [
+            (vec![moved.clone(), moved.clone()], target.clone(), true, 2),
+            (vec![moved.clone()], target.clone(), false, 1),
+            (vec![moved], None, true, 1),
+            (vec![later], target.clone(), true, 1),
+            (vec![busy], target, true, 1),
+        ] {
+            let (url, requests) = spawn_response_server(responses).await;
+            let stats = test_stats();
+            let submitter = RelayerSubmitter::new(url, stats.clone(), target);
+
+            // A second refusal must escape to the backoff loop, even with another hint.
+            let result = submitter.submit_encoded(&body, first_attempt).await;
+            assert!(matches!(
+                result,
+                Err(super::SubmitError::ServiceUnavailable)
+            ));
+            assert_eq!(stats.totals().unavailable, expected - 1);
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len() as u64, expected);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.as_slice() == body.as_ref())
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn transient_error_retries_same_batch() {
         for (status, unavailable, errors) in [
             ("503 Service Unavailable", 1, 0),
+            ("503 Service Unavailable\r\nRetry-After: 0", 1, 0),
             ("500 Internal Server Error", 0, 1),
         ] {
             let stats = test_stats();

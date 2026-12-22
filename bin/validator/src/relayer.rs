@@ -8,7 +8,11 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE},
+    http::{
+        HeaderMap, HeaderValue, Method, StatusCode,
+        header::{CONTENT_TYPE, RETRY_AFTER},
+    },
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use commonware_actor::Feedback;
@@ -215,7 +219,7 @@ fn router<St: Strategy>(state: AppState<St>) -> Router {
         .allow_headers([CONTENT_TYPE]);
 
     Router::new()
-        .route("/transactions", post(submit_transactions::<St>))
+        .route("/transactions", post(handle_submission::<St>))
         .route(
             "/account/{public_key}",
             get(fetch_account).with_state(state.account_reader.clone()),
@@ -229,17 +233,17 @@ fn router<St: Strategy>(state: AppState<St>) -> Router {
         .with_state(state)
 }
 
-async fn submit_transactions<St: Strategy>(
+async fn handle_submission<St: Strategy>(
     State(state): State<AppState<St>>,
     headers: HeaderMap,
     body: Bytes,
-) -> (StatusCode, String) {
+) -> Response {
     if let Some(target) = requested_target_leader(&headers) {
         if body.len() > max_request_bytes(state.max_batch_bytes) {
-            return (StatusCode::PAYLOAD_TOO_LARGE, String::new());
+            return (StatusCode::PAYLOAD_TOO_LARGE, String::new()).into_response();
         }
         if requested_leader_fanout(&headers).is_some_and(|fanout| fanout != 1) {
-            return (StatusCode::BAD_REQUEST, String::new());
+            return (StatusCode::BAD_REQUEST, String::new()).into_response();
         }
         return submit_to_pinned_leader(&state, body, &target).await;
     }
@@ -248,7 +252,7 @@ async fn submit_transactions<St: Strategy>(
     // pool with the owned permit riding in the job to bound concurrent
     // decode CPU. Each transaction starts where the preceding one ends.
     let Ok(permit) = state.decode_permits.clone().acquire_owned().await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+        return (StatusCode::INTERNAL_SERVER_ERROR, String::new()).into_response();
     };
     let max_batch_bytes = state.max_batch_bytes;
     let work_size = body.len();
@@ -261,7 +265,7 @@ async fn submit_transactions<St: Strategy>(
         .await;
     let (body, (transactions, only)) = match decoded {
         Ok(decoded) => decoded,
-        Err(status) => return (status, String::new()),
+        Err(status) => return (status, String::new()).into_response(),
     };
 
     let fanout = if transactions == 1 {
@@ -272,22 +276,25 @@ async fn submit_transactions<St: Strategy>(
 
     // Evidence covers one transaction, so only a batch of one is proven.
     let provable = only.zip(state.inclusion_prover.clone());
-    submit_to_public_leaders(&state, body, fanout, provable).await
+    submit_to_public_leaders(&state, body, fanout, provable)
+        .await
+        .into_response()
 }
 
 async fn submit_to_pinned_leader<St: Strategy>(
     state: &AppState<St>,
     body: Bytes,
     target: &str,
-) -> (StatusCode, String) {
+) -> Response {
     let Some(named) = leader_by_id(&state.leaders, target) else {
-        return (StatusCode::BAD_REQUEST, String::new());
+        return (StatusCode::BAD_REQUEST, String::new()).into_response();
     };
     let term_length = state.view_clock.term_length;
     if term_length == TermLength::ONE {
         return submit_background_to_leader(&state.http, named, body)
             .await
-            .unwrap_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, String::new()));
+            .unwrap_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, String::new()))
+            .into_response();
     }
 
     // A term can outlast a submission, so send to the leader of the next view.
@@ -305,9 +312,9 @@ async fn submit_to_pinned_leader<St: Strategy>(
     let term = next_term(view, term_length);
     let index = first_leader(term, state.leaders.len());
     let leader = &state.leaders[index];
-    let response = tokio::select! {
-        response = submit_background_to_leader(&state.http, leader, body.clone()) => response,
-        Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => None,
+    let (response, term_ended) = tokio::select! {
+        response = submit_background_to_leader(&state.http, leader, body.clone()) => (response, false),
+        Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => (None, true),
     };
 
     // Use the status endpoint's identifier. A successful batch or an explicit
@@ -331,18 +338,27 @@ async fn submit_to_pinned_leader<St: Strategy>(
         } else {
             history.put(id, vec![index]);
         }
-        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+
+        // Only a term change supplies a new forwarding decision. A transport
+        // failure still needs the client's normal backoff.
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, String::new()).into_response();
+        if term_ended {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        }
+        return response;
     };
 
     // A full finalization settles every copy. A drop or a partial result
     // describes only this leader's attempt.
     if response.0 != StatusCode::OK {
-        return response;
+        return response.into_response();
     }
     let partial = match serde_json::from_str::<TxStatus>(&response.1) {
         Ok(TxStatus::Dropped) => false,
         Ok(TxStatus::PartiallyFinalized { .. }) => true,
-        _ => return response,
+        _ => return response.into_response(),
     };
     let id = batch_id.await;
     let mut prior = state
@@ -354,7 +370,7 @@ async fn submit_to_pinned_leader<St: Strategy>(
         .unwrap_or_default();
     prior.retain(|&other| other != index);
     if prior.is_empty() {
-        return response;
+        return response.into_response();
     }
 
     // A partial POST only gives counts. Read its digest lists too so a payment
@@ -370,6 +386,7 @@ async fn submit_to_pinned_leader<St: Strategy>(
     .ok()
     .flatten()
     .map_or_else(|| (StatusCode::ACCEPTED, String::new()), status_response)
+    .into_response()
 }
 
 /// A former leader can keep an unproposed batch queued until its next term.
@@ -762,7 +779,6 @@ fn leader_by_id<'a>(leaders: &'a [Leader], public_key: &str) -> Option<&'a Leade
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
     use commonware_codec::Encode as _;
     use commonware_consensus::{
         simplex::types::Nullification,
@@ -777,6 +793,19 @@ mod tests {
 
     const DEFAULT_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
     const STABLE_TERM: TermLength = TermLength::new(std::num::NonZeroU32::new(1_000_000).unwrap());
+
+    async fn submit_transactions(
+        state: State<AppState<commonware_parallel::Sequential>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> RelayResponse {
+        let response = handle_submission(state, headers, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
 
     fn leader(key: &str) -> Leader {
         Leader {
@@ -1215,6 +1244,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capacity_and_transport_failures_keep_the_normal_backoff() {
+        // One leader supplies its own hint. The other closes without a reply.
+        let full = Router::new().route(
+            "/transactions/background",
+            post(|| async { (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "0")]) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let interrupted = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+        });
+
+        // Only the relayer knows whether the term changed during the wait.
+        for url in [spawn_mock_leader(full).await, interrupted] {
+            let mut state = test_state(
+                vec![mock_leader("00", url)],
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            );
+            state.view_clock = Observer::new(STABLE_TERM).1;
+            let response = handle_submission(State(state), pinned_headers(), Bytes::new()).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(RETRY_AFTER));
+        }
+    }
+
+    #[tokio::test]
     async fn pinned_batch_is_released_when_its_term_ends() {
         for nullify in [true, false] {
             let (mut leaders, requests) = counted_leaders(3, "/transactions/background").await;
@@ -1233,7 +1289,7 @@ mod tests {
             state.view_clock = view_clock.clone();
             let body = Bytes::from_static(b"not a codec batch");
 
-            let submission = tokio::spawn(submit_transactions(
+            let submission = tokio::spawn(handle_submission(
                 State(state.clone()),
                 pinned_headers(),
                 body.clone(),
@@ -1252,7 +1308,8 @@ mod tests {
                 .await
                 .expect("leaving the term should release the pinned batch")
                 .expect("submission task should not panic");
-            assert_eq!(response, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[RETRY_AFTER], "0");
 
             let response = submit_transactions(State(state), pinned_headers(), body).await;
 

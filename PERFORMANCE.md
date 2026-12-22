@@ -152,8 +152,10 @@ spare.
 
 Under a rotating leader each stream names one validator, and the relayer forwards its batches there
 to wait for that validator's turn. Under a stable leader the relayer sends every batch to the leader
-of the current term. If the term ends before a batch resolves, the relayer answers 503 and the
-spammer retries the same batch with the next leader. The spammer runs at most 512 streams, because
+of the current term. If the term ends before a batch resolves, the relayer answers 503 with
+`Retry-After: 0`. On a batch's first attempt, that hint spreads retries of the same signed bytes
+over the next 500 ms. Capacity refusals, network errors and subsequent attempts use the usual
+backoff. The spammer runs at most 512 streams, because
 each holds one Tokio blocking thread, and the `deploy.sh` defaults stay below that.
 
 #### The metrics
