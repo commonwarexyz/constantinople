@@ -317,9 +317,23 @@ where
         async move { mailbox.subscribe_databases().await.0 }
     }
 
-    /// Initializes the full engine stack.
+    /// Uses the execution strategy for block signature checks as well.
     #[boxed]
     pub async fn new(context: E, config: Config<C, M, B, V, St, I, H, O>) -> Self {
+        let signatures = config.strategy.clone();
+        Self::with_pipeline(context, config, signatures, 0).await
+    }
+
+    /// Use a separate signature strategy. The shard window sets a lower bound
+    /// on both buffered shards per peer and block reconstruction records.
+    /// Zero keeps the default capacities.
+    #[boxed]
+    pub async fn with_pipeline(
+        context: E,
+        config: Config<C, M, B, V, St, I, H, O>,
+        signatures: St,
+        shard_window: usize,
+    ) -> Self {
         let state_page_cache = page_cache("state", config.state_page_cache_bytes, STATE_PAGE_SIZE);
         let history_page_cache =
             page_cache("history", config.history_page_cache_bytes, BLOB_PAGE_SIZE);
@@ -486,7 +500,7 @@ where
             probe.attach(marshal_mailbox.clone());
         }
 
-        // The shards engine requires at least 2 * (max(1, optimistic_views) + 2) records.
+        // Size the reconstruction window for the elected leader policy.
         let elector = L::default();
         let optimistic_views = elector
             .clone()
@@ -494,14 +508,7 @@ where
             .terms()
             .optimistic_views()
             .get();
-        let shard_records = optimistic_views
-            .max(1)
-            .checked_add(2)
-            .and_then(|views| views.checked_mul(2))
-            .and_then(|records| usize::try_from(records).ok())
-            .and_then(NonZero::new)
-            .expect("shard record window must fit in usize");
-
+        let (peer_buffer_size, records) = shard_windows(optimistic_views, shard_window);
         let (shards, shard_mailbox) = shards::Engine::new(
             context.child("shards"),
             shards::Config {
@@ -510,8 +517,8 @@ where
                 block_codec_config: config.block_codec.clone(),
                 strategy: config.strategy.clone(),
                 mailbox_size: MAILBOX_SIZE,
-                peer_buffer_size: SHARD_PEER_BUFFER_SIZE,
-                records: shard_records,
+                peer_buffer_size,
+                records,
                 peer_provider: config.manager.clone(),
             },
         );
@@ -525,6 +532,7 @@ where
                 application_state_target,
                 application_transactions_target,
             )
+            .with_signature_strategy(signatures)
             .with_checkpoints(provider.checkpoints()),
             config.finalized_hook,
             config.finalized_transactions_hook,
@@ -718,6 +726,37 @@ where
             warn!("engine stopped");
         }
     }
+}
+
+// A follower can trail before or after consensus names a commitment.
+// Keep room on both sides so a late handoff can reuse the shards.
+//
+//   per peer                    per commitment
+//   incoming shards -> gather -> reconstruction -> block
+fn shard_windows(optimistic_views: u64, requested: usize) -> (NonZero<usize>, NonZero<usize>) {
+    let minimum = optimistic_views
+        .max(1)
+        .checked_add(2)
+        .and_then(|views| views.checked_mul(2))
+        .and_then(|records| usize::try_from(records).ok())
+        .and_then(NonZero::new)
+        .expect("shard record window must fit in usize");
+    let Some(window) = NonZero::new(requested) else {
+        return (SHARD_PEER_BUFFER_SIZE, minimum);
+    };
+    (SHARD_PEER_BUFFER_SIZE.max(window), minimum.max(window))
+}
+
+#[test]
+fn shard_windows_cover_both_sides_of_gather() {
+    // Omitted settings preserve the independent defaults.
+    assert_eq!(shard_windows(0, 0), (NZUsize!(64), NZUsize!(6)));
+    assert_eq!(shard_windows(12, 0), (NZUsize!(64), NZUsize!(28)));
+
+    // Each capacity keeps its own minimum even when the other grows.
+    assert_eq!(shard_windows(12, 48), (NZUsize!(64), NZUsize!(48)));
+    assert_eq!(shard_windows(64, 128), (NZUsize!(128), NZUsize!(132)));
+    assert_eq!(shard_windows(12, 512), (NZUsize!(512), NZUsize!(512)));
 }
 
 // The byte budget covers whole pages, including their checksum records.

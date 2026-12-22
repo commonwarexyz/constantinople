@@ -21,13 +21,11 @@
 //! A proposer instead selects its body one candidate at a time, dropping each
 //! that cannot settle, so the body it proposes settles under the verifier's plan.
 //!
-//! Touched accounts are staged out of the unordered state QMDB in one read,
-//! and final account values are recorded as one slot per staged read, so
-//! merkleization reuses each key's resolved location. The state commitment
-//! depends on the final key/value set. Transaction history is append-only, so
-//! indexed transaction entries are appended in block order. Their indices are
-//! derived from settled account counts, counting each distinct sender and
-//! recipient once per transaction.
+//! Each account is staged once, when the body or a proposal refill first
+//! touches it. Merkleization reuses that key's resolved location. The state
+//! commitment depends on the final key/value set. History entries follow
+//! block order. The proposer records each participant's index before advancing
+//! its count. A verifier recovers the same indices from the final counts.
 
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
@@ -171,6 +169,8 @@ where
     St: Strategy,
 {
     strategy: St,
+    /// Runs independently while the execution strategy stages and settles accounts.
+    signatures: St,
     replays: Arc<execution::Replays<H>>,
     genesis_leader: P,
     checkpoints: Arc<[constantinople_primitives::epoch::Checkpoint]>,
@@ -196,6 +196,7 @@ where
     fn clone(&self) -> Self {
         Self {
             strategy: self.strategy.clone(),
+            signatures: self.signatures.clone(),
             replays: self.replays.clone(),
             genesis_leader: self.genesis_leader.clone(),
             checkpoints: self.checkpoints.clone(),
@@ -234,6 +235,7 @@ where
         );
 
         Self {
+            signatures: strategy.clone(),
             strategy,
             replays: Arc::default(),
             genesis_leader,
@@ -252,6 +254,12 @@ where
     /// Keeps at most `window` preparations for later use.
     pub fn prepare_replay(&self, block: &SealedBlock<C, P, H>, window: std::num::NonZeroUsize) {
         self.replays.start(&self.strategy, &block.body, window);
+    }
+
+    /// Runs block signature checks on the supplied worker pool.
+    pub fn with_signature_strategy(mut self, strategy: St) -> Self {
+        self.signatures = strategy;
+        self
     }
 
     /// Installs the ordered voting commitments the validator received at bootstrap.

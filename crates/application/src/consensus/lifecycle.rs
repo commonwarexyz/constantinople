@@ -242,14 +242,13 @@ where
         let body = Arc::clone(&block.body);
         drop(block);
 
-        // Signature verification needs only the block body, so it starts
-        // before the parent fetch and can overlap it when offloaded. The
-        // child context supplies an owned CryptoRng for verification.
+        // Signature verification needs only the body. Offloaded checks can
+        // run while the parent is being fetched.
         let (state_batch, transaction_batch) = batches;
         let signatures = verify_signatures::<H, St>(
             self.transaction_namespace,
             Arc::clone(&body),
-            &self.strategy,
+            &self.signatures,
         );
 
         // Wait for the parent, then reject a child stamped before it.

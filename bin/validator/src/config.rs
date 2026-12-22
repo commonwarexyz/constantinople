@@ -155,14 +155,18 @@ pub struct ValidatorConfig {
     /// Views a stable leader may run ahead of certified ancestry.
     #[serde(default = "default_leader_optimistic_views")]
     pub leader_optimistic_views: u64,
-    /// Threads of a pool used only for ingress verification. Zero shares the main pool.
+    /// Minimum buffered shards per peer and reconstruction records. Zero keeps
+    /// the defaults. Increasing this reserves room for more blocks in memory.
+    #[serde(default)]
+    pub shard_window: usize,
+    /// Worker threads for ingress and block signatures. Zero shares the execution pool.
     #[serde(default)]
     pub ingress_rayon_threads: usize,
     /// Ingress batches admitted to verification at once.
     #[serde(default = "default_ingress_permits")]
     pub ingress_permits: usize,
-    /// Whether the mempool serves proposal requests ahead of other queued messages and between
-    /// bounded slices of block-report bookkeeping.
+    /// Whether the mempool runs on its own thread, serving queued proposals
+    /// first and between slices of block-report bookkeeping.
     #[serde(default)]
     pub mempool_propose_priority: bool,
     /// Whether a proposal build ends after a selection round that drops nothing. A build
@@ -270,11 +274,13 @@ pub struct LoadedConfig {
     pub leader_term_length: std::num::NonZeroU32,
     /// Views a stable leader may run ahead of certified ancestry.
     pub leader_optimistic_views: u64,
-    /// Threads of a pool used only for ingress verification. Zero shares the main pool.
+    /// Minimum buffered shards per peer and block reconstruction records.
+    pub shard_window: usize,
+    /// Worker threads for ingress and block signatures. Zero shares the execution pool.
     pub ingress_rayon_threads: usize,
     /// Ingress batches admitted to verification at once.
     pub ingress_permits: usize,
-    /// Whether the mempool serves proposal requests ahead of other queued messages.
+    /// Whether the mempool has its own thread and serves queued proposals first.
     pub mempool_propose_priority: bool,
     /// Whether a proposal build ends after a selection round that drops nothing.
     pub propose_skip_final_refill: bool,
@@ -447,6 +453,7 @@ fn decode_with_network(
         max_propose_bytes: config.max_propose_bytes,
         leader_term_length: config.leader_term_length,
         leader_optimistic_views: config.leader_optimistic_views,
+        shard_window: config.shard_window,
         ingress_rayon_threads: config.ingress_rayon_threads,
         ingress_permits: config.ingress_permits,
         mempool_propose_priority: config.mempool_propose_priority,
@@ -730,6 +737,7 @@ mod tests {
                 max_propose_bytes: default_max_propose_bytes(),
                 leader_term_length: crate::config::default_leader_term_length(),
                 leader_optimistic_views: crate::config::default_leader_optimistic_views(),
+                shard_window: 0,
                 ingress_rayon_threads: 0,
                 ingress_permits: crate::config::default_ingress_permits(),
                 mempool_propose_priority: false,
@@ -765,6 +773,7 @@ mod tests {
                 max_propose_bytes: default_max_propose_bytes(),
                 leader_term_length: crate::config::default_leader_term_length(),
                 leader_optimistic_views: crate::config::default_leader_optimistic_views(),
+                shard_window: 0,
                 ingress_rayon_threads: 0,
                 ingress_permits: crate::config::default_ingress_permits(),
                 mempool_propose_priority: false,
@@ -863,10 +872,12 @@ mod tests {
         let mapping = value.as_mapping_mut().unwrap();
         mapping.remove("state_page_cache_bytes");
         mapping.remove("history_page_cache_bytes");
+        mapping.remove("shard_window");
 
         let config: ValidatorConfig = serde_yaml::from_value(value).unwrap();
         assert_eq!(config.state_page_cache_bytes, 6 * 1024 * 1024 * 1024);
         assert_eq!(config.history_page_cache_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(config.shard_window, 0);
     }
 
     #[test]
@@ -879,6 +890,7 @@ mod tests {
 
         let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.max_propose_bytes = 1_234_567;
+        config.shard_window = 128;
         config.max_pool_bytes = 9_876_543;
         config.state_page_cache_bytes = 64 * 1024 * 1024;
         config.history_page_cache_bytes = 32 * 1024 * 1024;
@@ -912,6 +924,7 @@ mod tests {
         assert_eq!(loaded.http_listen, "0.0.0.0:8080".parse().unwrap());
         assert_eq!(loaded.metrics_listen, "0.0.0.0:9090".parse().unwrap());
         assert_eq!(loaded.max_propose_bytes, 1_234_567);
+        assert_eq!(loaded.shard_window, 128);
         assert_eq!(loaded.max_pool_bytes, 9_876_543);
         assert_eq!(loaded.state_page_cache_bytes, 64 * 1024 * 1024);
         assert_eq!(loaded.history_page_cache_bytes, 32 * 1024 * 1024);

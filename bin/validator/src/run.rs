@@ -24,7 +24,7 @@ use commonware_p2p::{
 };
 use commonware_parallel::Rayon;
 use commonware_runtime::{
-    Quota, Runner as _, Strategizer as _, Supervisor as _,
+    Quota, Runner as _, Spawner as _, Strategizer as _, Supervisor as _,
     tokio::{
         telemetry::{self, Logs},
         tracing::Config as TracesConfig,
@@ -166,6 +166,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         max_propose_bytes,
         leader_term_length,
         leader_optimistic_views,
+        shard_window,
         ingress_rayon_threads,
         ingress_permits,
         mempool_propose_priority,
@@ -234,6 +235,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         info!(
             leader_term_length,
             leader_optimistic_views,
+            shard_window,
             ingress_rayon_threads,
             ingress_permits,
             mempool_propose_priority,
@@ -315,14 +317,22 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
 
         let (mempool_mailbox, mempool_receiver) = Mailbox::channel(MEMPOOL_MAILBOX_SIZE);
         let account_reader: Arc<OnceLock<Arc<dyn AccountReader>>> = Arc::new(OnceLock::new());
+
+        // A busy mempool keeps draining its queue after waking the proposer.
+        // A separate thread lets the proposer resume while that work continues.
+        let mempool = context.child("mempool");
         let mempool_actor = webserver::Actor::new(
-            context.child("mempool"),
+            if mempool_propose_priority {
+                mempool.dedicated()
+            } else {
+                mempool
+            },
             webserver::Config {
                 max_pool_bytes,
                 max_propose_bytes: transaction_budget,
                 namespace: constantinople_primitives::TRANSACTION_NAMESPACE,
                 drop_grace_blocks: mempool_drop_grace_blocks,
-                strategy: ingress_strategy,
+                strategy: ingress_strategy.clone(),
             },
             mempool_mailbox.clone(),
             mempool_receiver,
@@ -401,7 +411,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             Rayon,
             _,
             crate::relayer::Observer,
-        >::new(
+        >::with_pipeline(
             context.child("engine"),
             EngineConfig {
                 signer: decoded.signer,
@@ -426,6 +436,8 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 finalized_hook,
                 finalized_transactions_hook: evidence.as_ref().map(Evidence::hook),
             },
+            ingress_strategy,
+            shard_window,
         )
         .await;
 
