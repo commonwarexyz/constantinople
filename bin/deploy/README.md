@@ -216,8 +216,12 @@ When `--spammer` is set, the generated spammer command uses `--relayer-url`,
 `--relayer-submitters <validators>`, and `--relayer-targets <primary-keys>`.
 Each submitter names a primary validator and uses the background queue. For
 single-view terms the relayer forwards to that validator. For longer terms it
-follows the current leader. If the term changes during the first attempt, the
-relayer can signal `Retry-After: 0` on a 503. Streams spread those retries over
+follows the current leader. When the first term spans the epoch and its
+optimistic window reaches the boundary, the relayer starts sending new batches
+to the next scheduled leader. A batch already there can wait through the handoff.
+
+If a term change skips or ends the chosen turn, the relayer can signal
+`Retry-After: 0` on a 503. Streams spread those first retries over
 the next 500 ms. Other transient failures use exponential backoff. Retries send
 the same signed bytes so a lost response never requires signing a position twice.
 

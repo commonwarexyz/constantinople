@@ -30,7 +30,7 @@ use constantinople_engine::types::EngineActivity;
 use constantinople_mempool::webserver::{AccountReader, BatchStatus, TxStatus, fetch_account};
 use constantinople_primitives::{
     SignedTransaction,
-    epoch::{Identity, VoteTree},
+    epoch::{EPOCH_LENGTH, Identity, VoteTree},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
@@ -97,6 +97,27 @@ pub struct Observer {
 pub struct ViewClock {
     current_round: watch::Sender<Round>,
     term_length: TermLength,
+    lookahead: u64,
+    last_voting_epoch: u64,
+}
+
+impl ViewClock {
+    pub(crate) fn with_schedule(mut self, lookahead: u64, checkpoints: usize) -> Self {
+        // The final checkpoint authenticates a handoff but has no voter.
+        self.last_voting_epoch = checkpoints.saturating_sub(2) as u64;
+        self.lookahead = lookahead;
+        self
+    }
+
+    /// During an uninterrupted first term each view adds a block. Genesis
+    /// already occupies the first height of epoch zero.
+    fn can_reach_boundary(&self, round: Round) -> bool {
+        let last = EPOCH_LENGTH - u64::from(round.epoch().get() == 0);
+        round.epoch().get() < self.last_voting_epoch
+            && self.term_length.get() >= last
+            && (1..last).contains(&self.lookahead)
+            && (last - self.lookahead..=last).contains(&round.view().get())
+    }
 }
 
 impl Observer {
@@ -110,6 +131,8 @@ impl Observer {
             ViewClock {
                 current_round,
                 term_length,
+                lookahead: 0,
+                last_voting_epoch: 0,
             },
         )
     }
@@ -311,8 +334,24 @@ async fn submit_to_pinned_leader<St: Strategy>(
             .into_response();
     }
 
-    // A term can outlast a submission, so send to the leader of the next view.
-    // Leaving the term interrupts the wait but cannot cancel an accepted batch.
+    // The leader may already have proposed the boundary. Queue new batches
+    // at its successor without interrupting requests still at the first leader.
+    //
+    //    epoch 1, lookahead 12          epoch 2
+    //    view 243       244 ... 256  |  1
+    //    send to A      send to B    |  keep waiting for B
+    let clock = &state.view_clock;
+    let mut current_round = clock.current_round.subscribe();
+    let view = *current_round.borrow_and_update();
+    let term = next_term(view, term_length);
+    let destination = if term.1 == 1 && clock.can_reach_boundary(view) {
+        (view.epoch().next(), 1)
+    } else {
+        term
+    };
+
+    // A term change that skips or ends the destination's turn interrupts
+    // the wait but cannot cancel an accepted batch.
     //
     //   client       relayer       leader A       leader B
     //     |-- batch ---->|-- POST ---->|              |
@@ -321,14 +360,14 @@ async fn submit_to_pinned_leader<St: Strategy>(
     //     |              |<--------- dropped ---------|
     //     |              |-- GET id -->|              |
     //     |<- finalized -|<-- height --|              |
-    let mut current_round = state.view_clock.current_round.subscribe();
-    let view = *current_round.borrow_and_update();
-    let term = next_term(view, term_length);
-    let index = first_leader(term, state.leaders.len());
+    let index = first_leader(destination, state.leaders.len());
     let leader = &state.leaders[index];
     let (response, term_ended) = tokio::select! {
         response = submit_background_to_leader(&state.http, leader, body.clone()) => (response, false),
-        Ok(_) = current_round.wait_for(|view| next_term(*view, term_length) != term) => (None, true),
+        Ok(_) = current_round.wait_for(|view| {
+            let live = next_term(*view, term_length);
+            live != term && live != destination
+        }) => (None, true),
     };
 
     // Use the status endpoint's identifier. A successful batch or an explicit
@@ -1328,6 +1367,80 @@ mod tests {
                 "nullify {nullify}"
             );
         }
+    }
+
+    #[test]
+    fn background_lookahead_stops_at_the_last_voting_epoch() {
+        // Genesis takes the first height of epoch zero. The last of the
+        // four checkpoints has no proposals of its own.
+        let clock = Observer::new(STABLE_TERM).1.with_schedule(12, 4);
+        assert!(!clock.can_reach_boundary(round(242)));
+        assert!(clock.can_reach_boundary(round(243)));
+        let at = |epoch, view| Round::new(Epoch::new(epoch), View::new(view));
+        assert!(!clock.can_reach_boundary(at(1, 243)));
+        assert!(clock.can_reach_boundary(at(1, 244)));
+        assert!(!clock.can_reach_boundary(at(2, 244)));
+
+        // A skipped term breaks the correspondence between views and heights.
+        assert!(!clock.can_reach_boundary(round(STABLE_TERM.get())));
+        let short = TermLength::new(std::num::NonZeroU32::new(16).unwrap());
+        assert!(
+            !Observer::new(short)
+                .1
+                .with_schedule(12, 4)
+                .can_reach_boundary(round(244))
+        );
+        for views in [0, EPOCH_LENGTH, u64::MAX] {
+            assert!(
+                !clock
+                    .clone()
+                    .with_schedule(views, 4)
+                    .can_reach_boundary(round(244))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_batch_survives_the_change_to_its_leader() {
+        // Hold the incoming leader's reply across the change of epoch.
+        let (mut leaders, requests) = counted_leaders(3, "/transactions/background").await;
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let held = held_background_router(received.clone(), release.clone());
+        leaders[2] = mock_leader("02", spawn_mock_leader(held).await);
+        let mut state = test_state(
+            leaders,
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+        );
+        state.view_clock = Observer::new(STABLE_TERM).1.with_schedule(12, 3);
+        let rounds = state.view_clock.current_round.clone();
+
+        // The last request outside the window goes to the current leader.
+        rounds.send_replace(round(242));
+        let body = Bytes::from_static(b"current");
+        let response = submit_transactions(State(state.clone()), pinned_headers(), body).await;
+        assert_eq!(response, status_response(TxStatus::Dropped));
+        assert_eq!(request_counts(&requests), vec![0, 1, 0]);
+
+        // The next request reaches the successor before the epoch changes.
+        rounds.send_replace(round(243));
+        let body = Bytes::from_static(b"next");
+        let mut request = Box::pin(submit_transactions(State(state), pinned_headers(), body));
+        tokio::select! {
+            _ = received.notified() => {}
+            _ = &mut request => panic!("queued batch returned before the leader replied"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("batch never reached the next leader"),
+        }
+
+        // Poll with the new term visible before making the HTTP response ready.
+        rounds.send_replace(Round::new(Epoch::new(1), View::new(1)));
+        assert!(futures::poll!(&mut request).is_pending());
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("the successor's reply should resolve the batch");
+        assert_eq!(response, status_response(TxStatus::Finalized { height: 3 }));
     }
 
     #[test]

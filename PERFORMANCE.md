@@ -152,8 +152,10 @@ wallets with `--spammer-accounts`. Each payment still needs a signature and a hi
 Repeated payments from a wallet in one block share a state update, so report both counts.
 
 Under a rotating leader each stream names one validator, and the relayer forwards its batches there
-to wait for that validator's turn. Under a stable leader the relayer sends every batch to the leader
-of the current term. If the term ends before a batch resolves, the relayer answers 503 with
+to wait for that validator's turn. With a stable leader, the relayer sends new batches to the
+next scheduled leader once the first term's optimistic window reaches the epoch boundary.
+Outstanding requests stay with the chosen leader. If its turn ends or is skipped before
+a batch resolves, the relayer answers 503 with
 `Retry-After: 0`. On a batch's first attempt, that hint spreads retries of the same signed bytes
 over the next 500 ms. Capacity refusals, network errors and subsequent attempts use the usual
 backoff. Each stream holds a Tokio blocking thread. The runtime defaults to 512 such threads

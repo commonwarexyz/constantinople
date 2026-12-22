@@ -307,13 +307,10 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         });
         let network_handle = network.start();
 
-        let relayer_view = relayer
+        let (relayer_observer, relayer_view_clock) = relayer
             .as_ref()
-            .map(|_| crate::relayer::Observer::new(TermLength::new(leader_term_length)));
-        let relayer_view_clock = relayer_view
-            .as_ref()
-            .map(|(_, view_clock)| view_clock.clone());
-        let relayer_observer = relayer_view.map(|(observer, _)| observer);
+            .map(|_| crate::relayer::Observer::new(TermLength::new(leader_term_length)))
+            .unzip();
 
         let (mempool_mailbox, mempool_receiver) = Mailbox::channel(MEMPOOL_MAILBOX_SIZE);
         let account_reader: Arc<OnceLock<Arc<dyn AccountReader>>> = Arc::new(OnceLock::new());
@@ -353,7 +350,12 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 let _ = handle.await;
             })
         } else if let Some(relayer_config) = relayer.clone() {
-            let view_clock = relayer_view_clock.expect("relayer view clock exists");
+            let view_clock = relayer_view_clock
+                .expect("relayer view clock exists")
+                .with_schedule(
+                    leader_optimistic_views,
+                    decoded.schedule.checkpoints().len(),
+                );
             drop(mempool_actor);
             info!(%http_listen, "relayer webserver listening");
             Box::pin(crate::relayer::serve(crate::relayer::ServerConfig {
