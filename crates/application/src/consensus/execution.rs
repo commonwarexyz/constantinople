@@ -1,20 +1,18 @@
 //! Execution and commitment checks for consensus blocks.
 //!
-//! This module drives the transfer settlement in [`crate::executor`] against the state database.
-//! It prepares block bodies, stages the accounts a body touches, settles the body's transfers with
-//! [`commonware_glue::transfers`], appends transaction-history entries, and returns the merkleized
-//! commitments that consensus proposes, verifies, or applies.
+//! The proposer picks transfers in order and records their history indices as
+//! it goes. Verification and certified replay settle whole bodies in batches.
 //!
 //! A sender spends only its starting balance and advances its own signing slots.
 //! The transfers identify every affected account before any read. Verification plans the
 //! body, reads each account once, then settles the entire body or rejects it.
 //!
-//! After settlement, a reverse walk of the accepted body assigns each transaction its sender
-//! and recipient indices from the final account counts. History append and state merkleization
-//! then run concurrently. Indexing uses the settled accounts without further database access.
+//! For a complete body, a reverse walk after settlement recovers the sender and recipient
+//! indices from the final account counts. Both paths append history entries in block order
+//! while merkleizing state, without further database reads.
 //!
-//! Account state is read with one awaited QMDB `stage` call. It returns the starting accounts and
-//! a staged batch that retains each key's resolved location, so merkleizing the settled slots skips
+//! The first QMDB `stage` call returns the starting accounts for the first set of keys and
+//! a batch that refills can expand. The batch retains each resolved location, so merkleization skips
 //! key re-resolution. A plan's key order is unspecified and can differ between plans of the same
 //! body. The staged merkleize resolves each slot to its key, so the state root depends only on each
 //! key's final value and not on that order.
@@ -25,8 +23,8 @@
 //! marks the body invalid. Transaction-history entries append in block order, so their commitment
 //! reflects that order.
 //!
-//! Proposing, verifying, and applying certified blocks all use this same transition.
-//! `execute_proposal` builds a proposal best effort with a [`Selection`]. Malformed candidates are
+//! Proposal, verification and certified replay must agree on both commitments.
+//! `execute_proposal` builds a proposal best effort with a selection. Malformed candidates are
 //! dropped, and the rest apply one at a time in block order against block-start state, dropping
 //! each candidate that cannot settle with those accepted before it. The block tops up from the
 //! mempool toward the proposal budget, and an empty selection still proposes an empty block so an
@@ -51,20 +49,22 @@ use super::{
     db::{self, StateBatch, StateSlots, StateStaged, TransactionBatch, apply_transaction_entries},
     history, invalid, reject_verify,
 };
-use crate::executor::{self, PreparedTransfer, TransferAccount};
+use crate::executor::{self, PreparedTransfer, Selection, TransferAccount};
 use commonware_codec::EncodeSize;
 use commonware_consensus::types::Round;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_glue::{
     stateful::{ExecutionError, db::Merkleized as _},
-    transfers::{Change, Plan, Selection, Transfer},
+    transfers::Plan,
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::TracedExt as _};
 use commonware_storage::{merkle::Family, mmr, qmdb::chain::Bounds, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
-use constantinople_primitives::{AccountKey, Header, LazySignedTransaction, SignedTransaction};
+use constantinople_primitives::{
+    AccountKey, Header, LazySignedTransaction, SignedTransaction, TransactionHistoryEntry,
+};
 use futures::future::{BoxFuture, Either, ready};
 use std::{
     collections::VecDeque,
@@ -85,24 +85,6 @@ where
     pub(super) body: Arc<Vec<LazySignedTransaction<H>>>,
     /// The encoded size of `body`.
     pub(super) body_size: usize,
-}
-
-/// A proposal candidate's transfer, message digest and encoded size, or `None` if it does not
-/// decode or prepare.
-///
-/// A candidate that does not prepare changes no account, so selection applies it without effect
-/// and the proposer leaves it out of the body.
-struct Candidate<D>(Option<(PreparedTransfer, D, usize)>);
-
-impl<D> Transfer for Candidate<D> {
-    type Key = AccountKey;
-    type Account = TransferAccount;
-
-    fn changes(&self) -> impl Iterator<Item = (&AccountKey, Change<TransferAccount>)> {
-        self.0
-            .iter()
-            .flat_map(|(transfer, _, _)| transfer.changes())
-    }
 }
 
 pub(super) struct BlockExecution<E, H, S>
@@ -291,8 +273,8 @@ const BUILD_TIMEOUT: Duration = Duration::from_millis(50);
 /// `stage` for the first round and `expand` after, in the selection's key
 /// order, so the staged slots line up with the selection's keys.
 ///
-/// After settlement, history entries take their indices from the final account
-/// counts and append in block order while state merkleization runs. An empty
+/// History entries take their indices before each accepted transfer advances
+/// the counts. They append concurrently with state merkleization. An empty
 /// selection proposes an empty block so an idle chain keeps making progress.
 ///
 /// The body shares the encoding buffers its candidates arrived with. When any
@@ -323,9 +305,9 @@ where
 {
     let mut unstaged = Some(state_batch);
     let mut staged: Option<StateStaged<E, H, EightCap, S>> = None;
-    let mut selection: Selection<AccountKey, TransferAccount> = Selection::new();
+    let mut selection = Selection::default();
     let mut body: Vec<LazySignedTransaction<H>> = Vec::new();
-    let mut accepted: Vec<Candidate<H::Digest>> = Vec::new();
+    let mut accepted = Vec::new();
     let mut included_bytes = 0usize;
 
     // Every candidate a round receives is counted, so the finished body can tell whether it
@@ -341,38 +323,27 @@ where
         }
         offered += candidates.len();
 
-        // Skip malformed candidates while preserving their positions for selection.
-        let prepare_span = info_span!(
-            "application.execute.prepare",
-            txs = candidates.len().traced()
-        );
-        let accounts_span =
-            info_span!("application.execute.accounts", keys = tracing::field::Empty);
+        // Index keys in input order. A malformed candidate has no reads.
         let work_size = candidates.len();
-        let (candidates_back, prepared, selection_back, touched) = strategy
-            .spawn(work_size, {
-                let accounts_span = accounts_span.clone();
-                let mut selection = selection;
-                move |s: S| {
-                    let prepared: Vec<Candidate<H::Digest>> = prepare_span.in_scope(|| {
-                        s.map_collect_vec(&candidates, |lazy| {
-                            Candidate(lazy.get().map(|tx| {
-                                (
-                                    executor::prepare_transfer(tx),
-                                    *tx.message_digest(),
-                                    tx.encode_size(),
-                                )
-                            }))
-                        })
-                    });
-                    let touched = accounts_span.in_scope(|| selection.touch(&prepared));
-                    (candidates, prepared, selection, touched)
-                }
+        let prepare_span = info_span!("application.execute.prepare", txs = work_size.traced());
+        let (input_round, positions, indexed, touched) = strategy
+            .spawn(work_size, move |_: S| {
+                let _guard = prepare_span.enter();
+                let mut indexed = selection;
+                let first = indexed.keys().len();
+                let positions = candidates
+                    .iter()
+                    .map(|lazy| {
+                        let payment = lazy.get()?.value();
+                        Some(indexed.touch(payment.sender(), payment.recipient()))
+                    })
+                    .collect::<Vec<_>>();
+                let touched = first..indexed.keys().len();
+                (candidates, positions, indexed, touched)
             })
             .await;
-        candidates = candidates_back;
-        selection = selection_back;
-        accounts_span.record("keys", touched.len().traced());
+        candidates = input_round;
+        selection = indexed;
 
         // Load block-start values for accounts this round touches for the
         // first time; later rounds expand the same staged read space, whose
@@ -395,72 +366,70 @@ where
                     staged = Some(next);
                     reads
                 };
-                selection.register(executor::starting_accounts(reads));
+                selection.register(reads);
                 Ok::<_, ExecutionError>(())
             }
             .instrument(stage_span)
             .await?;
         }
 
-        // Apply in block order and fold the survivors into the body, all in
-        // one job so the split is attributed and the candidates move
-        // straight into the body.
+        // Keep the original order across refills and append only accepted entries.
         let select_span = info_span!(
             "application.execute.select",
-            txs = prepared.len().traced(),
+            txs = work_size.traced(),
             dropped = tracing::field::Empty,
         );
-        let work_size = prepared.len();
-        let (selection_back, body_back, accepted_back, included_delta, dropped_bytes) = strategy
-            .spawn(work_size, {
-                let span = select_span.clone();
-                let mut selection = selection;
-                let mut body = body;
+        let (selected, next_body, entries, included, dropped_bytes) = strategy
+            .spawn(work_size, move |_: S| {
+                let _guard = select_span.enter();
+                let mut positions = positions.into_iter();
                 let mut accepted = accepted;
-                move |_: S| {
-                    span.in_scope(|| {
-                        let mut applied = selection.apply(&prepared);
-                        // Keep the original buffers when the whole round settles. A malformed
-                        // candidate has no changes, so its position must be cleared explicitly.
-                        let mut prepared = prepared;
-                        let mut candidates = candidates;
-                        let mut included = 0usize;
-                        let mut dropped = 0usize;
-                        let mut flags = applied.iter_mut();
-                        prepared.retain(|Candidate(row)| {
-                            let kept = flags.next().expect("one decision per candidate");
-                            match row {
-                                Some((_, _, size)) if *kept => included += size,
-                                Some((_, _, size)) => dropped += size,
-                                None => *kept = false,
-                            }
-                            *kept
-                        });
+                let mut selected = selection;
+                let mut included = 0;
+                let mut dropped = 0;
+                let mut kept = candidates;
+                accepted.reserve(kept.len());
+                kept.retain(|lazy| {
+                    let Some(pair) = positions.next().expect("one position per candidate") else {
+                        return false;
+                    };
+                    let signed = lazy
+                        .get()
+                        .expect("an indexed transaction has already decoded");
+                    let payment = signed.value();
+                    let size = signed.encode_size();
+                    let Some((sender_index, recipient_index)) =
+                        selected.apply(pair, payment.value, &payment.key)
+                    else {
+                        dropped += size;
+                        return false;
+                    };
+                    accepted.push(TransactionHistoryEntry {
+                        digest: *signed.message_digest(),
+                        sender_index,
+                        recipient_index,
+                    });
+                    included += size;
+                    true
+                });
+                select_span.record("dropped", dropped.traced());
 
-                        // Apply the same mask to the signed body and preserve order across refills.
-                        if prepared.len() != candidates.len() {
-                            let mut flags = applied.into_iter();
-                            candidates
-                                .retain(|_| flags.next().expect("one decision per candidate"));
-                        }
-                        if body.is_empty() {
-                            body = candidates;
-                            accepted = prepared;
-                        } else {
-                            body.extend(candidates);
-                            accepted.extend(prepared);
-                        }
-                        (selection, body, accepted, included, dropped)
-                    })
+                // Keep the first round's allocation and extend it on refills.
+                let mut body = body;
+                if body.is_empty() {
+                    body = kept;
+                } else {
+                    body.extend(kept);
                 }
+                (selected, body, accepted, included, dropped)
             })
             .await;
-        selection = selection_back;
-        body = body_back;
-        accepted = accepted_back;
-        included_bytes += included_delta;
-        select_span.record("dropped", dropped_bytes.traced());
+        selection = selected;
+        body = next_body;
+        accepted = entries;
+        included_bytes += included;
 
+        // Finish each popped round, then check whether there is time for another.
         if clock.current() >= deadline {
             break;
         }
@@ -488,39 +457,22 @@ where
         None => stage_empty(unstaged.take().expect("nothing was staged")).await?,
     };
 
+    // The history append needs no state reads once the entries have indices.
+    let apply_span = info_span!("application.execute.apply", txs = accepted.len().traced());
+    let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
+        apply_span.in_scope(|| apply_transaction_entries(transaction_batch, &accepted))
+    });
+
+    // Emit one slot for every staged key, including keys whose candidates all failed.
     let settle_span = info_span!(
         "application.execute.settle",
         accounts = selection.keys().len().traced()
     );
-    let work_size = selection.keys().len();
-    let (slots, keys) = strategy
-        .spawn(work_size, move |s: S| {
-            settle_span.in_scope(|| {
-                let keys = selection.keys().to_vec();
-                let slots = executor::account_slots(selection.settle(&s));
-                (slots, keys)
-            })
+    let slots = strategy
+        .spawn(selection.keys().len(), move |_: S| {
+            settle_span.in_scope(|| selection.slots())
         })
         .await;
-
-    // History entries derive from the settled counts but are not needed by the state
-    // merkleize, so their derivation and append run beside it instead of ahead of it.
-    let apply_span = info_span!("application.execute.apply", txs = accepted.len().traced());
-    let counts = history::tx_counts(&slots);
-    let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
-        apply_span.in_scope(|| {
-            let entries = history::entries(
-                accepted.iter().map(|Candidate(row)| {
-                    let (tx, digest, _) = row.as_ref().expect("selected transfers are prepared");
-                    (tx, *digest)
-                }),
-                &keys,
-                &counts,
-            );
-            apply_transaction_entries(transaction_batch, &entries)
-        })
-    });
-
     let transaction_count = body.len();
     let body_size = transaction_count.encode_size() + included_bytes;
 

@@ -1,10 +1,8 @@
 //! Transfer settlement rules for the Constantinople account model.
 //!
-//! [`PreparedTransfer`] is the account-level view of one signed transaction. It implements
-//! [`Transfer`], so a block body settles with [`commonware_glue::transfers`]: verifiers settle a
-//! body as one batch with [`Plan`](transfers::Plan), and proposers choose a body with
-//! [`Selection`](transfers::Selection). `consensus::execution` drives both against the state
-//! database.
+//! Proposers track accounts in block order and record each accepted payment's
+//! history indices as they go. Verifiers use [`PreparedTransfer`] with
+//! [`Plan`](transfers::Plan) to settle the entire body independently.
 //!
 //! Each sender advances its signing slots in block order through
 //! [`SigningState::apply`](constantinople_primitives::SigningState::apply).
@@ -19,10 +17,13 @@
 //! as [`Account::default`]. Every accepted participant differs from its starting account and the
 //! default because its count increased, so settlement always writes it.
 
+use ahash::AHashMap;
 use commonware_cryptography::Hasher;
 use commonware_glue::transfers::{self, Change, Transfer};
 use commonware_storage::qmdb::any::batch::Slot;
-use constantinople_primitives::{Account, AccountKey, KeyUse, SignedTransaction};
+use constantinople_primitives::{
+    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, KeyUse, SignedTransaction,
+};
 
 /// The account-level view of one transaction.
 #[derive(Debug, Clone)]
@@ -127,6 +128,120 @@ pub fn account_slots(slots: Vec<Slot<TransferAccount>>) -> Vec<Slot<Account>> {
             Slot::Delete => Slot::Delete,
         })
         .collect()
+}
+
+/// The proposer stages a key once across all refill rounds.
+///
+/// ```text
+/// key -> index -> keys[i]      staged key
+///              -> accounts[i]  balance, signing state and history so far
+///              -> budgets[i]   unspent portion of the starting balance
+/// ```
+#[derive(Default)]
+pub(crate) struct Selection {
+    index: AHashMap<AccountKey, usize>,
+    keys: Vec<AccountKey>,
+    accounts: Vec<Option<Account>>,
+    budgets: Vec<Budget>,
+}
+
+struct Budget {
+    /// Starting balance less all accepted debits, including self-transfers.
+    remaining: u64,
+    changed: bool,
+}
+
+impl Selection {
+    fn index(&mut self, key: AccountKey) -> usize {
+        *self.index.entry(key).or_insert_with(|| {
+            let i = self.keys.len();
+            self.keys.push(key);
+            i
+        })
+    }
+
+    pub(crate) fn touch(&mut self, sender: AccountKey, recipient: AccountKey) -> (usize, usize) {
+        (self.index(sender), self.index(recipient))
+    }
+
+    pub(crate) fn keys(&self) -> &[AccountKey] {
+        &self.keys
+    }
+
+    pub(crate) fn register(&mut self, reads: Vec<Option<Account>>) {
+        // Only the new keys have reads. Earlier rounds keep their remaining budgets.
+        assert_eq!(self.accounts.len() + reads.len(), self.keys.len());
+        self.budgets.extend(reads.iter().map(|account| {
+            Budget {
+                remaining: account
+                    .as_ref()
+                    .map_or(DEFAULT_ACCOUNT_BALANCE, |a| a.balance),
+                changed: false,
+            }
+        }));
+
+        // Reuse the first read buffer, which usually covers the whole block.
+        if self.accounts.is_empty() {
+            self.accounts = reads;
+        } else {
+            self.accounts.extend(reads);
+        }
+    }
+
+    /// Returns the indices of an accepted transfer. A refusal leaves both accounts unchanged.
+    pub(crate) fn apply(
+        &mut self,
+        (from, to): (usize, usize),
+        amount: u64,
+        key: &KeyUse,
+    ) -> Option<(u64, u64)> {
+        // Keep credits out of the spending budget, even for a self-transfer.
+        let remaining = self.budgets[from].remaining.checked_sub(amount)?;
+        let mut sender = self.accounts[from].unwrap_or_default();
+        let sender_index = sender.tx_count;
+        sender.tx_count = sender_index.checked_add(1)?;
+        if !sender.signing.apply(key) {
+            return None;
+        }
+
+        // A self-transfer uses one history entry and leaves the balance unchanged.
+        // Work on copies until every check on both participants has passed.
+        let recipient_index = if from == to {
+            sender_index
+        } else {
+            sender.balance = sender.balance.checked_sub(amount)?;
+            let mut recipient = self.accounts[to].unwrap_or_default();
+            let index = recipient.tx_count;
+            recipient.tx_count = index.checked_add(1)?;
+            recipient.balance = recipient.balance.checked_add(amount)?;
+            self.accounts[to] = Some(recipient);
+            self.budgets[to].changed = true;
+            index
+        };
+
+        // Debit the budget even when the sender also received the funds.
+        self.accounts[from] = Some(sender);
+        self.budgets[from] = Budget {
+            remaining,
+            changed: true,
+        };
+        Some((sender_index, recipient_index))
+    }
+
+    /// Each accepted participant advanced its history count, even if its balance did not change.
+    pub(crate) fn slots(self) -> Vec<Slot<Account>> {
+        self.accounts
+            .into_iter()
+            .zip(self.budgets)
+            .map(|(account, budget)| {
+                if budget.changed {
+                    Slot::Put(account.expect("an accepted transfer leaves a stored account"))
+                } else {
+                    Slot::Keep
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

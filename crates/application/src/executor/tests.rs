@@ -1,7 +1,7 @@
 //! Settlement rules exercised through `commonware_glue::transfers`, plus randomized comparisons
 //! against a direct model of the rules.
 
-use super::{PreparedTransfer, account_slots, starting_accounts};
+use super::{PreparedTransfer, Selection as Proposal, account_slots, starting_accounts};
 use commonware_codec::FixedSize as _;
 use commonware_glue::transfers::{Plan, Selection};
 use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
@@ -78,8 +78,7 @@ fn verify(
     Some(sorted(plan.keys(), account_slots(slots)))
 }
 
-/// Selects from `rounds` in order, as a proposer does, returning each round's accepted flags and
-/// the slot of every touched key.
+/// Selects with the generic transfer implementation as a reference for the proposer.
 fn select(state: &State, rounds: &[Vec<PreparedTransfer>], seed: u64) -> (Vec<Vec<bool>>, Settled) {
     let mut selection = Selection::with_seed(seed);
     let mut accepted = Vec::with_capacity(rounds.len());
@@ -98,7 +97,60 @@ fn select(state: &State, rounds: &[Vec<PreparedTransfer>], seed: u64) -> (Vec<Ve
     // Settle every touched key and sort by key to compare with other routes.
     let keys = selection.keys().to_vec();
     let slots = account_slots(selection.settle(&Sequential));
-    (accepted, sorted(&keys, slots))
+    let expected = (accepted, sorted(&keys, slots));
+    assert_eq!(proposal(state, rounds), expected);
+    expected
+}
+
+/// Track the next history index per account independently of the selection.
+fn proposal(state: &State, rounds: &[Vec<PreparedTransfer>]) -> (Vec<Vec<bool>>, Settled) {
+    let mut selection = Proposal::default();
+    let mut accepted = Vec::new();
+    let mut counts = BTreeMap::new();
+    for round in rounds {
+        // Read a key only on the first round that uses it.
+        let first = selection.keys().len();
+        let positions = round
+            .iter()
+            .map(|t| selection.touch(t.sender, t.recipient))
+            .collect::<Vec<_>>();
+        let reads = selection.keys()[first..]
+            .iter()
+            .map(|k| state.get(k).copied())
+            .collect();
+        selection.register(reads);
+
+        // Each distinct participant advances once, including a self-transfer.
+        let mut flags = Vec::new();
+        for (t, (from, to)) in round.iter().zip(positions) {
+            let decision = selection.apply((from, to), t.value, &t.key);
+            if let Some((sender, recipient)) = decision {
+                let mut next = |key| {
+                    let count = counts
+                        .entry(key)
+                        .or_insert_with(|| state.get(&key).map_or(0, |a| a.tx_count));
+                    let index = *count;
+                    *count += 1;
+                    index
+                };
+                assert_eq!(sender, next(t.sender));
+                assert_eq!(
+                    recipient,
+                    if from == to {
+                        sender
+                    } else {
+                        next(t.recipient)
+                    }
+                );
+            }
+            flags.push(decision.is_some());
+        }
+        accepted.push(flags);
+    }
+
+    // Compare the settled slots by key across different read orders.
+    let keys = selection.keys().to_vec();
+    (accepted, sorted(&keys, selection.slots()))
 }
 
 /// The transfers of `rounds` that `accepted` marks, in block order.
