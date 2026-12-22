@@ -71,6 +71,20 @@ const MAX_CONCURRENT_DECODES: usize = 1;
 type InterruptedBatches = Cache<blake3::Digest, Vec<usize>>;
 const MAX_INTERRUPTED_BATCHES: std::num::NonZeroUsize = NZUsize!(4096);
 
+fn record_interruption(history: &mut InterruptedBatches, id: blake3::Digest, leader: usize) {
+    // A handoff can interrupt more streams than fit in the probation queue.
+    // Admit the whole burst as expected retries in the main queue.
+    let entry = history.get_or_insert_mut_expected_with_prior_key(id, Vec::new);
+
+    // A reused slot still holds the previous batch's leaders.
+    if entry.prior != Some(id) {
+        entry.value.clear();
+    }
+    if !entry.value.contains(&leader) {
+        entry.value.push(leader);
+    }
+}
+
 type Activity = EngineActivity<Identity, VoteTree>;
 
 #[derive(Clone)]
@@ -331,13 +345,7 @@ async fn submit_to_pinned_leader<St: Strategy>(
             .interrupted
             .lock()
             .expect("batch history lock poisoned");
-        if let Some(indices) = history.get_mut(&id) {
-            if !indices.contains(&index) {
-                indices.push(index);
-            }
-        } else {
-            history.put(id, vec![index]);
-        }
+        record_interruption(&mut history, id, index);
 
         // Only a term change supplies a new forwarding decision. A transport
         // failure still needs the client's normal backoff.
@@ -365,7 +373,7 @@ async fn submit_to_pinned_leader<St: Strategy>(
         .interrupted
         .lock()
         .expect("batch history lock poisoned")
-        .get(&id)
+        .peek(&id)
         .cloned()
         .unwrap_or_default();
     prior.retain(|&other| other != index);
@@ -1322,6 +1330,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interrupted_batch_reuses_storage_without_stale_leaders() {
+        let mut history = InterruptedBatches::new(NZUsize!(1));
+        let old = Blake3::hash(&[b"old"]);
+        let new = Blake3::hash(&[b"new"]);
+
+        // Several attempts at the same leader require only one status read.
+        for leader in [1, 1, 2] {
+            record_interruption(&mut history, old, leader);
+        }
+        assert_eq!(history.peek(&old).unwrap(), &[1, 2]);
+
+        // A new batch reuses the only slot.
+        record_interruption(&mut history, new, 3);
+        assert!(history.peek(&old).is_none());
+        assert_eq!(history.peek(&new).unwrap(), &[3]);
+    }
+
     /// Each earlier leader receives the same signed batch and loses its reply
     /// at an epoch boundary. The last attempt reaches leader zero.
     async fn retry_after_handoffs(
@@ -1366,6 +1392,17 @@ mod tests {
             Duration::from_millis(200),
         );
         state.view_clock = Observer::new(STABLE_TERM).1;
+        let record_others = |range: std::ops::Range<usize>| {
+            let mut history = state.interrupted.lock().unwrap();
+            for i in range {
+                let id = Blake3::hash(&[&i.to_le_bytes()]);
+                record_interruption(&mut history, id, 1);
+            }
+        };
+
+        // Start the handoff with a full history of unrelated batches.
+        let limit = MAX_INTERRUPTED_BATCHES.get();
+        record_others(0..limit);
         for epoch in 1..state.leaders.len() {
             let wait = tokio::spawn(submit_transactions(
                 State(state.clone()),
@@ -1381,6 +1418,9 @@ mod tests {
                 .send_replace(Round::new(Epoch::new(epoch as u64), View::zero()));
             assert_eq!(wait.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
         }
+
+        // The first interrupted stream can be the last to retry.
+        record_others(limit..limit + 511);
 
         // An unrelated body must still get the last leader's own result.
         let other = vec![
