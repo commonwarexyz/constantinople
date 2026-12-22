@@ -237,6 +237,11 @@ where
         }
     }
 
+    /// Whether decoding has yet to produce a transaction or an error.
+    pub fn is_pending(&self) -> bool {
+        self.value.get().is_none()
+    }
+
     /// Returns the decoded transaction, if decoding succeeds.
     pub fn get(&self) -> Option<&SignedTransaction<H>> {
         self.value

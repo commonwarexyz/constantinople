@@ -65,8 +65,14 @@ use commonware_storage::{merkle::Family, mmr, qmdb::chain::Bounds, translator::E
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::{AccountKey, Header, LazySignedTransaction, SignedTransaction};
-use futures::future::{Either, ready};
-use std::{future::Future, sync::Arc, time::Duration};
+use futures::future::{BoxFuture, Either, ready};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use tracing::{Instrument as _, info_span};
 
 pub(super) struct ProposalExecution<E, H, S>
@@ -171,6 +177,21 @@ where
         return Ok((stage_empty(batch).await?, None));
     };
 
+    settle_with(batch, plan, strategy, finish).await
+}
+
+async fn settle_with<E, H, S, R>(
+    batch: StateBatch<E, H, EightCap, S>,
+    plan: Plan<AccountKey, TransferAccount>,
+    strategy: &S,
+    finish: impl FnOnce(&[AccountKey], StateSlots) -> R + Send + 'static,
+) -> Result<ComputedState<E, H, S, R>, ExecutionError>
+where
+    E: Storage + Clock + Metrics + Spawner,
+    H: Hasher,
+    S: Strategy,
+    R: Send + 'static,
+{
     // One staged QMDB read lets the storage layer sort and batch journal
     // positions, and each key's resolved location is reused when the staged
     // batch merkleizes.
@@ -588,13 +609,92 @@ where
     .await
 }
 
+pub(super) struct Prepared<H: Hasher> {
+    transfers: Vec<PreparedTransfer>,
+    digests: Vec<H::Digest>,
+    plan: Plan<AccountKey, TransferAccount>,
+}
+
+struct Replay<H: Hasher> {
+    body: Weak<Vec<LazySignedTransaction<H>>>,
+    work: BoxFuture<'static, Validation<Prepared<H>>>,
+}
+
+/// Decoding and planning use the body alone. Account reads wait for the
+/// preceding block's state writes.
+#[derive(Default)]
+pub(super) struct Replays<H: Hasher>(Mutex<VecDeque<Replay<H>>>);
+
+impl<H: Hasher> Replays<H> {
+    fn prepare(
+        strategy: &impl Strategy,
+        body: PreparedBody<H>,
+    ) -> impl Future<Output = Validation<Prepared<H>>> + Send + 'static {
+        let span = info_span!("application.apply.prepare", txs = body.len().traced());
+        strategy.spawn(body.len(), move |s| {
+            let _span = span.entered();
+            let (transfers, digests) = prepare_lazy(&s, &body)?;
+            let plan = Plan::new(&transfers, &s).map_err(|_| STATIC_INVALID_TRANSACTION)?;
+            Ok(Prepared {
+                transfers,
+                digests,
+                plan,
+            })
+        })
+    }
+
+    pub(super) fn start(
+        &self,
+        strategy: &impl Strategy,
+        body: &PreparedBody<H>,
+        window: NonZeroUsize,
+    ) {
+        // An already decoded first transaction suggests verification is
+        // handling this body. Replay can still prepare it on demand.
+        if !body.first().is_some_and(LazySignedTransaction::is_pending) {
+            return;
+        }
+
+        // A verification can win the race, leaving its preparation unused.
+        let work = Box::pin(Self::prepare(strategy, body.clone()));
+        let mut queue = self.0.lock().expect("replay queue poisoned");
+        while queue.len() >= window.get() {
+            queue.pop_front();
+        }
+        queue.push_back(Replay {
+            body: Arc::downgrade(body),
+            work,
+        });
+    }
+
+    pub(super) async fn take(
+        &self,
+        strategy: &impl Strategy,
+        body: PreparedBody<H>,
+    ) -> Validation<Prepared<H>> {
+        // The header digest alone does not identify the encoded body. A weak
+        // reference identifies this allocation without keeping the body alive.
+        let queued = {
+            let mut queue = self.0.lock().expect("replay queue poisoned");
+            let id = Arc::downgrade(&body);
+            queue
+                .iter()
+                .position(|entry| entry.body.ptr_eq(&id))
+                .and_then(|i| queue.remove(i))
+        };
+        match queued {
+            Some(entry) => entry.work.await,
+            None => Self::prepare(strategy, body).await,
+        }
+    }
+}
+
 #[tracing::instrument(name = "application.apply.body", level = "info", skip_all)]
 pub(super) async fn apply_prepared_body<E, H, S>(
     state_batch: StateBatch<E, H, EightCap, S>,
     transaction_batch: TransactionBatch<E, H, S>,
     transaction_floor: mmr::Location,
-    transfers: Vec<PreparedTransfer>,
-    digests: Vec<H::Digest>,
+    prepared: Prepared<H>,
     strategy: S,
 ) -> Result<db::MerkleizedDatabases<E, H, S>, ExecutionError>
 where
@@ -602,10 +702,12 @@ where
     H: Hasher,
     S: Strategy,
 {
-    let transfers = Arc::new(transfers);
-
-    let accepted = Arc::clone(&transfers);
-    let (staged, settled) = compute_with(state_batch, transfers, &strategy, move |keys, slots| {
+    let Prepared {
+        transfers: accepted,
+        digests,
+        plan,
+    } = prepared;
+    let (staged, settled) = settle_with(state_batch, plan, &strategy, |keys, slots| {
         (slots, keys.to_vec())
     })
     .await?;

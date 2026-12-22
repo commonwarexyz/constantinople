@@ -10,6 +10,7 @@ use commonware_glue::stateful::{
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+use commonware_utils::Acknowledgement;
 use constantinople_application::consensus::{
     Application, FinalizedArtifacts, FinalizedHookFn, FinalizedTransactions,
     FinalizedTransactionsHookFn,
@@ -130,6 +131,33 @@ where
             finalized_hook: self.finalized_hook.clone(),
             transactions_hook: self.transactions_hook.clone(),
         }
+    }
+}
+
+// Marshal waits for every reporter's copy of the acknowledgement.
+//
+//   Replay reporter     Start preparing a plan -> acknowledge
+//   Stateful reporter   Apply and sync the data -> acknowledge
+//
+// The stateful reporter can use the preparation or replay the body itself.
+impl<E, H, P, V, I, St> Reporter for EngineApplication<E, H, P, V, I, St>
+where
+    E: Storage + Clock + Metrics + Spawner,
+    H: Hasher,
+    P: PublicKey,
+    V: EpochConfig,
+    I: Send + 'static,
+    St: Strategy,
+{
+    type Activity = Update<EngineBlock<H, P>>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let Update::Block(block, ack) = activity {
+            self.inner
+                .prepare_replay(block.inner(), crate::engine::MAX_PENDING_ACKS);
+            ack.acknowledge();
+        }
+        Feedback::Ok
     }
 }
 

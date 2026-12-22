@@ -4,9 +4,7 @@ use super::{
     Application,
     body::{verify_signatures, wait_for_timestamp},
     db::MerkleizedDatabases,
-    execution::{
-        apply_prepared_body, commitments_match, execute_body, execute_proposal, prepare_lazy,
-    },
+    execution::{apply_prepared_body, commitments_match, execute_body, execute_proposal},
     history::parent_transactions_inactivity_floor,
     invalid, reject_verify, time,
 };
@@ -373,16 +371,11 @@ where
             return Ok(None);
         }
 
-        // Decode the body and derive its transfers and digests on the strategy.
-        let strategy = self.strategy.clone();
-        let body = Arc::clone(&block.body);
-        let work_size = body.len();
+        // Reuse work started at delivery when the exact body is available.
         let height = block.header.height;
-        let prepare_span = info_span!("application.apply.prepare", txs = body.len().traced());
-        let Ok((body, digests)) = strategy
-            .spawn(work_size, move |s| {
-                prepare_span.in_scope(|| prepare_lazy(&s, &body))
-            })
+        let Ok(prepared) = self
+            .replays
+            .take(&self.strategy, Arc::clone(&block.body))
             .await
             .inspect_err(|&reason| error!(height, reason, "application.apply.reject"))
         else {
@@ -396,9 +389,8 @@ where
             state_batch,
             transaction_batch,
             mmr::Location::new(block.header.transactions_range.start()),
-            body,
-            digests,
-            strategy,
+            prepared,
+            self.strategy.clone(),
         )
         .await
         {

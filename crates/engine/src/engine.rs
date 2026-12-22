@@ -214,6 +214,7 @@ where
     blocker: B,
     state_resolver: StateResolverActor<E, C::PublicKey, M, B, H, St>,
     transaction_resolver: TransactionResolverActor<E, C::PublicKey, M, B, H, St>,
+    replay: EngineApplication<E, H, C::PublicKey, V, I, St>,
     stateful: StatefulApp<E, H, C::PublicKey, V, I, St>,
     stateful_mailbox: AppMailbox<E, H, C::PublicKey, V, I, St>,
     shards: ShardsEngine<E, B, M, H, C::PublicKey, V, St>,
@@ -528,6 +529,7 @@ where
             config.finalized_hook,
             config.finalized_transactions_hook,
         );
+        let replay = application.clone();
         let (stateful, stateful_mailbox) = Stateful::new(
             context.child("stateful"),
             StatefulConfig {
@@ -618,6 +620,7 @@ where
             blocker: config.blocker,
             state_resolver,
             transaction_resolver,
+            replay,
             stateful,
             stateful_mailbox,
             shards,
@@ -685,7 +688,7 @@ where
         let reporters: EngineMarshalReporters<E, H, C::PublicKey, V, I, St, Rep> =
             EngineMarshalReporters::from((self.stateful_mailbox, reporter));
         let (boundary, deliveries) = Boundary::channel();
-        let reporters = Reporters::from((reporters, boundary));
+        let reporters = Reporters::from((self.replay, Reporters::from((reporters, boundary))));
         let marshal_handle = self
             .marshal
             .start(reporters, self.shard_mailbox, marshal_resolver);

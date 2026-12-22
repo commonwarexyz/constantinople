@@ -171,6 +171,7 @@ where
     St: Strategy,
 {
     strategy: St,
+    replays: Arc<execution::Replays<H>>,
     genesis_leader: P,
     checkpoints: Arc<[constantinople_primitives::epoch::Checkpoint]>,
     genesis_parent: C,
@@ -195,6 +196,7 @@ where
     fn clone(&self) -> Self {
         Self {
             strategy: self.strategy.clone(),
+            replays: self.replays.clone(),
             genesis_leader: self.genesis_leader.clone(),
             checkpoints: self.checkpoints.clone(),
             genesis_parent: self.genesis_parent,
@@ -233,6 +235,7 @@ where
 
         Self {
             strategy,
+            replays: Arc::default(),
             genesis_leader,
             checkpoints: Arc::default(),
             genesis_parent,
@@ -243,6 +246,12 @@ where
             skip_final_refill: PROPOSE_SKIP_FINAL_REFILL.load(Ordering::Relaxed),
             _marker: PhantomData,
         }
+    }
+
+    /// Starts the state-independent part of replay while earlier blocks are applied.
+    /// Keeps at most `window` preparations for later use.
+    pub fn prepare_replay(&self, block: &SealedBlock<C, P, H>, window: std::num::NonZeroUsize) {
+        self.replays.start(&self.strategy, &block.body, window);
     }
 
     /// Installs the ordered voting commitments the validator received at bootstrap.

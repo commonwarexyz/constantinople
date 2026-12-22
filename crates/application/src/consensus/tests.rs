@@ -1720,3 +1720,74 @@ fn skip_final_refill_ends_after_a_round_without_drops() {
         }
     });
 }
+
+/// Two blocks may have the same header and different bodies. Preparing one
+/// must leave both the other's validity and the first block's plan intact.
+#[test]
+fn replay_uses_only_the_prepared_body() {
+    use commonware_codec::DecodeExt as _;
+
+    deterministic::Runner::default().start(|context| async move {
+        // Propose a valid payment, then receive it as a lazy transaction.
+        let VerifyHarness {
+            mut app,
+            dbs,
+            parent,
+            leader,
+            sender,
+            recipient,
+            ..
+        } = Box::pin(verify_harness(&context)).await;
+        let round = SimplexContext {
+            round: Round::new(Epoch::zero(), View::new(1)),
+            leader: leader.public_key(),
+            parent: (View::zero(), *parent.seal()),
+        };
+        let tx = transfer(&sender, &recipient, 1);
+        let mut input = StaticTransactionSource::new(vec![vec![tx.clone()]]);
+        let proposal = app
+            .propose_child(
+                (context.child("propose"), round.clone()),
+                Arc::new(parent),
+                batches(&dbs).await,
+                &mut input,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut block = proposal.block.into_inner();
+        let payment = LazySignedTransaction::decode(tx.encode()).unwrap();
+        block.body = Arc::new(vec![payment.clone()]);
+        let good = block.clone().seal(&mut Blake3::default());
+
+        // Sequential finishes the job before returning to the delivery loop.
+        assert!(payment.is_pending());
+        app.clone().prepare_replay(&good, NZUsize!(1));
+        assert!(!payment.is_pending());
+
+        // The second body spends one signing position twice.
+        block.body = Arc::new(vec![payment.clone(), payment]);
+        let bad = block.seal(&mut Blake3::default());
+        assert_eq!(good.digest(), bad.digest());
+        let invalid = app
+            .apply_block(
+                (context.child("different"), round.clone()),
+                &bad,
+                batches(&dbs).await,
+            )
+            .await
+            .unwrap();
+        assert!(invalid.is_none());
+
+        // Only replay of the matching body can consume its preparation.
+        assert_eq!(Arc::weak_count(&good.body), 1);
+        let replayed = app
+            .apply_block((context.child("same"), round), &good, batches(&dbs).await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Arc::weak_count(&good.body), 0);
+        assert_eq!(replayed.0.root(), good.header.state_root);
+        assert_eq!(replayed.1.root(), good.header.transactions_root);
+    });
+}
