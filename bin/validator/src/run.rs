@@ -167,6 +167,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         leader_term_length,
         leader_optimistic_views,
         shard_window,
+        backfill,
         ingress_rayon_threads,
         ingress_permits,
         mempool_propose_priority,
@@ -408,7 +409,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             .map(|indexer| indexer.finalized_hook.clone());
 
         info!("initializing engine");
-        let engine = Engine::<
+        let mut engine = Engine::<
             _,
             _,
             _,
@@ -448,6 +449,13 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             shard_window,
         )
         .await;
+
+        if let Some(timing) = backfill {
+            engine.set_backfill_timing(
+                NZDuration!(Duration::from_millis(timing.timeout_ms.get().into())),
+                Duration::from_millis(timing.retry_delay_ms.into()),
+            );
+        }
 
         if let Some(indexer) = &indexer_handle {
             indexer.validate_startup(engine.startup_processed_height());

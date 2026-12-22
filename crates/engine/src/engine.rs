@@ -51,7 +51,7 @@ use commonware_storage::{
     qmdb::{current::unordered::fixed::Config as FixedConfig, keyless::fixed as keyless_fixed},
     translator::EightCap,
 };
-use commonware_utils::{NZDuration, NZU64, NZUsize, non_empty_range};
+use commonware_utils::{NZDuration, NZU64, NZUsize, NonZeroDuration, non_empty_range};
 use constantinople_application::consensus::{
     Application, StateSyncTarget, TransactionHistoryTarget,
 };
@@ -220,6 +220,8 @@ where
     shards: ShardsEngine<E, B, M, H, C::PublicKey, V, St>,
     shard_mailbox: ShardsMailbox<H, C::PublicKey>,
     coding_config: CodingConfig,
+    backfill_timeout: NonZeroDuration,
+    backfill_retry_delay: Duration,
     #[expect(
         clippy::type_complexity,
         reason = "marshal actor type is inherently complex"
@@ -634,6 +636,8 @@ where
             shards,
             shard_mailbox,
             coding_config,
+            backfill_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
+            backfill_retry_delay: Duration::from_millis(300),
             marshal,
             marshal_mailbox,
             startup_processed_height,
@@ -644,6 +648,13 @@ where
             epochs,
             simplex,
         }
+    }
+
+    /// Set the response timeout and retry delay for Marshal backfill.
+    /// Consensus and database sync use independent timers.
+    pub const fn set_backfill_timing(&mut self, timeout: NonZeroDuration, retry_delay: Duration) {
+        self.backfill_timeout = timeout;
+        self.backfill_retry_delay = retry_delay;
     }
 
     /// Starts all engine actors on the provided channels.
@@ -674,8 +685,8 @@ where
                 peer_provider: self.manager.clone(),
                 blocker: self.blocker.clone(),
                 mailbox_size: MAILBOX_SIZE,
-                fetch_timeout: NZDuration!(STATE_SYNC_TIMEOUT),
-                fetch_retry_delay: Duration::from_millis(300),
+                fetch_timeout: self.backfill_timeout,
+                fetch_retry_delay: self.backfill_retry_delay,
                 priority_requests: false,
                 priority_responses: false,
             },

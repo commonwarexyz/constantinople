@@ -109,6 +109,15 @@ pub enum StartupModeConfig {
     StateSync,
 }
 
+/// Timing for fetching missing blocks and finalizations from peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct BackfillConfig {
+    /// Allow time to receive a full block, including the round trip to its peer.
+    pub timeout_ms: std::num::NonZeroU32,
+    /// Wait this long after an unsuccessful attempt before retrying.
+    pub retry_delay_ms: u32,
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ValidatorConfig {
     /// Hex-encoded SLH-DSA private key.
@@ -159,6 +168,9 @@ pub struct ValidatorConfig {
     /// the defaults. Increasing this reserves room for more blocks in memory.
     #[serde(default)]
     pub shard_window: usize,
+    /// Omit to use the engine's backfill timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<BackfillConfig>,
     /// Worker threads for ingress and block signatures. Zero shares the execution pool.
     #[serde(default)]
     pub ingress_rayon_threads: usize,
@@ -276,6 +288,8 @@ pub struct LoadedConfig {
     pub leader_optimistic_views: u64,
     /// Minimum buffered shards per peer and block reconstruction records.
     pub shard_window: usize,
+    /// Override the engine's timers for fetching missing blocks and finalizations.
+    pub backfill: Option<BackfillConfig>,
     /// Worker threads for ingress and block signatures. Zero shares the execution pool.
     pub ingress_rayon_threads: usize,
     /// Ingress batches admitted to verification at once.
@@ -454,6 +468,7 @@ fn decode_with_network(
         leader_term_length: config.leader_term_length,
         leader_optimistic_views: config.leader_optimistic_views,
         shard_window: config.shard_window,
+        backfill: config.backfill,
         ingress_rayon_threads: config.ingress_rayon_threads,
         ingress_permits: config.ingress_permits,
         mempool_propose_priority: config.mempool_propose_priority,
@@ -738,6 +753,7 @@ mod tests {
                 leader_term_length: crate::config::default_leader_term_length(),
                 leader_optimistic_views: crate::config::default_leader_optimistic_views(),
                 shard_window: 0,
+                backfill: None,
                 ingress_rayon_threads: 0,
                 ingress_permits: crate::config::default_ingress_permits(),
                 mempool_propose_priority: false,
@@ -774,6 +790,7 @@ mod tests {
                 leader_term_length: crate::config::default_leader_term_length(),
                 leader_optimistic_views: crate::config::default_leader_optimistic_views(),
                 shard_window: 0,
+                backfill: None,
                 ingress_rayon_threads: 0,
                 ingress_permits: crate::config::default_ingress_permits(),
                 mempool_propose_priority: false,
@@ -878,6 +895,7 @@ mod tests {
         assert_eq!(config.state_page_cache_bytes, 6 * 1024 * 1024 * 1024);
         assert_eq!(config.history_page_cache_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(config.shard_window, 0);
+        assert_eq!(config.backfill, None);
     }
 
     #[test]
@@ -891,6 +909,10 @@ mod tests {
         let mut config = cluster.primary_config(0, StartupModeConfig::MarshalSync);
         config.max_propose_bytes = 1_234_567;
         config.shard_window = 128;
+        config.backfill = Some(super::BackfillConfig {
+            timeout_ms: std::num::NonZeroU32::new(750).unwrap(),
+            retry_delay_ms: 100,
+        });
         config.max_pool_bytes = 9_876_543;
         config.state_page_cache_bytes = 64 * 1024 * 1024;
         config.history_page_cache_bytes = 32 * 1024 * 1024;
@@ -925,6 +947,7 @@ mod tests {
         assert_eq!(loaded.metrics_listen, "0.0.0.0:9090".parse().unwrap());
         assert_eq!(loaded.max_propose_bytes, 1_234_567);
         assert_eq!(loaded.shard_window, 128);
+        assert_eq!(loaded.backfill, config.backfill);
         assert_eq!(loaded.max_pool_bytes, 9_876_543);
         assert_eq!(loaded.state_page_cache_bytes, 64 * 1024 * 1024);
         assert_eq!(loaded.history_page_cache_bytes, 32 * 1024 * 1024);
