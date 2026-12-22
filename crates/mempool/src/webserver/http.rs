@@ -41,19 +41,15 @@ const MAX_BATCH_LENGTH_PREFIX_BYTES: usize = 5;
 /// Minimum bytes needed to encode the batch-length prefix.
 const MIN_BATCH_LENGTH_PREFIX_BYTES: usize = 1;
 
-/// Maximum ingress batches admitted to CPU verification concurrently, shared
-/// across all POST endpoints.
+/// Default limit on concurrent verification jobs across all POST endpoints.
 ///
-/// Ingress decode and verification run on the strategy's worker pool, which
-/// consensus execution and block verification also share. Admitting one
-/// batch at a time keeps a burst of relayer posts from queueing CPU bursts
-/// ahead of consensus-critical work, while excess requests wait cheaply on
-/// the semaphore in the async layer.
+/// When ingress shares workers with consensus, admitting one batch at a time
+/// bounds the work that can queue ahead of block verification. The same limit
+/// applies when ingress has its own pool.
 ///
-/// The owned permit is acquired in `verify_body` after the request body is
-/// buffered and before the pool job dispatches. It moves into the job itself,
-/// so slow uploads and mailbox waits never hold it and a client disconnect
-/// cannot release it while the job runs.
+/// `verify_body` takes a permit after buffering the body. The job owns it
+/// until verification ends, even if the client disconnects. Slow uploads
+/// and mailbox waits hold no permit.
 pub(super) const MAX_CONCURRENT_INGRESS: usize = 1;
 
 /// Ingress batches admitted to verification at once, when overridden at startup.
@@ -85,6 +81,8 @@ where
     pub strategy: St,
     pub account_reader: AccountReaderCell,
     pub ingress_permits: Arc<Semaphore>,
+    /// Only the next background request waits alongside foreground requests.
+    pub background_waiter: tokio::sync::Mutex<()>,
 }
 
 type SharedState<C, P, H, St> = Arc<AppState<C, P, H, St>>;
@@ -188,7 +186,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    let batch = match verify_body::<P, H, _>(&state, body).await {
+    let batch = match verify_body::<P, H, _>(&state, body, SubmissionLane::Foreground).await {
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
@@ -246,7 +244,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    let batch = match verify_body::<P, H, _>(&state, body).await {
+    let batch = match verify_body::<P, H, _>(&state, body, lane).await {
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
@@ -283,6 +281,7 @@ where
 async fn verify_body<P, H, St>(
     state: &AppState<impl Digest, P, H, St>,
     body: Bytes,
+    lane: SubmissionLane,
 ) -> Result<VerifiedBatch<H>, StatusCode>
 where
     P: PublicKey,
@@ -297,13 +296,23 @@ where
         return Err(StatusCode::BAD_REQUEST);
     };
 
-    // Admission control: the owned permit moves into the pool job below, so
-    // it is held for exactly the job's lifetime. A client disconnect drops
-    // the handler future but cannot release the permit while the
-    // uncancellable job still occupies the pool.
+    // At most one background request can be ahead of a new foreground
+    // request in the queue for permits.
+    //
+    //   Background -> one waiter --+
+    //                              +-> verification permits -> pool
+    //   Foreground ----------------+
+    let waiting = match lane {
+        SubmissionLane::Background => Some(state.background_waiter.lock().await),
+        SubmissionLane::Foreground => None,
+    };
+
+    // The next background request can queue as soon as this one gets a permit.
+    // The job keeps its permit even if the client disconnects.
     let Ok(permit) = state.ingress_permits.clone().acquire_owned().await else {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    drop(waiting);
 
     // Pool threads have an empty tracing context, so capture the caller's span explicitly.
     let parent = tracing::Span::current();
@@ -471,7 +480,9 @@ mod tests {
         context: impl Metrics,
         max_batch_bytes: usize,
     ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
-        test_router_with_background(context, max_batch_bytes, usize::MAX, 0)
+        let (app, receiver, _) =
+            test_router_with_background(context, max_batch_bytes, usize::MAX, 0);
+        (app, receiver)
     }
 
     fn test_router_with_background(
@@ -479,7 +490,8 @@ mod tests {
         max_batch_bytes: usize,
         background_capacity: usize,
         background_bytes: usize,
-    ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
+    ) -> (axum::Router, mpsc::Receiver<TestMessage>, Arc<Semaphore>) {
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS));
         let (sender, receiver) = mpsc::channel(1);
         let state = Arc::new(AppState {
             mailbox: super::super::mailbox::Mailbox::new(sender),
@@ -489,12 +501,14 @@ mod tests {
             background_bytes: Arc::new(AtomicUsize::new(background_bytes)),
             strategy: Sequential,
             account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
-            ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
+            ingress_permits: permits.clone(),
+            background_waiter: tokio::sync::Mutex::new(()),
         });
 
         (
             router::<blake3::Digest, Identity, Blake3, Sequential>(state),
             receiver,
+            permits,
         )
     }
 
@@ -596,6 +610,49 @@ mod tests {
     }
 
     #[test]
+    fn foreground_waits_behind_only_the_next_background_request() {
+        commonware_runtime::tokio::Runner::default().start(|context| async move {
+            // Queue two background requests and a foreground request while verification is busy.
+            let (app, mut receiver, permits) =
+                test_router_with_background(context, 4 * 1024 * 1024, usize::MAX, 0);
+            let busy = permits.acquire().await.unwrap();
+            let body = signed_body(1);
+            let submit = |path: &'static str| {
+                app.clone()
+                    .oneshot(Request::post(path).body(Body::from(body.clone())).unwrap())
+            };
+            let mut first = std::pin::pin!(submit("/transactions/background"));
+            let mut second = std::pin::pin!(submit("/transactions/background"));
+            let mut user = std::pin::pin!(submit("/transactions"));
+            for request in [&mut first, &mut second, &mut user] {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+            }
+            assert!(receiver.try_recv().is_err());
+
+            // The shared permit changes hands in this order.
+            //
+            //   First background -> Foreground -> Second background
+            drop(busy);
+            for (mut request, expected) in [
+                (first, SubmissionLane::Background),
+                (user, SubmissionLane::Foreground),
+                (second, SubmissionLane::Background),
+            ] {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                let Ok(Message::Submit { lane, result, .. }) = receiver.try_recv() else {
+                    panic!("expected a {expected:?} submission");
+                };
+                assert_eq!(lane, expected);
+                result
+                    .unwrap()
+                    .send(TxStatus::Finalized { height: 7 })
+                    .unwrap();
+                assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+            }
+        });
+    }
+
+    #[test]
     fn background_endpoint_routes_blocking_submission() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let (app, mut receiver) = test_router_with_receiver(context, 4 * 1024 * 1024);
@@ -668,7 +725,7 @@ mod tests {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let body = signed_body(4);
             let capacity = 2 * body.len();
-            let (app, mut receiver) = test_router_with_background(
+            let (app, mut receiver, _) = test_router_with_background(
                 context,
                 4 * 1024 * 1024,
                 capacity,
@@ -695,7 +752,7 @@ mod tests {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let body = signed_body(4);
             let capacity = body.len() - 1;
-            let (app, mut receiver) =
+            let (app, mut receiver, _) =
                 test_router_with_background(context, 4 * 1024 * 1024, capacity, capacity);
             let request = Request::builder()
                 .method("POST")

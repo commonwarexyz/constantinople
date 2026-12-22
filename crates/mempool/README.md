@@ -18,3 +18,9 @@ from the background queue. Each queue preserves arrival order.
 
 The relayer sends normal user submissions to the foreground endpoint and pinned
 spammer batches to the background endpoint.
+
+Both queues share the same verification permits. Only the next background
+request waits for a permit alongside foreground requests. Once it gets a
+permit, another background request can join the wait. This keeps a burst of
+bulk submissions from queuing ahead of a user while still letting background
+traffic use all the permits.

@@ -19,7 +19,7 @@ use constantinople_primitives::{LazySignedTransaction, VerifiedTransaction};
 use futures::future::{Either, select};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{VecDeque, hash_map::Entry},
     fmt::Display,
     hash::Hash,
     pin::pin,
@@ -341,15 +341,12 @@ fn watch_batch<D>(batch_id: &Arc<str>, digests: &[D], watchers: &mut AHashMap<D,
 where
     D: Copy + Eq + Hash,
 {
-    let mut seen: AHashSet<D> = AHashSet::new();
     for digest in digests {
-        if !seen.insert(*digest) {
-            continue;
+        // One submission registers all its positions before another can append.
+        let ids = watchers.entry(*digest).or_default();
+        if ids.last() != Some(batch_id) {
+            ids.push(Arc::clone(batch_id));
         }
-        watchers
-            .entry(*digest)
-            .or_default()
-            .push(Arc::clone(batch_id));
     }
 }
 
@@ -367,18 +364,19 @@ fn forget_batch<D>(
         return;
     };
 
-    let mut seen: AHashSet<D> = AHashSet::new();
+    // Scan the other watchers only once per digest, even when the submission repeats it.
+    let mut seen = AHashSet::new();
     for digest in digests {
         if !seen.insert(digest) {
             continue;
         }
-        let Some(batch_ids) = watchers.get_mut(&digest) else {
-            continue;
-        };
-        batch_ids.retain(|known| known.as_ref() != batch_id);
-        if batch_ids.is_empty() {
-            watchers.remove(&digest);
-            outcomes.remove(&digest);
+        if let Entry::Occupied(mut slot) = watchers.entry(digest) {
+            let ids = slot.get_mut();
+            ids.retain(|known| known.as_ref() != batch_id);
+            if ids.is_empty() {
+                slot.remove();
+                outcomes.remove(&digest);
+            }
         }
     }
 }
@@ -401,23 +399,6 @@ fn forget_expired_batches<D>(
             pending_waiters,
         );
     }
-}
-
-fn watched_batches_for<D>(
-    digests: &[D],
-    watchers: &AHashMap<D, Vec<Arc<str>>>,
-) -> AHashSet<Arc<str>>
-where
-    D: Copy + Eq + Hash,
-{
-    let mut affected: AHashSet<Arc<str>> = AHashSet::new();
-    for digest in digests {
-        let Some(batch_ids) = watchers.get(digest) else {
-            continue;
-        };
-        affected.extend(batch_ids.iter().cloned());
-    }
-    affected
 }
 
 /// Pops pool entries for a proposal at `height`, recording each served batch.
@@ -531,6 +512,9 @@ struct ReportResolution<D> {
     drop_grace_blocks: u64,
     /// Batches at the front of `proposed` this block has yet to examine.
     unexamined: usize,
+    /// `known_digests` keeps outstanding proposals disjoint. After the last
+    /// match, the remaining batches only need an expiration check.
+    matched: usize,
     /// Examined batches still outstanding, in proposal order.
     retained: VecDeque<ProposedBatch<D>>,
     /// Submitted batches whose digests gained outcomes.
@@ -552,6 +536,7 @@ where
             height,
             drop_grace_blocks,
             unexamined,
+            matched: 0,
             retained: VecDeque::new(),
             affected: AHashSet::new(),
             unsettled: Vec::new(),
@@ -579,20 +564,27 @@ where
             spent = spent.saturating_add(batch.digests.len().max(1));
 
             let expired = self.height >= batch.height + self.drop_grace_blocks;
-            let any_finalized = batch
-                .digests
-                .iter()
-                .any(|digest| finalized.contains(digest));
+            let any_finalized = self.matched < finalized.len()
+                && batch
+                    .digests
+                    .iter()
+                    .any(|digest| finalized.contains(digest));
             if !any_finalized && !expired {
                 self.retained.push_back(batch);
                 continue;
             }
 
-            self.affected
-                .extend(watched_batches_for(&batch.digests, digest_watchers));
             let mut outstanding = Vec::new();
             for digest in &batch.digests {
+                if let Some(ids) = digest_watchers.get(digest) {
+                    for id in ids {
+                        if !self.affected.contains(id) {
+                            self.affected.insert(id.clone());
+                        }
+                    }
+                }
                 if finalized.contains(digest) {
+                    self.matched += 1;
                     digest_outcomes.insert(
                         *digest,
                         DigestOutcome::Finalized {
@@ -919,6 +911,7 @@ where
             background_bytes: background_bytes.clone(),
             strategy: strategy.clone(),
             account_reader,
+            background_waiter: tokio::sync::Mutex::new(()),
             ingress_permits: Arc::new(Semaphore::new(
                 http::INGRESS_PERMITS.load(Ordering::Relaxed),
             )),
@@ -1193,8 +1186,8 @@ mod tests {
     use super::{
         Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, PoolEntry,
         PoolLane, ProposedBatch, ReportResolution, StoredBatchStatus, SubmissionLane, TxStatus,
-        batch_status_from_outcomes, can_admit_submission, ingest_status_from_batch, new_entry,
-        pop_lane_proposal, pop_proposal, remember_status, resolve_proposed_batches,
+        batch_status_from_outcomes, can_admit_submission, forget_batch, ingest_status_from_batch,
+        new_entry, pop_lane_proposal, pop_proposal, remember_status, resolve_proposed_batches,
         serve_queued_proposals, status_for_finalized_block, watch_batch,
     };
     use ahash::{AHashMap, AHashSet};
@@ -1316,6 +1309,47 @@ mod tests {
         assert_eq!(entry.transactions.len(), 1);
         assert_eq!(entry.digests.len(), 1);
         assert_eq!(known.len(), 1);
+    }
+
+    #[test]
+    fn repeated_digests_keep_one_watcher_per_submission() {
+        let first: Arc<str> = "first".into();
+        let second: Arc<str> = "second".into();
+        let mut batches = AHashMap::new();
+        let mut watchers = AHashMap::new();
+
+        // Repeated positions belong to the same submission, even across other digests.
+        watch_batch(&first, &[1, 2, 1], &mut watchers);
+        watch_batch(&second, &[1, 1], &mut watchers);
+        assert_eq!(watchers[&1], [first.clone(), second.clone()]);
+        batches.insert(first.clone(), vec![1, 2, 1]);
+        batches.insert(second.clone(), vec![1, 1]);
+
+        // A shared outcome survives until the last interested batch leaves.
+        let mut outcomes = AHashMap::new();
+        outcomes.insert(1, DigestOutcome::Dropped);
+        outcomes.insert(2, DigestOutcome::Dropped);
+        let mut waiters = AHashMap::new();
+        forget_batch(
+            &first,
+            &mut batches,
+            &mut watchers,
+            &mut outcomes,
+            &mut waiters,
+        );
+        assert_eq!(watchers[&1], [second.clone()]);
+        assert!(outcomes.contains_key(&1));
+        assert!(!watchers.contains_key(&2));
+        assert!(!outcomes.contains_key(&2));
+        forget_batch(
+            &second,
+            &mut batches,
+            &mut watchers,
+            &mut outcomes,
+            &mut waiters,
+        );
+        assert!(watchers.is_empty());
+        assert!(outcomes.is_empty());
     }
 
     #[test]
