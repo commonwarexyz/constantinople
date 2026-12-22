@@ -3,7 +3,7 @@
 use ahash::AHashMap;
 use commonware_deployer::aws::Hosts;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{num::NonZeroU32, path::Path};
 
 /// Default number of fully signed local batches kept ready per submitter.
 pub const DEFAULT_PRESIGNED_BATCHES: usize = 16;
@@ -14,6 +14,9 @@ pub const DEFAULT_RAYON_THREADS: usize = 2;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpammerConfig {
     pub accounts: u32,
+    /// Payments per batch before jitter. Omit to send once from each account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<NonZeroU32>,
     pub value: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_offset: Option<u64>,
@@ -36,9 +39,7 @@ pub struct SpammerConfig {
     /// hex-named validator host (local/CLI-only fallback).
     #[serde(default)]
     pub primary_validators: Vec<String>,
-    /// Fractional account-count jitter per submitted batch.
-    ///
-    /// `0.2` submits `accounts + rand(0..=floor(accounts * 0.2))` txs.
+    /// Fraction of the base batch size to add as random extra payments.
     #[serde(default)]
     pub accounts_jitter: f64,
 }
@@ -95,6 +96,7 @@ mod tests {
     fn config_yaml_roundtrip() {
         let config = SpammerConfig {
             accounts: 20,
+            batch_size: NonZeroU32::new(40),
             value: 5,
             seed_offset: Some(2000),
             rayon_threads: 6,
@@ -108,6 +110,7 @@ mod tests {
         let yaml = serde_yaml::to_string(&config).expect("serialize");
         let parsed: SpammerConfig = serde_yaml::from_str(&yaml).expect("deserialize");
         assert_eq!(parsed.accounts, config.accounts);
+        assert_eq!(parsed.batch_size, config.batch_size);
         assert_eq!(parsed.value, config.value);
         assert_eq!(parsed.seed_offset, config.seed_offset);
         assert_eq!(parsed.rayon_threads, config.rayon_threads);
@@ -128,12 +131,14 @@ mod tests {
         assert_eq!(parsed.rayon_threads, DEFAULT_RAYON_THREADS);
         assert_eq!(parsed.presigned_batches, DEFAULT_PRESIGNED_BATCHES);
         assert_eq!(parsed.accounts_jitter, 0.0);
+        assert_eq!(parsed.batch_size, None);
     }
 
     #[test]
     fn config_yaml_omits_random_seed_offset() {
         let config = SpammerConfig {
             accounts: 20,
+            batch_size: None,
             value: 5,
             seed_offset: None,
             rayon_threads: 6,

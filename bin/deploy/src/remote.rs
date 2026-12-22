@@ -321,6 +321,7 @@ fn remote_spammer_config(
 ) -> SpammerConfig {
     SpammerConfig {
         accounts: args.spammer_accounts,
+        batch_size: args.spammer_batch_size,
         value: args.spammer_value,
         seed_offset: args.spammer_seed_offset,
         rayon_threads: args.spammer_rayon_threads,
@@ -594,7 +595,10 @@ mod tests {
     };
     use commonware_codec::Encode;
     use commonware_formatting::hex;
-    use std::path::{Path, PathBuf};
+    use std::{
+        num::NonZeroU32,
+        path::{Path, PathBuf},
+    };
 
     fn generate_args() -> GenerateArgs {
         GenerateArgs {
@@ -620,6 +624,7 @@ mod tests {
             propose_skip_final_refill: false,
             spammer: false,
             spammer_accounts: 10,
+            spammer_batch_size: None,
             spammer_value: 1,
             spammer_seed_offset: None,
             spammer_rayon_threads: crate::DEFAULT_SPAMMER_RAYON_THREADS,
@@ -888,6 +893,7 @@ mod tests {
         args.spammer = true;
         args.relayer = true;
         let remote = remote_args();
+        args.spammer_batch_size = NonZeroU32::new(20);
         let relayed_material =
             generate_local_cluster_material(args.validators, total_secondaries(&args));
         let relayed = remote_spammer_config(&args, &remote, &relayed_material);
@@ -896,6 +902,7 @@ mod tests {
         assert_eq!(relayed.relayer_url, format!("http://{relayer_key}:8080"));
         assert_eq!(relayed.relayer_submitters, args.validators as usize);
         assert!(relayed.seed_offset.is_none());
+        assert_eq!(relayed.batch_size, NonZeroU32::new(20));
         let yaml = serde_yaml::to_string(&relayed).expect("spammer config should serialize");
         assert!(!yaml.contains("seed_offset"));
         assert_eq!(relayed.rayon_threads, crate::DEFAULT_SPAMMER_RAYON_THREADS);

@@ -1,6 +1,6 @@
 //! CLI definition.
 
-use std::path::PathBuf;
+use std::{num::NonZeroU32, path::PathBuf};
 
 #[derive(Debug, clap::Parser)]
 #[command(name = "constantinople-spammer")]
@@ -42,6 +42,10 @@ pub struct Cli {
     #[arg(long, default_value_t = 10)]
     pub accounts: u32,
 
+    /// Payments per batch before jitter. Defaults to one full turn of the ring.
+    #[arg(long)]
+    pub batch_size: Option<NonZeroU32>,
+
     /// Value to transfer per transaction (must be > 0 and <= 100).
     #[arg(long, default_value_t = 1)]
     pub value: u64,
@@ -54,10 +58,7 @@ pub struct Cli {
     #[arg(long, default_value_t = crate::config::DEFAULT_RAYON_THREADS)]
     pub rayon_threads: usize,
 
-    /// Fractional account-count jitter per submitted batch.
-    ///
-    /// `0.2` submits `accounts + rand(0..=floor(accounts * 0.2))` txs per
-    /// batch. Must be in `0..=1`.
+    /// Fraction of the base batch size to add as random extra payments, in `0..=1`.
     #[arg(long, default_value_t = 0.0, value_parser = parse_accounts_jitter)]
     pub accounts_jitter: f64,
 }
@@ -76,7 +77,7 @@ fn parse_accounts_jitter(value: &str) -> Result<f64, String> {
 mod tests {
     use super::Cli;
     use clap::Parser;
-    use std::path::PathBuf;
+    use std::{num::NonZeroU32, path::PathBuf};
 
     #[test]
     fn parses_relayer_invocation() {
@@ -162,10 +163,13 @@ mod tests {
             "http://127.0.0.1:8084",
             "--accounts-jitter",
             "0.25",
+            "--batch-size",
+            "64",
         ])
         .expect("relayer invocation should parse");
 
         assert_eq!(cli.accounts_jitter, 0.25);
+        assert_eq!(cli.batch_size, NonZeroU32::new(64));
     }
 
     #[test]

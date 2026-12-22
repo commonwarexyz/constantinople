@@ -132,11 +132,18 @@ accounts.
 and remote deployments. It defaults to the validator count and must be positive.
 Set it explicitly to keep offered load constant when changing the validator count.
 
-Add `--spammer-accounts-jitter J` (default `0`, no jitter) to randomize each submitter's
-batch size as `accounts + rand(0..=floor(accounts * J))`, where `J` must be in `0..=1`.
-With `J>0` blocks no longer pin to a flat `accounts`-per-block size, which gives the indexer histogram (see
-[Local Deployment with Indexer + Explorer](#local-deployment-with-indexer--explorer)) a
-visibly varying throughput stream:
+A batch defaults to one payment per account. Set `--spammer-batch-size N`
+(spammer `--batch-size`, YAML `batch_size`) to change the payment count
+independently of the number of wallets. With 800 accounts and 1,600 payments,
+each wallet signs twice. Both transfers use fresh signing positions and have
+separate history entries, but they share an account write in the same block.
+Report both counts when comparing throughput.
+
+The generator's `--spammer-accounts-jitter J` adds a random number of payments
+between zero and `floor(N * J)`, where `J` is in `0..=1` and defaults to zero.
+The `deploy.sh` wrapper uses 0.1 jitter unless you set an exact batch size.
+To vary the batch sizes feeding the
+[indexer and explorer](#local-deployment-with-indexer--explorer), try the following command.
 
 ```sh
 cargo run --bin constantinople-deploy -- generate \

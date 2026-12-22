@@ -168,7 +168,7 @@ pub(crate) struct GenerateArgs {
     /// Views a stable leader may run ahead of certified ancestry.
     #[arg(long, default_value_t = 16)]
     leader_optimistic_views: u64,
-    /// Serve mempool proposal requests ahead of other queued messages.
+    /// Run the mempool on a dedicated thread and serve queued proposals first.
     #[arg(long, default_value_t = false)]
     mempool_propose_priority: bool,
     /// End a proposal build after a selection round that drops nothing.
@@ -181,6 +181,9 @@ pub(crate) struct GenerateArgs {
     /// Number of spam accounts per relayer submitter.
     #[arg(long, default_value_t = 10)]
     spammer_accounts: u32,
+    /// Payments per batch before jitter. Defaults to the number of accounts per submitter.
+    #[arg(long)]
+    spammer_batch_size: Option<NonZeroU32>,
     /// Transfer value per spam transaction.
     #[arg(long, default_value_t = 1)]
     spammer_value: u64,
@@ -190,10 +193,7 @@ pub(crate) struct GenerateArgs {
     /// Number of rayon threads for spammer parallel signing.
     #[arg(long, default_value_t = DEFAULT_SPAMMER_RAYON_THREADS)]
     spammer_rayon_threads: usize,
-    /// Fractional account-count jitter per spammer batch.
-    ///
-    /// `0.2` submits `spammer_accounts + rand(0..=floor(spammer_accounts * 0.2))`
-    /// txs per batch.
+    /// Fraction of the base batch size to add as random extra payments.
     #[arg(long, default_value_t = 0.0, value_parser = parse_accounts_jitter)]
     spammer_accounts_jitter: f64,
     /// Concurrent spammer submitters. Defaults to the validator count.
@@ -351,9 +351,12 @@ pub(crate) struct RemoteArgs {
 pub(crate) struct SpammerConfig {
     /// Number of spam accounts per submitter.
     pub accounts: u32,
+    /// Payments per batch before jitter. Omit to send once from each account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<NonZeroU32>,
     /// Transfer value per spam transaction.
     pub value: u64,
-    /// Explicit seed offset for reproducible spam account keys.
+    /// Seed offset for reproducible batch jitter. Wallet keys are always fresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_offset: Option<u64>,
     /// Number of rayon threads used for parallel signing.
@@ -376,9 +379,7 @@ pub(crate) struct SpammerConfig {
     /// lets the spammer target only primaries.
     #[serde(default)]
     pub primary_validators: Vec<String>,
-    /// Fractional account-count jitter per submitted batch.
-    ///
-    /// `0.2` submits `accounts + rand(0..=floor(accounts * 0.2))` txs per batch.
+    /// Fraction of the base batch size to add as random extra payments.
     #[serde(default)]
     pub accounts_jitter: f64,
 }
@@ -492,8 +493,7 @@ pub(crate) struct ValidatorConfig {
     leader_term_length: NonZeroU32,
     /// Views a stable leader may run ahead of certified ancestry.
     leader_optimistic_views: u64,
-    /// Whether the mempool serves proposal requests ahead of other queued
-    /// messages.
+    /// Whether the mempool has its own thread and serves queued proposals first.
     mempool_propose_priority: bool,
     /// Whether a proposal build ends after a selection round that drops
     /// nothing.

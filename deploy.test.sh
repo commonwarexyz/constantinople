@@ -127,7 +127,13 @@ done
 prepare_case --max-propose-bytes 8192
 assert_pair --spammer-accounts 2 "${GENERATE_ARGS[@]}"
 
+prepare_case --leader stable --spammer-accounts 800 --spammer-batch-size 1600
+assert_pair --spammer-accounts 800 "${GENERATE_ARGS[@]}"
+assert_pair --spammer-batch-size 1600 "${GENERATE_ARGS[@]}"
+assert_excludes --spammer-accounts-jitter "${GENERATE_ARGS[@]}"
+
 prepare_case --max-propose-bytes 4194304 --spammer-accounts 9000
+assert_pair --spammer-accounts-jitter 0.1 "${GENERATE_ARGS[@]}"
 assert_pair --spammer-accounts 9000 "${GENERATE_ARGS[@]}"
 assert_count --spammer-accounts 1 "${GENERATE_ARGS[@]}"
 
@@ -208,6 +214,7 @@ for option in \
     --leader \
     --bandwidth-weighting \
     --spammer-accounts \
+    --spammer-batch-size \
     --max-propose-bytes \
     --spammer-submitters \
     --max-pool-bytes \
@@ -232,6 +239,7 @@ for mapping in \
     "--leader LEADER" \
     "--bandwidth-weighting BANDWIDTH_WEIGHTING" \
     "--spammer-accounts SPAMMER_ACCOUNTS" \
+    "--spammer-batch-size SPAMMER_BATCH_SIZE" \
     "--max-propose-bytes MAX_PROPOSE_BYTES" \
     "--spammer-submitters SPAMMER_SUBMITTERS" \
     "--max-pool-bytes MAX_POOL_BYTES" \

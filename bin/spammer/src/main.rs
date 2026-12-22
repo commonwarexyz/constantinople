@@ -46,6 +46,7 @@ fn main() {
     // Load config file if provided (deployer mode); CLI defaults are used otherwise.
     let (
         accounts_count,
+        batch_size,
         value,
         seed_offset,
         relayer_url,
@@ -63,6 +64,7 @@ fn main() {
         };
         (
             cfg.accounts,
+            cfg.batch_size,
             cfg.value,
             cfg.seed_offset,
             config::resolve_named_http_url(&cfg.relayer_url, cli.hosts.as_deref()),
@@ -79,6 +81,7 @@ fn main() {
     } else {
         (
             cli.accounts,
+            cli.batch_size,
             cli.value,
             cli.seed_offset,
             cli.relayer_url
@@ -145,6 +148,7 @@ fn main() {
         let config = RelayerModeConfig {
             relayer_url,
             accounts_count,
+            batch_size: batch_size.map_or(accounts_count, |size| size.get()),
             value,
             seed_offset,
             accounts_jitter,
@@ -160,6 +164,7 @@ fn main() {
 struct RelayerModeConfig {
     relayer_url: String,
     accounts_count: u32,
+    batch_size: u32,
     value: NonZeroU64,
     seed_offset: u64,
     accounts_jitter: f64,
@@ -176,6 +181,7 @@ async fn run_relayer_mode(
     let RelayerModeConfig {
         relayer_url,
         accounts_count,
+        batch_size,
         value,
         seed_offset,
         accounts_jitter,
@@ -192,6 +198,7 @@ async fn run_relayer_mode(
     info!(
         submitters = relayer_submitters,
         accounts = accounts_count,
+        batch_size,
         value = value.get(),
         seed_offset,
         accounts_jitter,
@@ -213,6 +220,7 @@ async fn run_relayer_mode(
             spawn_presigner(
                 strategy.clone(),
                 accounts_count as usize,
+                batch_size as usize,
                 value,
                 accounts_jitter,
                 account_offset,
@@ -248,6 +256,7 @@ async fn run_relayer_mode(
 fn spawn_presigner<St>(
     strategy: St,
     accounts_count: usize,
+    base_batch_size: usize,
     value: NonZeroU64,
     accounts_jitter: f64,
     account_offset: u64,
@@ -265,7 +274,7 @@ where
         let mut cursor = 0;
 
         loop {
-            let batch_size = jittered_batch_size(accounts.len(), accounts_jitter, &mut rng);
+            let batch_size = jittered_batch_size(base_batch_size, accounts_jitter, &mut rng);
 
             // Any worker can start the batch. Take the wallets and cursor
             // back together before signing the next batch on this ring.
@@ -298,12 +307,12 @@ async fn submit_presigned_batches(
     }
 }
 
-fn jittered_batch_size(accounts: usize, accounts_jitter: f64, rng: &mut JitterRng) -> usize {
-    let extra = max_extra_accounts(accounts, accounts_jitter);
+fn jittered_batch_size(base: usize, accounts_jitter: f64, rng: &mut JitterRng) -> usize {
+    let extra = max_extra_accounts(base, accounts_jitter);
     if extra == 0 {
-        return accounts;
+        return base;
     }
-    accounts.saturating_add(rng.range(0, extra))
+    base.saturating_add(rng.range(0, extra))
 }
 
 fn max_extra_accounts(accounts: usize, accounts_jitter: f64) -> usize {
@@ -441,7 +450,7 @@ mod tests {
 
     #[tokio::test]
     async fn presigner_advances_each_slot_on_the_same_ring() {
-        let mut batches = spawn_presigner(Sequential, 2, NonZeroU64::MIN, 0.0, 1, 2);
+        let mut batches = spawn_presigner(Sequential, 2, 2, NonZeroU64::MIN, 0.0, 1, 2);
 
         // Open each slot exactly once.
         let mut first = Vec::new();
@@ -468,10 +477,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_size_is_independent_of_ring_length() {
+        let mut batches = spawn_presigner(Sequential, 2, 5, NonZeroU64::MIN, 0.0, 1, 2);
+
+        // Each batch wraps twice. The next one resumes at the other wallet.
+        let first = batches.recv().await.unwrap();
+        let next = batches.recv().await.unwrap();
+        assert_eq!(batch_positions(&first), [0, 0, 1, 1, 2]);
+        assert_eq!(batch_positions(&next), [2, 3, 3, 4, 4]);
+        assert_eq!(first[0].value().sender(), next[1].value().sender());
+        assert_eq!(first[1].value().sender(), next[0].value().sender());
+        assert!(
+            first
+                .iter()
+                .chain(&next)
+                .all(|tx| tx.verify_signature(TRANSACTION_NAMESPACE))
+        );
+    }
+
+    #[tokio::test]
     async fn presigner_fills_a_bounded_queue() {
         let value = NonZeroU64::new(1).expect("non-zero value");
         let presigned_batches = 4;
-        let mut batches = spawn_presigner(Sequential, 3, value, 0.0, 1000, presigned_batches);
+        let mut batches = spawn_presigner(Sequential, 3, 3, value, 0.0, 1000, presigned_batches);
 
         // Take the first batch while the producer signs the next ones.
         let first = batches.recv().await.expect("first batch should be signed");

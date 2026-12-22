@@ -140,23 +140,24 @@ each row's conditions.
 
 #### The load
 
-The spammer drives every run. It signs batches of transfers and submits them through the relayer in
-independent streams, as many as `--spammer-submitters` sets. A batch holds `--spammer-accounts`
-transfers plus a random jitter of up to a tenth more, which `deploy.sh` fixes at 0.1. Each stream is
-a closed loop. It keeps one batch outstanding and sends the next only after the relayer reports the
-last one's outcome, with two signed batches in reserve (`--spammer-presigned-batches 2`). Offered
-load is therefore not a fixed rate. It is the number of transfers in flight divided by the time a
-batch takes to travel from the spammer through the relayer to the leader and come back finalized, so
-anything that lengthens that round trip lowers throughput even when the validators have room to
-spare.
+The spammer signs batches of transfers and submits them through the relayer.
+`--spammer-submitters` sets the number of independent streams per process. Each stream keeps
+one batch outstanding, with two more signed batches in reserve (`--spammer-presigned-batches 2`).
+It sends the next batch when the relayer reports the previous outcome. A longer round trip
+lowers throughput even when the validators have room to spare.
+
+By default, `deploy.sh` sends one payment per wallet plus up to 10% extra. Set
+`--spammer-batch-size` to fix the number of payments per batch while varying the number of
+wallets with `--spammer-accounts`. Each payment still needs a signature and a history entry.
+Repeated payments from a wallet in one block share a state update, so report both counts.
 
 Under a rotating leader each stream names one validator, and the relayer forwards its batches there
 to wait for that validator's turn. Under a stable leader the relayer sends every batch to the leader
 of the current term. If the term ends before a batch resolves, the relayer answers 503 with
 `Retry-After: 0`. On a batch's first attempt, that hint spreads retries of the same signed bytes
 over the next 500 ms. Capacity refusals, network errors and subsequent attempts use the usual
-backoff. The spammer runs at most 512 streams, because
-each holds one Tokio blocking thread, and the `deploy.sh` defaults stay below that.
+backoff. Each stream holds a Tokio blocking thread. The runtime defaults to 512 such threads
+per process, and the `deploy.sh` defaults stay below that.
 
 #### The metrics
 

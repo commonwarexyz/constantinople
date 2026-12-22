@@ -387,6 +387,10 @@ fn local_run_commands(
             .spammer_seed_offset
             .map(|seed_offset| format!(" --seed-offset {seed_offset}"))
             .unwrap_or_default();
+        let batch_size = args
+            .spammer_batch_size
+            .map(|size| format!(" --batch-size {size}"))
+            .unwrap_or_default();
         let network_source = format!(
             "--relayer-url http://127.0.0.1:{} --relayer-submitters {} --relayer-targets {}",
             relayer_port,
@@ -400,7 +404,7 @@ fn local_run_commands(
         commands.push(format!(
             "cargo run --release --bin constantinople-spammer -- \
              {network_source} \
-             --accounts {} \
+             --accounts {}{batch_size} \
              --value {}{} \
              --rayon-threads {} \
              --accounts-jitter {} \
@@ -461,7 +465,10 @@ mod tests {
         default_publisher_rayon_threads, default_state_page_cache_bytes,
         generate_local_cluster_material, total_secondaries,
     };
-    use std::path::{Path, PathBuf};
+    use std::{
+        num::NonZeroU32,
+        path::{Path, PathBuf},
+    };
 
     const TEST_SIMPLEX_VERIFICATION_MATERIAL: &str = "abcdef";
 
@@ -489,6 +496,7 @@ mod tests {
             propose_skip_final_refill: false,
             spammer,
             spammer_accounts: 10,
+            spammer_batch_size: None,
             spammer_value: 1,
             spammer_seed_offset: None,
             spammer_rayon_threads: crate::DEFAULT_SPAMMER_RAYON_THREADS,
@@ -825,6 +833,7 @@ mod tests {
         let mut args = test_args(true);
         args.relayer = true;
         args.spammer_accounts_jitter = 0.25;
+        args.spammer_batch_size = NonZeroU32::new(20);
         let commands = local_run_commands(
             Path::new("/tmp/configs"),
             &args,
@@ -835,6 +844,7 @@ mod tests {
         .unwrap();
 
         assert!(commands[3].contains("--accounts-jitter 0.25"));
+        assert!(commands[3].contains("--accounts 10 --batch-size 20"));
     }
 
     #[test]

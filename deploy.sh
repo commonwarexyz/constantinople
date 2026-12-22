@@ -18,7 +18,8 @@ usage() {
     echo "  --bandwidth-weighting <default|vpc-1|ebs-1>" >&2
     echo "                                          default vpc-1 on validators, relayer, and spammer" >&2
     echo "  --max-propose-bytes <bytes>             default 16777216 rotating, 8388608 stable" >&2
-    echo "  --spammer-accounts <count>              default derived from the block cap, 3500 at 16 MiB" >&2
+    echo "  --spammer-accounts <count>              default derived from the block cap" >&2
+    echo "  --spammer-batch-size <count>            fixed payments per batch, disables jitter" >&2
     echo "  --spammer-submitters <count>            default 500 rotating, 200 stable" >&2
     echo "  --max-pool-bytes <bytes>                default deploy CLI value rotating, 536870912 stable" >&2
     echo "  --storage-size <gib>                    default 300" >&2
@@ -36,6 +37,7 @@ reset_options() {
     BANDWIDTH_WEIGHTING=vpc-1
     MAX_PROPOSE_BYTES=
     SPAMMER_ACCOUNTS=
+    SPAMMER_BATCH_SIZE=
     SPAMMER_SUBMITTERS=
     MAX_POOL_BYTES=
     # Validators retain up to about 10,500 blocks, which is 164 GiB of full
@@ -85,6 +87,9 @@ parse_options() {
                 ;;
             --spammer-accounts)
                 target=SPAMMER_ACCOUNTS
+                ;;
+            --spammer-batch-size)
+                target=SPAMMER_BATCH_SIZE
                 ;;
             --max-propose-bytes)
                 target=MAX_PROPOSE_BYTES
@@ -195,7 +200,6 @@ prepare_deployment() {
         "${leader_args[@]}"
         --spammer-accounts "${SPAMMER_ACCOUNTS:-$default_accounts}"
         --spammer-submitters "${SPAMMER_SUBMITTERS:-$default_submitters}"
-        --spammer-accounts-jitter 0.1
         --spammer-presigned-batches 2
         --spammer-rayon-threads 14
         --worker-threads 3
@@ -205,6 +209,12 @@ prepare_deployment() {
         --indexer-publisher-rayon-threads 4
         --max-propose-bytes "$max_propose_bytes"
     )
+
+    if [ -n "$SPAMMER_BATCH_SIZE" ]; then
+        GENERATE_ARGS+=(--spammer-batch-size "$SPAMMER_BATCH_SIZE")
+    else
+        GENERATE_ARGS+=(--spammer-accounts-jitter 0.1)
+    fi
 
     local max_pool_bytes=${MAX_POOL_BYTES:-$default_max_pool_bytes}
     if [ -n "$max_pool_bytes" ]; then
