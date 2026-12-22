@@ -6,11 +6,19 @@
 //!   epoch e + 1                    +-> genesis payload, fresh vote journal
 //! ```
 
+mod votes;
+
+use self::votes::Inbox;
 use crate::types::{EngineBlock, EngineCommitment, EngineFinalization, EngineMarshalMailbox};
 use commonware_actor::Feedback;
+use commonware_codec::MaxEncodeSize;
 use commonware_consensus::{
     Heightable, Reporter,
-    simplex::{Floor, marshal::Update},
+    simplex::{
+        Floor,
+        marshal::Update,
+        types::{Certificate, Vote},
+    },
     types::{Epoch, Height},
 };
 use commonware_cryptography::{Digestible, Hasher, PublicKey, certificate::Provider};
@@ -38,6 +46,7 @@ use tracing::info;
 
 type Delivery<H> = (Height, <H as Hasher>::Digest, Option<Checkpoint>, Exact);
 type Channel<S, P> = (SubSender<S>, SubReceiver<P>);
+type BufferedChannel<S, P> = (SubSender<S>, Inbox<P>);
 type Start<H, P, V> = Floor<VoteScheme<P, V>, EngineCommitment<H, P>>;
 const ANCHOR: FixedBytes<1> = fixed_bytes!("01");
 
@@ -161,7 +170,14 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
     where
         S: Sender<Name = P>,
         R: Receiver<Name = P>,
-        F: Fn(E, Epoch, Start<H, P, V>, Channel<S, P>, Channel<S, P>, Channel<S, P>) -> Handle<()>
+        F: Fn(
+                E,
+                Epoch,
+                Start<H, P, V>,
+                BufferedChannel<S, P>,
+                BufferedChannel<S, P>,
+                Channel<S, P>,
+            ) -> Handle<()>
             + Send
             + 'static,
     {
@@ -174,6 +190,7 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
         } = self;
         context.spawn(move |mut context| async move {
             let checkpoints = schedule.checkpoints();
+            let participants = schedule.participants();
 
             // Messages for a future epoch tell a lagging node who can supply
             // the missing boundary even after the old voters have stopped.
@@ -184,6 +201,13 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
             let (mux, mut resolver) = Muxer::new(context.child("resolver"), resolver.0, resolver.1);
             mux.start();
 
+            // Register the initial epoch, including a floor recovered after a crash.
+            let mut vote_channel = Inbox::register(&mut votes, epoch.get()).await;
+            let mut certificate_channel = Inbox::register(&mut certificates, epoch.get()).await;
+            let max_certificate = Certificate::<VoteScheme<P, V>, EngineCommitment<H, P>>::max_encode_size(
+                u32::try_from(participants.len()).expect("voter count must fit in u32"),
+            );
+            let max_vote = Vote::<VoteScheme<P, V>, EngineCommitment<H, P>>::MAX_ENCODE_SIZE;
             loop {
                 // The final registration only authenticates the last handoff.
                 let id = epoch.get();
@@ -192,8 +216,16 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
                     return;
                 };
                 let last = Height::new(checkpoints[id as usize].boundary().unwrap());
-                let vote_channel = votes.register(id).await.expect("register votes");
-                let certificate_channel = certificates.register(id).await.expect("register certificates");
+
+                // A peer can propose as soon as it persists the boundary. Open
+                // both routes before this epoch can finalize that block.
+                let (vote_sender, mut next_votes) = Inbox::register(&mut votes, next.epoch).await;
+                let (certificate_sender, mut next_certificates) =
+                    Inbox::register(&mut certificates, next.epoch).await;
+                let mut vote_counts = vec![0; participants.len()];
+                let mut certificate_counts = vec![0; participants.len()];
+
+                // Only the current epoch has a running voter.
                 let resolver_channel = resolver.register(id).await.expect("register resolver");
                 let mut engine = launch(
                     context.child("simplex").with_attribute("epoch", epoch), epoch, floor,
@@ -216,7 +248,9 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
                             assert_eq!(checkpoint.as_ref(), Some(next), "unexpected next committee");
                             break (digest, ack);
                         },
+                        vote = next_votes.buffer(participants, &mut vote_counts, max_vote) => (next.epoch, vote),
                         vote = backup_votes.recv() => vote.expect("vote mux stopped"),
+                        cert = next_certificates.buffer(participants, &mut certificate_counts, max_certificate) => (next.epoch, cert),
                         cert = backup_certificates.recv() => cert.expect("certificate mux stopped"),
                     };
                     if other > id {
@@ -230,7 +264,7 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
                     if let Some(proof) = marshal.get_finalization(last).await {
                         break proof;
                     }
-                    marshal.hint_finalized(last, NonEmptyVec::try_from(schedule.participants().as_ref()).unwrap());
+                    marshal.hint_finalized(last, NonEmptyVec::try_from(participants.as_ref()).unwrap());
                     context.sleep(Duration::from_millis(100)).await;
                 };
                 assert_eq!(proof.round().epoch(), epoch);
@@ -241,6 +275,8 @@ impl<E: Context + Spawner + CryptoRng, H: Hasher, P: PublicKey, V: EpochConfig> 
                 engine.abort();
                 ack.acknowledge();
                 epoch = epoch.next();
+                vote_channel = (vote_sender, next_votes);
+                certificate_channel = (certificate_sender, next_certificates);
             }
         })
     }
