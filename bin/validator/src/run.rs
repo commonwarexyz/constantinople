@@ -251,14 +251,20 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             &decoded.public_key,
         );
         let p2p_config = if deployer_managed {
-            lookup::Config::recommended(
+            let mut config = lookup::Config::recommended(
                 network_upgrader(decoded.signer.clone()),
                 b"constantinople",
                 decoded.listen_bind,
                 max_peers_per_set,
                 MAXIMUM_MESSAGE_SIZE,
                 NETWORK_MAILBOX_SIZE,
-            )
+            );
+
+            // Space out initial dials. On retry, allow five seconds for the
+            // listener's per-IP quota to refill and three for network delays.
+            config.dial_frequency = NZDuration!(Duration::from_millis(100));
+            config.peer_connection_cooldown = Duration::from_secs(8);
+            config
         } else {
             lookup::Config::local(
                 network_upgrader(decoded.signer.clone()),
