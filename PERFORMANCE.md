@@ -1,6 +1,176 @@
 # Performance
 
-## Post-quantum transfers on 50 US validators
+## One million signed payments per second across 50 US validators
+
+All 50 voting validators and the relayer applied **273,935,233 payments in
+266.754 seconds**, or **1,026,922 payments per second**. The largest encoded
+block used 7,998,148 of the allowed 8,000,000 bytes. The slowest rolling
+30-second interval averaged 1,003,416 TPS. Over five seconds the low was 910,083 TPS.
+
+This workload reuses accounts. Each of 576 streams made eight trips around
+a ring of 200 wallets per batch. That gave 115,200 active bulk wallets and
+1,600 signed transfers per batch. Each transfer had its own WOTS+C signature
+and history entry. A wallet could send and receive eight times in a block
+with one final state write. More distinct senders require more state work.
+
+### How the network rate was measured
+
+On December 22, 2026, the controller selected heights 3,584 through 16,383
+before releasing the clients. The 12,800 blocks covered 50 complete epochs,
+including 425 empty blocks and all 50 changes of leader. Each validator led
+once. Every replica saw all 50 peers in every load sample.
+
+Each replica logged the block digest, parent, state root, history root,
+encoded size and transfer count after applying each finalized block.
+The logs agreed through height 16,528. We counted each transfer once.
+All three clocks started when the first replica applied height 3,583.
+Only the end time changed.
+
+| End of measurement | Payments per second |
+|---|---:|
+| Last replica applies height 16,383 | 1,026,922 |
+| Last replica applies four more blocks | 1,025,327 |
+| All replicas apply at least six more blocks and report storage progress through 16,383 | 1,025,031 |
+
+The last row uses Marshal's processed height. No payments from the extra
+blocks enter either extended measurement.
+
+The benchmark binaries logged submission identifiers and ledger entries.
+All 171,209 bulk batches in the window matched their original submissions
+and finalization replies. A separate verifier checked all 833 public receipts
+against the signed payment, finalization certificate and history proof.
+Vote counters showed activity in all 2,500 voter-epoch pairs and both
+notarization and finalization votes in 2,462. Counters reset at epoch
+boundaries, so samples can miss votes.
+
+### Keeping new leaders supplied
+
+The relayer can queue new background batches with the incoming leader
+before the current term ends. Peers buffer early votes and certificates
+for verification after the previous boundary is durable. The first block
+carried bulk payments in 45 of the 50 epochs.
+
+The proposer records history positions while selecting transfers. Followers
+can decode and plan a finalized body while applying a previous block.
+State reads and writes stay ordered. A separate worker pool lets signature
+checks run alongside execution.
+
+In a separate comparison over 12 epochs, the original validator at
+`e0de786` averaged 742,263 TPS. Its first block carried bulk payments in
+one epoch, and a skipped turn left an 8.38-second gap between block headers.
+An intermediate build averaged 1,039,969 TPS and started all 12 epochs with
+bulk payments. Both used the same machines, live signer, workload, pacing
+and local peer discovery settings. The 40.1% difference includes the skipped
+turn and applies to that pair of runs.
+
+### Starting and catching up
+
+Four 50-epoch deployments used the managed host list. Each started from a fresh
+ledger. Readiness required all 1,275 peer links, six applied heights at
+every replica and both clients. The TPS clock excludes discovery and warmup.
+
+| Dial interval / minimum retry | All replicas applying | Ready for load | Applied TPS across 50 epochs |
+|---|---:|---:|---:|
+| 1 s / 60 s | 22.7 s | 226.5 s | Incomplete |
+| 1 s / 60 s | 27.5 s | 720.2 s | 1,024,044 |
+| 100 ms / 8 s | 7.1 s | 41.3 s | Incomplete |
+| 100 ms / 8 s | 7.1 s | 33.2 s | 1,026,922 |
+
+The first two launches staggered startup and held outgoing TCP requests
+until 1.44 seconds after launch. The last two started directly. Connection
+timings cover each launch procedure as a whole. Managed validators keep the
+same authentication, address checks, handshake quotas and timeouts. An
+eight-second cooldown leaves three seconds beyond the listener's five-second
+per-IP refill interval. The dialer also adds random delay.
+
+In the first run a voter stopped at height 28,747 after peers pruned the
+history it needed. The next three runs increased the incoming shard limit
+per peer from 64 to 512 and the reconstruction record limit from 128 to 512.
+
+In the third run two voters paused at height 7,172 while finalizations
+continued. A third voter fell behind later. Only 48 replicas reached the
+storage checkpoint. Nine public requests returned HTTP 202 without a receipt.
+Their message identifiers matched the first nine payments in block 16,640.
+
+The last run shortened the wait for missing blocks and finalizations.
+It kept the voting and database sync timers unchanged. This run completed,
+but it did not reproduce the same initial delay under controlled conditions.
+The two incomplete runs contribute no throughput result.
+
+### Reproducing the network profile
+
+Use fresh storage, identities and voting seeds for each run. The network had
+25 voting `c8a.16xlarge` instances in Virginia, 25 in Oregon and a nonvoting
+`c8a.16xlarge` relayer in Virginia. Each had a 480 GiB gp3 volume provisioned
+for 14,000 IOPS and 2,000 MiB/s. The load generators were `c8a.48xlarge`
+instances in Oregon and Ohio. The machines used default bandwidth weighting.
+The benchmark covered consensus, state, transaction history, the relayer and
+public receipts. It excluded the indexer, Store and explorer.
+
+Build the release binaries for Zen 5 with thin LTO. Generate the remote
+validator bundle with these settings, then apply the YAML overrides below.
+The measured run used the deployer's `--hosts` configuration on all 51 replicas.
+
+```sh
+constantinople-deploy generate --output-dir network \
+  --validators 50 --epochs 240 --relayer --spammer \
+  --max-propose-bytes 8000000 --max-pool-bytes 536870912 \
+  --worker-threads 6 --rayon-threads 28 \
+  --state-page-cache-bytes 4294967296 --history-page-cache-bytes 2147483648 \
+  --leader-term-length 1000000 --leader-optimistic-views 12 \
+  --mempool-propose-priority --propose-skip-final-refill \
+  --spammer-accounts 200 --spammer-batch-size 1600 --spammer-accounts-jitter 0 \
+  --spammer-presigned-batches 2 --spammer-submitters 48 --spammer-rayon-threads 32 \
+  remote --regions us-east-1,us-west-2 --instance-type c8a.16xlarge \
+  --spammer-instance-type c8a.48xlarge --storage-size 480 \
+  --storage-iops 14000 --storage-throughput 2000 \
+  --monitoring-instance-type c7i.2xlarge --monitoring-storage-size 100 \
+  --dashboard ./dashboard.json --traces 0
+```
+
+- Set `ingress_rayon_threads: 28`, `ingress_permits: 5` and `shard_window: 512`
+  on each voter and the relayer. Set `worker_threads: 10` on the relayer.
+  The two pools separate execution from ingress and block signature checks.
+  With 12 optimistic views, the defaults are 64 incoming shards per peer
+  and 28 block reconstruction records in total. The setting above raises
+  both to 512. A late voter can reuse more incoming shards and completed
+  reconstructions. Budget memory for both, especially as the number of
+  peers grows.
+- On all 51 replicas set `backfill: {timeout_ms: 750, retry_delay_ms: 100}`
+  for this network. Omit the setting to keep the 2,000 ms timeout and
+  300 ms retry delay. The timeout has to cover downloading a full block,
+  including the network round trip. A premature retry can duplicate a
+  large transfer.
+- Use the deployer's BBR and fair queuing setup. On each voter only, limit
+  each outgoing flow to 430 Mbit/s. For the measured 16-queue interface with
+  an `mq` root at handle `1:` and an existing `fq` on each transmit queue,
+  run the following as root with `dev` set to that interface.
+
+  ```sh
+  for q in $(seq 1 16); do
+      tc qdisc change dev "$dev" parent "1:$(printf '%x' "$q")" fq maxrate 430mbit
+  done
+  tc qdisc show dev "$dev"
+  ```
+
+- Run six signing processes on each load host in place of the single generated
+  spammer instance. Give each process 32 disjoint CPUs, its own metrics port,
+  the relayer URL and the comma-separated primary identities from the generated
+  roster. For process numbers 0 through 5 on each host, use the following
+  command with `i`, `url` and `targets` set accordingly.
+
+  ```sh
+  taskset -c "$((32*i))-$((32*i+31))" constantinople-spammer \
+    --relayer-url "$url" --relayer-targets "$targets" --relayer-submitters 48 \
+    --accounts 200 --batch-size 1600 --accounts-jitter 0 --presigned-batches 2 \
+    --rayon-threads 32 --metrics-port "$((9120+i))"
+  ```
+
+The schedule leaves room for discovery and warmup. The epoch length stays
+at 256 heights. The 1,000,000-view term allows a stable leader within each
+epoch. Every boundary still requires a signed handoff.
+
+## Earlier single-leader measurements on 50 US validators
 
 **551,154 finalized transfers per second** with [Commonware main](https://github.com/commonwarexyz/monorepo/commit/f9157da72c2d99a185abec1502a5a51a67330f63),
 [stack 6385](https://github.com/commonwarexyz/monorepo/stack/6385) and a separate QMDB change.
