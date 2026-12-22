@@ -260,13 +260,22 @@ where
 
     // Wallet creation, signing and channel backpressure run off the async workers.
     tokio::task::spawn_blocking(move || {
-        let accounts = generate_accounts(accounts_count, &strategy);
+        let mut accounts = generate_accounts(accounts_count, &strategy);
         let mut rng = JitterRng::new(account_offset.wrapping_add(1));
         let mut cursor = 0;
 
         loop {
             let batch_size = jittered_batch_size(accounts.len(), accounts_jitter, &mut rng);
-            let batch = sign_batch(&strategy, &accounts, value, &mut cursor, batch_size);
+
+            // Any worker can start the batch. Take the wallets and cursor
+            // back together before signing the next batch on this ring.
+            let (ring, next, batch) = strategy.block_on(strategy.spawn(batch_size, move |s| {
+                let batch = sign_batch(&s, &accounts, value, &mut cursor, batch_size);
+                (accounts, cursor, batch)
+            }));
+            accounts = ring;
+            cursor = next;
+
             if sender.blocking_send(batch).is_err() {
                 return;
             }

@@ -22,7 +22,7 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_parallel::Strategy;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const SLOT_COUNT: usize = 8;
 const STRIDE: u64 = SLOT_COUNT as u64;
@@ -373,6 +373,7 @@ pub struct Wallet {
     public_key: AccountKey,
     issued: AtomicU64,
     reserved: [AtomicU64; SLOT_COUNT],
+    successors: Mutex<[(u64, Head); SLOT_COUNT]>,
 }
 
 impl Wallet {
@@ -392,6 +393,7 @@ impl Wallet {
             master: Secret::new(master),
             generation,
             seed,
+            successors: Mutex::new(core::array::from_fn(|i| (i as u64, keys.payments[i]))),
             keys,
             public_key,
             issued: AtomicU64::new(0),
@@ -519,6 +521,19 @@ impl Wallet {
         namespace: &[u8],
         hasher: &mut H,
     ) -> Option<SignedTransaction<H>> {
+        // A payment publishes the public key for the next use of its slot.
+        // Reservations can skip positions or finish out of order. Reuse only
+        // an exact match and never wait for another signer.
+        let next = self.commitment(position + STRIDE)?;
+        let previous = self.successors.try_lock().ok().map(|mut slots| {
+            let slot = &mut slots[(position % STRIDE) as usize];
+            core::mem::replace(slot, (position + STRIDE, next))
+        });
+        let current = match previous {
+            Some((cached, key)) if cached == position => key,
+            _ => self.commitment(position)?,
+        };
+
         // An initial payment can arrive first even when all eight were signed concurrently.
         let opening = (self.generation == 0 && position < STRIDE).then(|| {
             let mut keys = self.keys.payments;
@@ -529,11 +544,8 @@ impl Wallet {
             generation: self.generation,
             position,
             label: self.label(),
-            current: self.commitment(position)?,
-            update: Update::Payment {
-                next: self.commitment(position + STRIDE)?,
-                opening,
-            },
+            current,
+            update: Update::Payment { next, opening },
         };
         Some(self.seal(tx, namespace, hasher))
     }
@@ -687,6 +699,39 @@ mod tests {
             verify(&payments, false);
             payments[i] = good;
         }
+    }
+
+    #[test]
+    fn skipped_and_contended_reservations_use_their_own_keys() {
+        let wallet = Wallet::restore([61; 32], 3);
+        let pay = |position| {
+            let tx = wallet
+                .sign_reserved(position, AccountKey::from([3; 32]), NonZeroU64::MIN)
+                .unwrap();
+            assert_eq!(Some(tx.value().key.current), wallet.commitment(position));
+            assert_eq!(
+                tx.value().key.successor(),
+                wallet.commitment(position + STRIDE)
+            );
+            assert!(tx.verify_signature(TRANSACTION_NAMESPACE));
+        };
+
+        // Skip a position reserved in another tab, then advance normally.
+        pay(3);
+        pay(19);
+        pay(27);
+
+        // All eight slots can advance while the cache is busy.
+        let busy = wallet.successors.lock().unwrap();
+        std::thread::scope(|scope| {
+            for slot in 0..STRIDE {
+                scope.spawn(move || pay(4 * STRIDE + slot));
+            }
+        });
+        drop(busy);
+
+        // Slot three still has its entry for position 35.
+        pay(43);
     }
 
     #[test]
