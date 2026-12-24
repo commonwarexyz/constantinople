@@ -275,7 +275,7 @@ where
 
 fn batch_status_from_outcomes<D>(
     digests: &[D],
-    outcomes: &AHashMap<D, DigestOutcome>,
+    payments: &Payments<D>,
 ) -> Option<StoredBatchStatus<D>>
 where
     D: Copy + Eq + Hash,
@@ -285,9 +285,9 @@ where
     let mut finalized_height = 0;
 
     for digest in digests {
-        match outcomes.get(digest) {
+        match payments.get(digest)?.outcome {
             Some(DigestOutcome::Finalized { height }) => {
-                finalized_height = finalized_height.max(*height);
+                finalized_height = finalized_height.max(height);
                 included.push(*digest);
             }
             Some(DigestOutcome::Dropped) => filtered.push(*digest),
@@ -367,15 +367,25 @@ fn send_pending_waiters<D>(
     }
 }
 
-fn watch_batch<D>(batch_id: &Arc<str>, digests: &[D], watchers: &mut AHashMap<D, Vec<Arc<str>>>)
+/// A retry can be in flight while an earlier outcome still belongs to a split batch.
+#[derive(Default)]
+struct Payment {
+    in_flight: bool,
+    outcome: Option<DigestOutcome>,
+    batches: smallvec::SmallVec<[Arc<str>; 1]>,
+}
+
+type Payments<D> = AHashMap<D, Payment>;
+
+fn watch_batch<D>(batch_id: &Arc<str>, digests: &[D], payments: &mut Payments<D>)
 where
     D: Copy + Eq + Hash,
 {
     for digest in digests {
         // One submission registers all its positions before another can append.
-        let ids = watchers.entry(*digest).or_default();
-        if ids.last() != Some(batch_id) {
-            ids.push(Arc::clone(batch_id));
+        let payment = payments.entry(*digest).or_default();
+        if payment.batches.last() != Some(batch_id) {
+            payment.batches.push(Arc::clone(batch_id));
         }
     }
 }
@@ -383,8 +393,7 @@ where
 fn forget_batch<D>(
     batch_id: &str,
     batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-    watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-    outcomes: &mut AHashMap<D, DigestOutcome>,
+    payments: &mut Payments<D>,
     pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
 ) where
     D: Copy + Eq + Hash,
@@ -394,40 +403,24 @@ fn forget_batch<D>(
         return;
     };
 
-    // Scan the other watchers only once per digest, even when the submission repeats it.
-    let mut seen = AHashSet::new();
+    // Bound the cost of repeated positions in a batch shared with other submitters.
+    let mut shared = AHashSet::new();
     for digest in digests {
-        if !seen.insert(digest) {
-            continue;
-        }
-        if let Entry::Occupied(mut slot) = watchers.entry(digest) {
-            let ids = slot.get_mut();
-            ids.retain(|known| known.as_ref() != batch_id);
-            if ids.is_empty() {
-                slot.remove();
-                outcomes.remove(&digest);
+        if let Entry::Occupied(mut slot) = payments.entry(digest) {
+            let payment = slot.get_mut();
+            if payment.batches.len() > 1 && !shared.insert(digest) {
+                continue;
+            }
+            payment.batches.retain(|id| id.as_ref() != batch_id);
+            if payment.batches.is_empty() {
+                // Eviction of the last receipt does not cancel the queued payment.
+                if payment.in_flight {
+                    payment.outcome = None;
+                } else {
+                    slot.remove();
+                }
             }
         }
-    }
-}
-
-fn forget_expired_batches<D>(
-    expired: Vec<Arc<str>>,
-    batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-    watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-    outcomes: &mut AHashMap<D, DigestOutcome>,
-    pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
-) where
-    D: Copy + Eq + Hash,
-{
-    for batch_id in expired {
-        forget_batch(
-            &batch_id,
-            batch_digests,
-            watchers,
-            outcomes,
-            pending_waiters,
-        );
     }
 }
 
@@ -494,7 +487,7 @@ where
 }
 
 /// Applies one finalized block's digest set to the outstanding proposed
-/// batches, recording per-digest outcomes and pruning `known_digests`.
+/// batches, recording the outcome of each payment.
 ///
 /// Returns the batch ids whose digests gained outcomes, for terminal-status
 /// resolution by the caller.
@@ -504,22 +497,13 @@ fn resolve_proposed_batches<D>(
     finalized: &AHashSet<D>,
     height: u64,
     drop_grace_blocks: u64,
-    known_digests: &mut AHashSet<D>,
-    digest_outcomes: &mut AHashMap<D, DigestOutcome>,
-    digest_watchers: &AHashMap<D, Vec<Arc<str>>>,
+    payments: &mut Payments<D>,
 ) -> Vec<Arc<str>>
 where
     D: Copy + Eq + Hash,
 {
     let mut resolution = ReportResolution::new(height, drop_grace_blocks, proposed.len());
-    resolution.examine(
-        proposed,
-        finalized,
-        usize::MAX,
-        known_digests,
-        digest_outcomes,
-        digest_watchers,
-    );
+    resolution.examine(proposed, finalized, usize::MAX, payments);
     resolution.unsettled
 }
 
@@ -546,17 +530,15 @@ struct ReportResolution<D> {
     drop_grace_blocks: u64,
     /// Batches at the front of `proposed` this block has yet to examine.
     unexamined: usize,
-    /// `known_digests` keeps outstanding proposals disjoint. After the last
+    /// Outstanding proposals have disjoint payments. After the last
     /// match, the remaining batches only need an expiration check.
     matched: usize,
     /// Examined batches still outstanding, in proposal order.
     retained: VecDeque<ProposedBatch<D>>,
     /// Submitted batches whose digests gained outcomes.
     affected: AHashSet<Arc<str>>,
-    /// Affected batches to check for a terminal status once every proposed
-    /// batch is examined, and how many of them are checked.
+    /// Batches still to check once every proposed batch has been examined.
     unsettled: Vec<Arc<str>>,
-    settled: usize,
 }
 
 impl<D> ReportResolution<D>
@@ -574,7 +556,6 @@ where
             retained: VecDeque::new(),
             affected: AHashSet::new(),
             unsettled: Vec::new(),
-            settled: 0,
         }
     }
 
@@ -585,9 +566,7 @@ where
         proposed: &mut VecDeque<ProposedBatch<D>>,
         finalized: &AHashSet<D>,
         budget: usize,
-        known_digests: &mut AHashSet<D>,
-        digest_outcomes: &mut AHashMap<D, DigestOutcome>,
-        digest_watchers: &AHashMap<D, Vec<Arc<str>>>,
+        payments: &mut Payments<D>,
     ) -> bool {
         let mut spent = 0usize;
         while self.unexamined > 0 && spent < budget {
@@ -610,31 +589,29 @@ where
 
             let mut outstanding = Vec::new();
             for digest in &batch.digests {
-                if let Some(ids) = digest_watchers.get(digest) {
-                    for id in ids {
-                        if !self.affected.contains(id) {
-                            self.affected.insert(id.clone());
-                        }
+                let payment = payments
+                    .get_mut(digest)
+                    .expect("proposed payment is tracked");
+                for id in &payment.batches {
+                    if !self.affected.contains(id) {
+                        self.affected.insert(id.clone());
                     }
                 }
                 if finalized.contains(digest) {
                     self.matched += 1;
-                    digest_outcomes.insert(
-                        *digest,
-                        DigestOutcome::Finalized {
-                            height: self.height,
-                        },
-                    );
-                    known_digests.remove(digest);
+                    payment.outcome = Some(DigestOutcome::Finalized {
+                        height: self.height,
+                    });
                 } else if expired {
-                    // A retry can expire while a split batch still needs the
-                    // payment's earlier finalization.
-                    digest_outcomes
-                        .entry(*digest)
-                        .or_insert(DigestOutcome::Dropped);
-                    known_digests.remove(digest);
+                    // Expiring a retry cannot undo an earlier finalization.
+                    payment.outcome.get_or_insert(DigestOutcome::Dropped);
                 } else {
                     outstanding.push(*digest);
+                    continue;
+                }
+                payment.in_flight = false;
+                if payment.batches.is_empty() {
+                    payments.remove(digest);
                 }
             }
             if !outstanding.is_empty() {
@@ -659,39 +636,34 @@ where
     /// Resolves terminal statuses for affected batches until `budget` digests
     /// are spent, returning whether every affected batch is checked. Call
     /// only after [`Self::examine`] has returned `true`.
-    #[allow(clippy::too_many_arguments)]
     fn settle(
         &mut self,
         budget: usize,
         statuses: &mut AHashMap<Arc<str>, StoredBatchStatus<D>>,
-        status_order: &mut VecDeque<Arc<str>>,
         batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-        digest_watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-        digest_outcomes: &mut AHashMap<D, DigestOutcome>,
+        payments: &mut Payments<D>,
         pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
     ) -> bool {
         let mut spent = 0usize;
         while spent < budget {
-            let Some(batch_id) = self.unsettled.get(self.settled) else {
+            let Some(batch_id) = self.unsettled.pop() else {
                 return true;
             };
-            self.settled += 1;
-            spent = spent.saturating_add(
-                batch_digests
-                    .get(batch_id.as_ref())
-                    .map_or(1, |digests| digests.len().max(1)),
-            );
-            resolve_batch_if_terminal(
-                batch_id,
-                statuses,
-                status_order,
-                batch_digests,
-                digest_watchers,
-                digest_outcomes,
-                pending_waiters,
-            );
+            let digests = batch_digests
+                .get(batch_id.as_ref())
+                .expect("batch is still subscribed");
+            spent = spent.saturating_add(digests.len().max(1));
+            let Some(status) = batch_status_from_outcomes(digests, payments) else {
+                continue;
+            };
+            let stored = statuses
+                .get_mut(batch_id.as_ref())
+                .expect("active batch has a status");
+            *stored = status;
+            send_pending_waiters(pending_waiters, &batch_id, stored);
+            forget_batch(&batch_id, batch_digests, payments, pending_waiters);
         }
-        self.settled == self.unsettled.len()
+        self.unsettled.is_empty()
     }
 }
 
@@ -744,49 +716,11 @@ fn serve_queued_proposals<C, P, H>(
     }
 }
 
-fn resolve_batch_if_terminal<D>(
-    batch_id: &Arc<str>,
-    statuses: &mut AHashMap<Arc<str>, StoredBatchStatus<D>>,
-    status_order: &mut VecDeque<Arc<str>>,
-    batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-    digest_watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-    digest_outcomes: &mut AHashMap<D, DigestOutcome>,
-    pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
-) where
-    D: Copy + Eq + Hash,
-{
-    let Some(digests) = batch_digests.get(batch_id.as_ref()) else {
-        return;
-    };
-    let Some(status) = batch_status_from_outcomes(digests, digest_outcomes) else {
-        return;
-    };
-
-    let expired = remember_status(statuses, status_order, Arc::clone(batch_id), status);
-    if let Some(status) = statuses.get(batch_id.as_ref()) {
-        send_pending_waiters(pending_waiters, batch_id.as_ref(), status);
-    }
-    forget_batch(
-        batch_id.as_ref(),
-        batch_digests,
-        digest_watchers,
-        digest_outcomes,
-        pending_waiters,
-    );
-    forget_expired_batches(
-        expired,
-        batch_digests,
-        digest_watchers,
-        digest_outcomes,
-        pending_waiters,
-    );
-}
-
 /// Builds the pool entry of a submission's transactions not already known, recording their
 /// digests as known.
 fn new_entry<H>(
     transactions: Vec<VerifiedTransaction<H>>,
-    known_digests: &mut AHashSet<H::Digest>,
+    payments: &mut Payments<H::Digest>,
 ) -> PoolEntry<H>
 where
     H: Hasher,
@@ -799,9 +733,11 @@ where
     };
     for transaction in transactions {
         let digest = *transaction.message_digest();
-        if !known_digests.insert(digest) {
+        let payment = payments.entry(digest).or_default();
+        if payment.in_flight {
             continue;
         }
+        payment.in_flight = true;
         entry.total_bytes += transaction.encode_size();
         entry.digests.push(digest);
         entry
@@ -811,12 +747,14 @@ where
     entry
 }
 
-fn remove_known_digests<D>(digests: &[D], known_digests: &mut AHashSet<D>)
-where
-    D: Eq + Hash,
-{
+/// Undo only the reservations made by the refused submission.
+fn rollback<D: Eq + Hash>(digests: &[D], payments: &mut Payments<D>) {
     for digest in digests {
-        known_digests.remove(digest);
+        let payment = payments.get_mut(digest).expect("payment was reserved");
+        payment.in_flight = false;
+        if payment.batches.is_empty() {
+            payments.remove(digest);
+        }
     }
 }
 
@@ -963,11 +901,9 @@ where
         let mut statuses: AHashMap<Arc<str>, StoredBatchStatus<H::Digest>> = AHashMap::new();
         let mut status_order = VecDeque::new();
         let mut batch_digests: AHashMap<Arc<str>, Vec<H::Digest>> = AHashMap::new();
-        let mut digest_watchers: AHashMap<H::Digest, Vec<Arc<str>>> = AHashMap::new();
-        let mut digest_outcomes: AHashMap<H::Digest, DigestOutcome> = AHashMap::new();
+        let mut payments = Payments::new();
         let mut pending_waiters: AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>> =
             AHashMap::new();
-        let mut known_digests: AHashSet<H::Digest> = AHashSet::new();
 
         // With proposal priority on, everything already queued is taken first and a proposal
         // request among it is served before the rest, and block reports pause between bounded
@@ -1025,7 +961,7 @@ where
                         continue;
                     }
 
-                    let mut entry = new_entry(transactions, &mut known_digests);
+                    let mut entry = new_entry(transactions, &mut payments);
                     if !entry.transactions.is_empty()
                         && !can_admit_submission(
                             lane,
@@ -1036,7 +972,7 @@ where
                             max_propose_bytes,
                         )
                     {
-                        remove_known_digests(&entry.digests, &mut known_digests);
+                        rollback(&entry.digests, &mut payments);
 
                         // A background batch that would fit the empty pool is refused only for
                         // lack of room right now. Its waiter is closed without an answer, which
@@ -1066,15 +1002,16 @@ where
                         Arc::clone(&batch_id),
                         StoredBatchStatus::Accepted,
                     );
-                    watch_batch(&batch_id, &digests, &mut digest_watchers);
+                    watch_batch(&batch_id, &digests, &mut payments);
                     batch_digests.insert(Arc::clone(&batch_id), digests);
-                    forget_expired_batches(
-                        expired,
-                        &mut batch_digests,
-                        &mut digest_watchers,
-                        &mut digest_outcomes,
-                        &mut pending_waiters,
-                    );
+                    for expired_id in expired {
+                        forget_batch(
+                            &expired_id,
+                            &mut batch_digests,
+                            &mut payments,
+                            &mut pending_waiters,
+                        );
+                    }
                     if let Some(result) = result {
                         pending_waiters
                             .entry(Arc::clone(&batch_id))
@@ -1178,9 +1115,7 @@ where
                         &mut proposed,
                         &finalized,
                         report_slice,
-                        &mut known_digests,
-                        &mut digest_outcomes,
-                        &digest_watchers,
+                        &mut payments,
                     ) {
                         serve_queued_proposals(
                             &mut backlog,
@@ -1194,10 +1129,8 @@ where
                     while !resolution.settle(
                         report_slice,
                         &mut statuses,
-                        &mut status_order,
                         &mut batch_digests,
-                        &mut digest_watchers,
-                        &mut digest_outcomes,
+                        &mut payments,
                         &mut pending_waiters,
                     ) {
                         serve_queued_proposals(
@@ -1222,11 +1155,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, PoolEntry,
-        PoolLane, ProposedBatch, ReportResolution, StoredBatchStatus, SubmissionLane, TxStatus,
-        batch_status_from_outcomes, can_admit_submission, forget_batch, ingest_status_from_batch,
-        new_entry, pop_lane_proposal, pop_proposal, remember_status, resolve_proposed_batches,
-        serve_queued_proposals, status_for_finalized_block, watch_batch,
+        Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, Payment,
+        Payments, PoolEntry, PoolLane, ProposedBatch, ReportResolution, StoredBatchStatus,
+        SubmissionLane, TxStatus, batch_status_from_outcomes, can_admit_submission, forget_batch,
+        ingest_status_from_batch, new_entry, pop_lane_proposal, pop_proposal, remember_status,
+        resolve_proposed_batches, rollback, serve_queued_proposals, status_for_finalized_block,
+        watch_batch,
     };
     use ahash::{AHashMap, AHashSet};
     use commonware_codec::{Encode as _, EncodeSize as _};
@@ -1340,7 +1274,7 @@ mod tests {
         .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
         .unwrap();
         let duplicate = transaction.clone();
-        let mut known: AHashSet<_> = AHashSet::new();
+        let mut known = Payments::new();
 
         let entry = new_entry(vec![transaction, duplicate], &mut known);
 
@@ -1349,45 +1283,101 @@ mod tests {
         assert_eq!(known.len(), 1);
     }
 
+    fn submitted<D: Copy + Eq + std::hash::Hash>(digests: &[D]) -> Payments<D> {
+        let mut payments = digests
+            .iter()
+            .map(|d| {
+                (
+                    *d,
+                    Payment {
+                        in_flight: true,
+                        ..Payment::default()
+                    },
+                )
+            })
+            .collect();
+        watch_batch(&Arc::from("original"), digests, &mut payments);
+        payments
+    }
+
     #[test]
     fn repeated_digests_keep_one_watcher_per_submission() {
-        let first: Arc<str> = "first".into();
+        let first: Arc<str> = "original".into();
         let second: Arc<str> = "second".into();
         let mut batches = AHashMap::new();
-        let mut watchers = AHashMap::new();
 
         // Repeated positions belong to the same submission, even across other digests.
-        watch_batch(&first, &[1, 2, 1], &mut watchers);
-        watch_batch(&second, &[1, 1], &mut watchers);
-        assert_eq!(watchers[&1], [first.clone(), second.clone()]);
+        let mut payments = submitted(&[1, 2, 1]);
+        watch_batch(&second, &[1, 1], &mut payments);
+        assert_eq!(
+            payments[&1].batches.as_slice(),
+            &[first.clone(), second.clone()]
+        );
         batches.insert(first.clone(), vec![1, 2, 1]);
         batches.insert(second.clone(), vec![1, 1]);
 
         // A shared outcome survives until the last interested batch leaves.
-        let mut outcomes = AHashMap::new();
-        outcomes.insert(1, DigestOutcome::Dropped);
-        outcomes.insert(2, DigestOutcome::Dropped);
+        for p in payments.values_mut() {
+            p.in_flight = false;
+            p.outcome = Some(DigestOutcome::Dropped);
+        }
         let mut waiters = AHashMap::new();
-        forget_batch(
-            &first,
-            &mut batches,
-            &mut watchers,
-            &mut outcomes,
-            &mut waiters,
+        forget_batch(&first, &mut batches, &mut payments, &mut waiters);
+        assert_eq!(payments[&1].batches.as_slice(), &[second.clone()]);
+        assert_eq!(payments[&1].outcome, Some(DigestOutcome::Dropped));
+        assert!(!payments.contains_key(&2));
+        forget_batch(&second, &mut batches, &mut payments, &mut waiters);
+        assert!(payments.is_empty());
+    }
+
+    #[test]
+    fn evicting_a_receipt_keeps_the_proposal_until_it_resolves() {
+        let mut payments = submitted(&[1]);
+        let mut batches = [(Arc::from("original"), vec![1])].into_iter().collect();
+        let mut waiters = AHashMap::new();
+
+        // The receipt cache can evict a batch while its proposal is still pending.
+        forget_batch("original", &mut batches, &mut payments, &mut waiters);
+        assert!(payments[&1].in_flight);
+        assert!(payments[&1].batches.is_empty());
+
+        // The block releases the in-flight entry even without any remaining clients.
+        let mut proposed = VecDeque::from([ProposedBatch {
+            height: 2,
+            digests: vec![1],
+        }]);
+        resolve_proposed_batches(
+            &mut proposed,
+            &[1].into_iter().collect(),
+            2,
+            3,
+            &mut payments,
         );
-        assert_eq!(watchers[&1], [second.clone()]);
-        assert!(outcomes.contains_key(&1));
-        assert!(!watchers.contains_key(&2));
-        assert!(!outcomes.contains_key(&2));
-        forget_batch(
-            &second,
-            &mut batches,
-            &mut watchers,
-            &mut outcomes,
-            &mut waiters,
+        assert!(payments.is_empty());
+    }
+
+    #[test]
+    fn refused_retry_preserves_the_original_batch() {
+        let mut state = submitted(&[1, 2]);
+        let completed = DigestOutcome::Finalized { height: 5 };
+        state.get_mut(&1).unwrap().outcome = Some(completed);
+
+        // The retry reserved the first payment and a fresh third payment.
+        state.insert(
+            3,
+            Payment {
+                in_flight: true,
+                ..Payment::default()
+            },
         );
-        assert!(watchers.is_empty());
-        assert!(outcomes.is_empty());
+        rollback(&[1, 3], &mut state);
+
+        // A refusal releases both reservations and leaves the older receipt intact.
+        assert!(!state[&1].in_flight);
+        assert_eq!(state[&1].outcome, Some(completed));
+        assert_eq!(state[&1].batches.len(), 1);
+        assert!(state[&2].in_flight);
+        assert!(!state.contains_key(&3));
     }
 
     #[test]
@@ -1396,9 +1386,8 @@ mod tests {
         let first = blake3::Digest::random(&mut rng);
         let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
-        let outcomes = [(first, DigestOutcome::Finalized { height: 7 })]
-            .into_iter()
-            .collect::<AHashMap<_, _>>();
+        let mut outcomes = submitted(&digests);
+        outcomes.get_mut(&first).unwrap().outcome = Some(DigestOutcome::Finalized { height: 7 });
 
         let status = batch_status_from_outcomes(&digests, &outcomes);
 
@@ -1411,12 +1400,9 @@ mod tests {
         let first = blake3::Digest::random(&mut rng);
         let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
-        let outcomes = [
-            (first, DigestOutcome::Finalized { height: 7 }),
-            (second, DigestOutcome::Dropped),
-        ]
-        .into_iter()
-        .collect::<AHashMap<_, _>>();
+        let mut outcomes = submitted(&digests);
+        outcomes.get_mut(&first).unwrap().outcome = Some(DigestOutcome::Finalized { height: 7 });
+        outcomes.get_mut(&second).unwrap().outcome = Some(DigestOutcome::Dropped);
 
         let status = batch_status_from_outcomes(&digests, &outcomes);
 
@@ -1442,44 +1428,26 @@ mod tests {
             height: 2,
             digests: vec![filtered, reused],
         }]);
-        let mut known: AHashSet<_> = [filtered, reused].into_iter().collect();
-        let mut outcomes = AHashMap::new();
-        let watchers = AHashMap::new();
+        let mut known = submitted(&[filtered, reused]);
 
         // The parent block (containing the filtered digest) finalizes first.
         let parent_body: AHashSet<_> = [filtered].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &parent_body,
-            2,
-            10,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &parent_body, 2, 10, &mut known);
         assert_eq!(proposed.len(), 1, "remainder must stay outstanding");
         assert_eq!(proposed[0].digests, vec![reused]);
         assert_eq!(
-            batch_status_from_outcomes(&[filtered, reused], &outcomes),
+            batch_status_from_outcomes(&[filtered, reused], &known),
             None,
             "batch must not resolve until the remainder settles"
         );
 
         // The reuse block (containing the remainder) finalizes next.
         let reuse_body: AHashSet<_> = [reused].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &reuse_body,
-            3,
-            10,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &reuse_body, 3, 10, &mut known);
         assert!(proposed.is_empty());
-        assert!(known.is_empty());
+        assert!(known.values().all(|payment| !payment.in_flight));
         assert_eq!(
-            batch_status_from_outcomes(&[filtered, reused], &outcomes),
+            batch_status_from_outcomes(&[filtered, reused], &known),
             Some(StoredBatchStatus::Finalized { height: 3 }),
             "both digests finalized, split across blocks"
         );
@@ -1495,36 +1463,18 @@ mod tests {
             height: 2,
             digests: vec![included, dead],
         }]);
-        let mut known: AHashSet<_> = [included, dead].into_iter().collect();
-        let mut outcomes = AHashMap::new();
-        let watchers = AHashMap::new();
+        let mut known = submitted(&[included, dead]);
 
         let first_body: AHashSet<_> = [included].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &first_body,
-            2,
-            3,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &first_body, 2, 3, &mut known);
         assert_eq!(proposed.len(), 1);
 
         // Nothing includes the remainder; grace (height 2 + 3) expires it.
         let empty_body = AHashSet::new();
-        resolve_proposed_batches(
-            &mut proposed,
-            &empty_body,
-            5,
-            3,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &empty_body, 5, 3, &mut known);
         assert!(proposed.is_empty());
         assert_eq!(
-            batch_status_from_outcomes(&[included, dead], &outcomes),
+            batch_status_from_outcomes(&[included, dead], &known),
             Some(StoredBatchStatus::PartiallyFinalized {
                 height: 2,
                 included: vec![included],
@@ -1547,21 +1497,12 @@ mod tests {
             height: 2,
             digests: vec![a, b],
         }]);
-        let mut known: AHashSet<_> = [a, b].into_iter().collect();
-        let mut outcomes = AHashMap::new();
+        let mut known = submitted(&[a, b]);
         let body: AHashSet<_> = [a, b].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &body,
-            2,
-            10,
-            &mut known,
-            &mut outcomes,
-            &AHashMap::new(),
-        );
+        resolve_proposed_batches(&mut proposed, &body, 2, 10, &mut known);
         assert!(proposed.is_empty());
         assert_eq!(
-            batch_status_from_outcomes(&[a, b], &outcomes),
+            batch_status_from_outcomes(&[a, b], &known),
             Some(StoredBatchStatus::Finalized { height: 2 }),
         );
 
@@ -1571,30 +1512,13 @@ mod tests {
             height: 2,
             digests: vec![c],
         }]);
-        let mut known: AHashSet<_> = [c].into_iter().collect();
-        let mut outcomes = AHashMap::new();
-        resolve_proposed_batches(
-            &mut proposed,
-            &AHashSet::new(),
-            3,
-            3,
-            &mut known,
-            &mut outcomes,
-            &AHashMap::new(),
-        );
+        let mut known = submitted(&[c]);
+        resolve_proposed_batches(&mut proposed, &AHashSet::new(), 3, 3, &mut known);
         assert_eq!(proposed.len(), 1, "still within grace");
-        resolve_proposed_batches(
-            &mut proposed,
-            &AHashSet::new(),
-            5,
-            3,
-            &mut known,
-            &mut outcomes,
-            &AHashMap::new(),
-        );
+        resolve_proposed_batches(&mut proposed, &AHashSet::new(), 5, 3, &mut known);
         assert!(proposed.is_empty());
         assert_eq!(
-            batch_status_from_outcomes(&[c], &outcomes),
+            batch_status_from_outcomes(&[c], &known),
             Some(StoredBatchStatus::Dropped),
         );
     }
@@ -1644,7 +1568,7 @@ mod tests {
     #[test]
     fn proposal_splits_a_batch_without_settling_the_tail() {
         // A refill has room for the first two payments, one byte short of the third.
-        let mut known = AHashSet::new();
+        let mut known = Payments::new();
         let mut entry = new_entry(signed_transactions(1, 3), &mut known);
         LazySignedTransaction::pack(&mut entry.transactions);
         let original = entry.transactions[0].encoded_signed_transaction();
@@ -1668,7 +1592,7 @@ mod tests {
         );
 
         // The prefix can finalize before the rest has even been proposed.
-        let mut outcomes = AHashMap::new();
+        watch_batch(&Arc::from("original"), &digests, &mut known);
         let mut report = |proposed: &mut VecDeque<_>, height, body: &[LazySignedTransaction<_>]| {
             resolve_proposed_batches(
                 proposed,
@@ -1676,10 +1600,8 @@ mod tests {
                 height,
                 3,
                 &mut known,
-                &mut outcomes,
-                &AHashMap::new(),
             );
-            batch_status_from_outcomes(&digests, &outcomes)
+            batch_status_from_outcomes(&digests, &known)
         };
         assert_eq!(report(&mut proposed, 5, &head), None);
         assert!(proposed.is_empty());
@@ -1694,7 +1616,7 @@ mod tests {
             Some(StoredBatchStatus::Finalized { height: 6 })
         );
         assert!(proposed.is_empty());
-        assert!(known.is_empty());
+        assert!(known.values().all(|payment| !payment.in_flight));
         assert!(pool.entries.is_empty());
         assert_eq!(pool.bytes, 0);
     }
@@ -1705,7 +1627,7 @@ mod tests {
         let payments = signed_transactions(1, 2);
         let digests = digests_of(&payments);
         let budget = total_bytes_for(&payments);
-        let mut known = AHashSet::new();
+        let mut known = Payments::new();
         let mut background = PoolLane {
             entries: VecDeque::from([new_entry(payments.clone(), &mut known)]),
             bytes: budget,
@@ -1713,23 +1635,19 @@ mod tests {
         let mut proposed = VecDeque::new();
         let (prefix, _) = pop_lane_proposal(&mut background, &mut proposed, 5, 1, budget);
         assert_eq!(prefix.len(), 1);
-        let mut outcomes = AHashMap::new();
-        let mut watchers = AHashMap::new();
-        watch_batch(&Arc::from("original"), &digests, &mut watchers);
+        watch_batch(&Arc::from("original"), &digests, &mut known);
         resolve_proposed_batches(
             &mut proposed,
             &[digests[0]].into_iter().collect(),
             5,
             3,
             &mut known,
-            &mut outcomes,
-            &watchers,
         );
-        assert_eq!(batch_status_from_outcomes(&digests, &outcomes), None);
+        assert_eq!(batch_status_from_outcomes(&digests, &known), None);
 
         // Another submission repeats the finalized payment. Its proposal also takes the tail.
         let retry = new_entry(payments[..1].to_vec(), &mut known);
-        watch_batch(&Arc::from("retry"), &retry.digests, &mut watchers);
+        watch_batch(&Arc::from("retry"), &retry.digests, &mut known);
         let mut foreground = PoolLane {
             bytes: retry.total_bytes,
             entries: VecDeque::from([retry]),
@@ -1745,17 +1663,9 @@ mod tests {
         assert_eq!(body.iter().map(digest_of).collect::<Vec<_>>(), digests);
 
         // That proposal loses. Only the second payment can expire at height nine.
-        resolve_proposed_batches(
-            &mut proposed,
-            &AHashSet::new(),
-            9,
-            3,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &AHashSet::new(), 9, 3, &mut known);
         assert_eq!(
-            batch_status_from_outcomes(&digests, &outcomes),
+            batch_status_from_outcomes(&digests, &known),
             Some(StoredBatchStatus::PartiallyFinalized {
                 height: 5,
                 included: vec![digests[0]],
@@ -2188,12 +2098,10 @@ mod tests {
         background: PoolLane<Blake3>,
         proposed: VecDeque<ProposedBatch<TestDigest>>,
         finalized: AHashSet<TestDigest>,
-        known: AHashSet<TestDigest>,
-        outcomes: AHashMap<TestDigest, DigestOutcome>,
+        payments: Payments<TestDigest>,
         statuses: AHashMap<Arc<str>, StoredBatchStatus<TestDigest>>,
         status_order: VecDeque<Arc<str>>,
         batch_digests: AHashMap<Arc<str>, Vec<TestDigest>>,
-        watchers: AHashMap<TestDigest, Vec<Arc<str>>>,
         waiters: AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
         receivers: Vec<(Arc<str>, oneshot::Receiver<TxStatus>)>,
     }
@@ -2249,12 +2157,10 @@ mod tests {
             background: PoolLane::new(),
             proposed,
             finalized,
-            known: AHashSet::new(),
-            outcomes: AHashMap::new(),
+            payments: Payments::new(),
             statuses: AHashMap::new(),
             status_order: VecDeque::new(),
             batch_digests: AHashMap::new(),
-            watchers: AHashMap::new(),
             waiters: AHashMap::new(),
             receivers: Vec::new(),
         };
@@ -2267,8 +2173,10 @@ mod tests {
                 Arc::clone(&batch_id),
                 StoredBatchStatus::Accepted,
             );
-            watch_batch(&batch_id, &digests, &mut fixture.watchers);
-            fixture.known.extend(digests.iter().copied());
+            for d in &digests {
+                fixture.payments.entry(*d).or_default().in_flight = true;
+            }
+            watch_batch(&batch_id, &digests, &mut fixture.payments);
             fixture.batch_digests.insert(Arc::clone(&batch_id), digests);
             let (waiter, receiver) = oneshot::channel();
             fixture
@@ -2325,9 +2233,19 @@ mod tests {
                 .map(|entry| entry.digests.clone())
                 .collect(),
             pool_bytes: fixture.foreground.bytes,
-            known: sorted(fixture.known.iter().copied().collect()),
+            known: sorted(
+                fixture
+                    .payments
+                    .iter()
+                    .filter_map(|(d, p)| p.in_flight.then_some(*d))
+                    .collect(),
+            ),
             outcomes: {
-                let mut outcomes: Vec<_> = fixture.outcomes.iter().map(|(d, o)| (*d, *o)).collect();
+                let mut outcomes: Vec<_> = fixture
+                    .payments
+                    .iter()
+                    .filter_map(|(d, p)| p.outcome.map(|o| (*d, o)))
+                    .collect();
                 outcomes.sort_by_key(|(digest, _)| *digest);
                 outcomes
             },
@@ -2356,9 +2274,11 @@ mod tests {
             ),
             watchers: sorted(
                 fixture
-                    .watchers
+                    .payments
                     .iter()
-                    .map(|(digest, ids)| (*digest, ids.iter().map(|id| id.to_string()).collect()))
+                    .map(|(digest, p)| {
+                        (*digest, p.batches.iter().map(|id| id.to_string()).collect())
+                    })
                     .collect(),
             ),
             waiting: sorted(fixture.waiters.keys().map(|id| id.to_string()).collect()),
@@ -2382,21 +2302,82 @@ mod tests {
             &mut fixture.proposed,
             &fixture.finalized,
             budget,
-            &mut fixture.known,
-            &mut fixture.outcomes,
-            &fixture.watchers,
+            &mut fixture.payments,
         ) {
             return false;
         }
         resolution.settle(
             budget,
             &mut fixture.statuses,
-            &mut fixture.status_order,
             &mut fixture.batch_digests,
-            &mut fixture.watchers,
-            &mut fixture.outcomes,
+            &mut fixture.payments,
             &mut fixture.waiters,
         )
+    }
+
+    #[test]
+    fn two_submissions_wait_on_the_same_payment() {
+        for lands in [true, false] {
+            let mut f = report_fixture();
+
+            // Another client repeats a payment from each of the first two submissions.
+            let a = f.proposed[0].digests[0];
+            let d = f.proposed[1].digests[1];
+            let id: Arc<str> = "overlap".into();
+            let digests = vec![a, d, a];
+            let (reply, mut pending) = oneshot::channel();
+            remember_status(
+                &mut f.statuses,
+                &mut f.status_order,
+                id.clone(),
+                StoredBatchStatus::Accepted,
+            );
+            watch_batch(&id, &digests, &mut f.payments);
+            f.batch_digests.insert(id.clone(), digests);
+            f.waiters.insert(id.clone(), vec![reply]);
+
+            // Height four includes a. Its first submitter gets a reply while this one waits.
+            let mut report = ReportResolution::new(REPORT_HEIGHT, REPORT_GRACE, f.proposed.len());
+            assert!(report_slice(&mut f, &mut report, usize::MAX));
+            assert_eq!(
+                f.statuses["finalized"],
+                StoredBatchStatus::Finalized { height: 4 }
+            );
+            assert_eq!(f.statuses[&id], StoredBatchStatus::Accepted);
+            assert_eq!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+            // Height five either includes d or expires it. Count both positions of a.
+            f.finalized.clear();
+            if lands {
+                f.finalized.insert(d);
+            }
+            let mut report =
+                ReportResolution::new(REPORT_HEIGHT + 1, REPORT_GRACE, f.proposed.len());
+            assert!(report_slice(&mut f, &mut report, usize::MAX));
+            if lands {
+                assert_eq!(pending.try_recv(), Ok(TxStatus::Finalized { height: 5 }));
+                assert_eq!(f.statuses[&id], StoredBatchStatus::Finalized { height: 5 });
+            } else {
+                assert_eq!(
+                    pending.try_recv(),
+                    Ok(TxStatus::PartiallyFinalized {
+                        height: 4,
+                        included: 2,
+                        filtered: 1
+                    })
+                );
+                assert_eq!(
+                    f.statuses[&id],
+                    StoredBatchStatus::PartiallyFinalized {
+                        height: 4,
+                        included: vec![a, a],
+                        filtered: vec![d]
+                    }
+                );
+            }
+            assert!(!f.batch_digests.contains_key(&id));
+            assert!(!f.waiters.contains_key(&id));
+        }
     }
 
     fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<Blake3>> {

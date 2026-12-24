@@ -2298,6 +2298,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "smallvec",
  "tokio",
  "tower",
  "tower-http 0.6.11",
