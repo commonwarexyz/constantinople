@@ -434,9 +434,8 @@ where
             break;
         }
 
-        // The mempool serves whole batches while they fit the headroom it is told about, so a
-        // non-empty round that kept every candidate left less headroom than its next batch and
-        // another request would come back empty unless the pool was dry and refilled meanwhile.
+        // Each lane stops at its first payment that does not fit. If nothing was dropped,
+        // another request can only help if new payments arrived in a lane that ran dry.
         if skip_final_refill && dropped_bytes == 0 {
             break;
         }

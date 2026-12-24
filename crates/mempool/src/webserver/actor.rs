@@ -53,15 +53,15 @@ pub type AccountReaderCell = Arc<OnceLock<Arc<dyn AccountReader>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TxStatus {
-    /// The batch's block was finalized.
+    /// Every payment finalized. The height is the last one that included a payment.
     Finalized { height: u64 },
-    /// The batch's block was finalized, but some transactions were filtered.
+    /// Some payments finalized. The height is the last one that included a payment.
     PartiallyFinalized {
         height: u64,
         included: u64,
         filtered: u64,
     },
-    /// The batch was proposed but its block was not finalized.
+    /// No payment in the batch was recorded as finalized.
     Dropped,
 }
 
@@ -76,15 +76,15 @@ pub enum TxStatus {
 pub enum BatchStatus {
     /// The batch is accepted by this validator but has not resolved yet.
     Accepted,
-    /// The batch's block was finalized.
+    /// Every payment finalized. The height is the last one that included a payment.
     Finalized { height: u64 },
-    /// The batch's block was finalized, but some transactions were filtered.
+    /// Some payments finalized. The height is the last one that included a payment.
     PartiallyFinalized {
         height: u64,
         included: Vec<String>,
         filtered: Vec<String>,
     },
-    /// The batch was proposed but its block was not finalized.
+    /// No payment in the batch was recorded as finalized.
     Dropped,
 }
 
@@ -145,8 +145,8 @@ pub struct Config<St: Strategy> {
     pub max_propose_bytes: usize,
     /// Transaction signing namespace used for signature verification.
     pub namespace: &'static [u8],
-    /// Number of finalized blocks to wait before marking a proposed
-    /// batch as [`TxStatus::Dropped`].
+    /// Number of finalized blocks to wait before dropping an outstanding payment,
+    /// counted from the height where it was proposed.
     pub drop_grace_blocks: u64,
     /// Parallel execution strategy for ingress batch verification (decoding,
     /// seal hashing, batch signature verification), finalized-block digest
@@ -157,14 +157,44 @@ pub struct Config<St: Strategy> {
 
 /// A batch of transactions waiting in the pool.
 ///
-/// Each transaction is held behind a shared handle, the element type of a block body, so serving
-/// a proposal moves handles rather than transactions. The handles of an admitted batch share one
-/// buffer of `total_bytes` that holds the batch's encoding and nothing else.
+/// Each handle can move directly into a block body. The handles in this entry
+/// share a buffer holding exactly their encoded payments.
 struct PoolEntry<H: Hasher> {
     transactions: Vec<LazySignedTransaction<H>>,
     /// The message digest of each transaction, in order.
     digests: Vec<H::Digest>,
     total_bytes: usize,
+}
+
+impl<H: Hasher> PoolEntry<H> {
+    /// Take the longest prefix that fits when the whole entry exceeds the budget.
+    fn take_prefix(&mut self, budget: usize) -> Option<Self> {
+        // Stop at the first payment that would break FIFO order if skipped.
+        let mut total_bytes = 0;
+        let mut count = 0;
+        for transaction in &self.transactions {
+            let size = transaction.encode_size();
+            if size > budget - total_bytes {
+                break;
+            }
+            total_bytes += size;
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+
+        // Each side can outlive the other. Give each its own encoding buffer.
+        let mut transactions: Vec<_> = self.transactions.drain(..count).collect();
+        LazySignedTransaction::pack(&mut transactions);
+        LazySignedTransaction::pack(&mut self.transactions);
+        self.total_bytes -= total_bytes;
+        Some(Self {
+            transactions,
+            digests: self.digests.drain(..count).collect(),
+            total_bytes,
+        })
+    }
 }
 
 struct PoolLane<H: Hasher> {
@@ -181,7 +211,7 @@ impl<H: Hasher> PoolLane<H> {
     }
 }
 
-/// A batch proposed at a given height.
+/// Payments selected together at one proposal height.
 struct ProposedBatch<D> {
     height: u64,
     digests: Vec<D>,
@@ -419,11 +449,15 @@ where
     let mut batch_txs = Vec::new();
     let mut batch_bytes = 0;
 
-    while let Some(entry) = pool.entries.front() {
-        if entry.total_bytes > budget - batch_bytes {
+    while let Some(front) = pool.entries.front_mut() {
+        let remaining = budget - batch_bytes;
+        let entry = if front.total_bytes <= remaining {
+            pool.entries.pop_front().expect("front was Some")
+        } else if let Some(prefix) = front.take_prefix(remaining) {
+            prefix
+        } else {
             break;
-        }
-        let entry = pool.entries.pop_front().expect("front was Some");
+        };
         pool.bytes -= entry.total_bytes;
         batch_bytes += entry.total_bytes;
         proposed.push_back(ProposedBatch {
@@ -593,7 +627,11 @@ where
                     );
                     known_digests.remove(digest);
                 } else if expired {
-                    digest_outcomes.insert(*digest, DigestOutcome::Dropped);
+                    // A retry can expire while a split batch still needs the
+                    // payment's earlier finalization.
+                    digest_outcomes
+                        .entry(*digest)
+                        .or_insert(DigestOutcome::Dropped);
                     known_digests.remove(digest);
                 } else {
                     outstanding.push(*digest);
@@ -1604,6 +1642,129 @@ mod tests {
     }
 
     #[test]
+    fn proposal_splits_a_batch_without_settling_the_tail() {
+        // A refill has room for the first two payments, one byte short of the third.
+        let mut known = AHashSet::new();
+        let mut entry = new_entry(signed_transactions(1, 3), &mut known);
+        LazySignedTransaction::pack(&mut entry.transactions);
+        let original = entry.transactions[0].encoded_signed_transaction();
+        let digests = entry.digests.clone();
+        let budget = entry.total_bytes;
+        let tail = entry.transactions[2].encode_size();
+        let mut pool = PoolLane {
+            entries: VecDeque::from([entry]),
+            bytes: budget,
+        };
+        let mut proposed = VecDeque::new();
+        let (head, used) = pop_lane_proposal(&mut pool, &mut proposed, 5, 1, budget);
+        assert_eq!(head.iter().map(digest_of).collect::<Vec<_>>(), digests[..2]);
+        assert_eq!(used, budget - tail);
+        assert_eq!(pool.bytes, tail);
+        assert_eq!(pool.entries[0].digests, digests[2..]);
+        assert_eq!(proposed[0].digests, digests[..2]);
+        assert!(
+            original.is_unique(),
+            "neither half should retain the whole buffer"
+        );
+
+        // The prefix can finalize before the rest has even been proposed.
+        let mut outcomes = AHashMap::new();
+        let mut report = |proposed: &mut VecDeque<_>, height, body: &[LazySignedTransaction<_>]| {
+            resolve_proposed_batches(
+                proposed,
+                &body.iter().map(digest_of).collect(),
+                height,
+                3,
+                &mut known,
+                &mut outcomes,
+                &AHashMap::new(),
+            );
+            batch_status_from_outcomes(&digests, &outcomes)
+        };
+        assert_eq!(report(&mut proposed, 5, &head), None);
+        assert!(proposed.is_empty());
+
+        // The suffix has its own proposal height and completes the original submission.
+        let (rest, used) = pop_lane_proposal(&mut pool, &mut proposed, 6, budget - tail, budget);
+        assert_eq!(used, tail);
+        assert_eq!(rest.iter().map(digest_of).collect::<Vec<_>>(), digests[2..]);
+        assert_eq!(proposed[0].height, 6);
+        assert_eq!(
+            report(&mut proposed, 6, &rest),
+            Some(StoredBatchStatus::Finalized { height: 6 })
+        );
+        assert!(proposed.is_empty());
+        assert!(known.is_empty());
+        assert!(pool.entries.is_empty());
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn expiring_a_retry_cannot_undo_a_finalized_prefix() {
+        // The first payment fits now. Its outcome stays live until the second settles.
+        let payments = signed_transactions(1, 2);
+        let digests = digests_of(&payments);
+        let budget = total_bytes_for(&payments);
+        let mut known = AHashSet::new();
+        let mut background = PoolLane {
+            entries: VecDeque::from([new_entry(payments.clone(), &mut known)]),
+            bytes: budget,
+        };
+        let mut proposed = VecDeque::new();
+        let (prefix, _) = pop_lane_proposal(&mut background, &mut proposed, 5, 1, budget);
+        assert_eq!(prefix.len(), 1);
+        let mut outcomes = AHashMap::new();
+        let mut watchers = AHashMap::new();
+        watch_batch(&Arc::from("original"), &digests, &mut watchers);
+        resolve_proposed_batches(
+            &mut proposed,
+            &[digests[0]].into_iter().collect(),
+            5,
+            3,
+            &mut known,
+            &mut outcomes,
+            &watchers,
+        );
+        assert_eq!(batch_status_from_outcomes(&digests, &outcomes), None);
+
+        // Another submission repeats the finalized payment. Its proposal also takes the tail.
+        let retry = new_entry(payments[..1].to_vec(), &mut known);
+        watch_batch(&Arc::from("retry"), &retry.digests, &mut watchers);
+        let mut foreground = PoolLane {
+            bytes: retry.total_bytes,
+            entries: VecDeque::from([retry]),
+        };
+        let body = pop_proposal(
+            &mut foreground,
+            &mut background,
+            &mut proposed,
+            6,
+            0,
+            budget,
+        );
+        assert_eq!(body.iter().map(digest_of).collect::<Vec<_>>(), digests);
+
+        // That proposal loses. Only the second payment can expire at height nine.
+        resolve_proposed_batches(
+            &mut proposed,
+            &AHashSet::new(),
+            9,
+            3,
+            &mut known,
+            &mut outcomes,
+            &watchers,
+        );
+        assert_eq!(
+            batch_status_from_outcomes(&digests, &outcomes),
+            Some(StoredBatchStatus::PartiallyFinalized {
+                height: 5,
+                included: vec![digests[0]],
+                filtered: vec![digests[1]],
+            })
+        );
+    }
+
+    #[test]
     fn pop_proposal_respects_remaining_headroom() {
         let mut pool = PoolLane {
             entries: VecDeque::from([pool_entry(1, 2, 600), pool_entry(2, 1, 300)]),
@@ -1611,8 +1772,9 @@ mod tests {
         };
         let mut proposed = VecDeque::new();
 
-        // Insufficient headroom preserves the FIFO entry for a later proposal.
-        let (txs, selected_bytes) = pop_lane_proposal(&mut pool, &mut proposed, 5, 500, 1_000);
+        // Even if a later entry fits, a short budget cannot skip the first payment.
+        let first = pool.entries[0].transactions[0].encode_size();
+        let (txs, selected_bytes) = pop_lane_proposal(&mut pool, &mut proposed, 5, 1, first);
         assert!(txs.is_empty());
         assert_eq!(selected_bytes, 0);
         assert_eq!(pool.entries.len(), 2);
@@ -1655,8 +1817,9 @@ mod tests {
             };
             let mut proposed = VecDeque::new();
 
+            let first = pool.entries[0].transactions[0].encode_size();
             let (txs, selected_bytes) =
-                pop_lane_proposal(&mut pool, &mut proposed, 5, filled, filled + 599);
+                pop_lane_proposal(&mut pool, &mut proposed, 5, filled, filled + first - 1);
             assert!(txs.is_empty());
             assert_eq!(selected_bytes, 0);
             assert_eq!(pool.bytes, 900);

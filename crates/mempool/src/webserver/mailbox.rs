@@ -108,8 +108,8 @@ where
 
     /// Non-blocking batch submission for HTTP handlers.
     ///
-    /// On success, returns a receiver that resolves with the batch outcome
-    /// once its block is fully finalized, partially finalized, or dropped.
+    /// On success, the receiver resolves once every payment has an outcome,
+    /// even if the batch spans multiple blocks.
     /// Returns `None` if the channel is full.
     pub fn try_submit(
         &self,

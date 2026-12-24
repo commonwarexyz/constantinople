@@ -8,7 +8,10 @@ That reservation lets interactive submissions enter under sustained background
 load. Queued foreground transactions consume the reservation. The pool limit
 must exceed the proposal limit so background submissions have capacity.
 Proposals take foreground transactions first, then fill remaining space
-from the background queue. Each queue preserves arrival order.
+from the background queue. Each queue preserves arrival order. If only part
+of a batch fits, the remaining payments stay at the front of that queue.
+The batch status stays pending until every payment has an outcome. The
+reported height is the latest height at which a payment in the batch finalized.
 
 | Endpoint | Queue | Response |
 | --- | --- | --- |
