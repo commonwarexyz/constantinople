@@ -21,8 +21,8 @@ where
     /// Returned transactions should keep no other bytes alive. Each carries its encoding in a
     /// buffer that holds only transactions of this response (see
     /// [`LazySignedTransaction::pack`]), and its decoded value is not a view into a larger
-    /// buffer. A block that keeps all of them then encodes by copying those buffers, which stay
-    /// alive for as long as the block does.
+    /// buffer. A block that keeps every candidate can retain those buffers
+    /// when it builds the packed proposal.
     ///
     /// `round` is the consensus round the proposal targets. Speculative
     /// pre-builds call this before the round is entered and before `parent`
@@ -30,10 +30,10 @@ where
     /// that `parent` will finalize. A caller may also abandon a build, so
     /// returned transactions may never be proposed and are not handed back.
     ///
-    /// `filled` is the sum of encoded signed transaction sizes already in the
-    /// proposal. The implementation must stay within its transaction byte
-    /// budget minus `filled`, including for an empty proposal. This budget
-    /// excludes block framing, which callers must reserve separately.
+    /// `filled` is the sum of standalone signed transaction sizes already
+    /// selected. It bounds their packed size. Returned payments must fit
+    /// the remaining budget when packed from an empty history. Callers
+    /// reserve the block header, state proof and transaction count separately.
     fn propose(
         &mut self,
         parent: &Header<C, H::Digest, P>,

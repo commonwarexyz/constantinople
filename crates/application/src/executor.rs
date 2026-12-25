@@ -17,10 +17,11 @@
 //! as [`Account::default`]. Every accepted participant differs from its starting account and the
 //! default because its count increased, so settlement always writes it.
 
-use ahash::AHashMap;
+use ahash::RandomState;
 use commonware_cryptography::Hasher;
 use commonware_glue::transfers::{self, Change, Transfer};
 use commonware_storage::qmdb::any::batch::Slot;
+use commonware_utils::{Widen, handles::Table};
 use constantinople_primitives::{
     Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, KeyUse, SignedTransaction,
 };
@@ -139,7 +140,11 @@ pub fn account_slots(slots: Vec<Slot<TransferAccount>>) -> Vec<Slot<Account>> {
 /// ```
 #[derive(Default)]
 pub(crate) struct Selection {
-    index: AHashMap<AccountKey, usize>,
+    // Only the handle and its hash metadata live in the lookup table.
+    // Full keys stay in staging order and decide equality on every hit.
+    index: Table<u32>,
+    hashes: RandomState,
+    previous_sender: Option<usize>,
     keys: Vec<AccountKey>,
     accounts: Vec<Option<Account>>,
     budgets: Vec<Budget>,
@@ -152,16 +157,36 @@ struct Budget {
 }
 
 impl Selection {
+    pub(crate) fn reserve(&mut self, candidates: usize) {
+        self.index.reserve(candidates, |i| {
+            self.hashes.hash_one(self.keys[Widen::widen(i)].as_ref())
+        });
+        self.keys.reserve(candidates);
+    }
+
     fn index(&mut self, key: AccountKey) -> usize {
-        *self.index.entry(key).or_insert_with(|| {
-            let i = self.keys.len();
+        let hash = self.hashes.hash_one(key.as_ref());
+        let keys = &self.keys;
+        let (i, inserted) = self.index.find_or_insert(
+            hash,
+            |i| keys[Widen::widen(i)] == key,
+            u32::try_from(keys.len()).expect("proposal account index exceeds u32"),
+            |i| self.hashes.hash_one(keys[Widen::widen(i)].as_ref()),
+        );
+        if inserted {
             self.keys.push(key);
-            i
-        })
+        }
+        Widen::widen(i)
     }
 
     pub(crate) fn touch(&mut self, sender: AccountKey, recipient: AccountKey) -> (usize, usize) {
-        (self.index(sender), self.index(recipient))
+        // One submission can contain a run of payments from the same sender.
+        let from = match self.previous_sender {
+            Some(i) if self.keys[i] == sender => i,
+            _ => self.index(sender),
+        };
+        self.previous_sender = Some(from);
+        (from, self.index(recipient))
     }
 
     pub(crate) fn keys(&self) -> &[AccountKey] {

@@ -63,9 +63,10 @@ use commonware_storage::{merkle::Family, mmr, qmdb::chain::Bounds, translator::E
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
 use constantinople_primitives::{
-    AccountKey, Header, LazySignedTransaction, SignedTransaction, TransactionHistoryEntry,
+    AccountKey, BlockBody, Header, LazySignedTransaction, SignedTransaction,
+    TransactionHistoryEntry,
 };
-use futures::future::{BoxFuture, Either, ready};
+use futures::future::BoxFuture;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -82,9 +83,7 @@ where
     S: Strategy,
 {
     pub(super) block: BlockExecution<E, H, S>,
-    pub(super) body: Arc<Vec<LazySignedTransaction<H>>>,
-    /// The encoded size of `body`.
-    pub(super) body_size: usize,
+    pub(super) body: BlockBody<H>,
 }
 
 pub(super) struct BlockExecution<E, H, S>
@@ -330,10 +329,15 @@ where
             .spawn(work_size, move |_: S| {
                 let _guard = prepare_span.enter();
                 let mut indexed = selection;
+                indexed.reserve(candidates.len());
                 let first = indexed.keys().len();
                 let positions = candidates
                     .iter()
-                    .map(|lazy| {
+                    .enumerate()
+                    .map(|(i, lazy)| {
+                        if let Some(ahead) = candidates.get(i + 12) {
+                            ahead.prefetch();
+                        }
                         let payment = lazy.get()?.value();
                         Some(indexed.touch(payment.sender(), payment.recipient()))
                     })
@@ -434,8 +438,8 @@ where
             break;
         }
 
-        // Each lane stops at its first payment that does not fit. If nothing was dropped,
-        // another request can only help if new payments arrived in a lane that ran dry.
+        // Entries pay for their own references. A clean round has already
+        // filled both lanes as far as that conservative budget allows.
         if skip_final_refill && dropped_bytes == 0 {
             break;
         }
@@ -473,24 +477,19 @@ where
         })
         .await;
     let transaction_count = body.len();
-    let body_size = transaction_count.encode_size() + included_bytes;
 
-    // A body that kept every candidate uses every byte of the buffers their encodings arrived
-    // in. A body that left candidates out would keep their encodings alive for as long as the
-    // block lives, so its transactions move into a buffer of their own. The merkleize does not
-    // read the body, so the move runs beside it.
-    let body = if transaction_count == offered {
-        Either::Left(ready(body))
-    } else {
-        let pack_span = info_span!("application.execute.pack", txs = transaction_count.traced());
-        Either::Right(strategy.spawn(transaction_count, move |_: S| {
-            pack_span.in_scope(|| {
-                let mut body = body;
-                LazySignedTransaction::pack(&mut body);
-                body
-            })
-        }))
-    };
+    // Encode the selected payments while computing both roots. If selection
+    // dropped any candidates, detach their storage before retaining the block.
+    let pack_span = info_span!("application.execute.pack", txs = transaction_count.traced());
+    let body = strategy.spawn(transaction_count, move |_: S| {
+        let _guard = pack_span.enter();
+        let mut body = body;
+        if transaction_count != offered {
+            LazySignedTransaction::pack(&mut body);
+        }
+        BlockBody::from(body)
+    });
+
     let block = finalize_child(
         staged,
         slots,
@@ -501,8 +500,7 @@ where
     .await?;
     Ok(ProposalExecution {
         block,
-        body: Arc::new(body.await),
-        body_size,
+        body: body.await,
     })
 }
 

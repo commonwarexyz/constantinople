@@ -17,6 +17,8 @@ use commonware_cryptography::{Hasher, PublicKey, Signature, Signer, Verifier};
 use commonware_parallel::Strategy;
 use std::sync::{Arc, OnceLock};
 
+pub(crate) mod packed;
+
 /// A [`Sealed`] object with an attached signature over its seal.
 #[derive(Debug)]
 pub struct Signed<T, H, Sig>
@@ -237,6 +239,11 @@ where
         }
     }
 
+    /// Hint that selection will inspect this transaction shortly.
+    pub fn prefetch(&self) {
+        commonware_utils::prefetch::prefetch_lines(Arc::as_ptr(&self.value), 1, 5);
+    }
+
     /// Whether decoding has yet to produce a transaction or an error.
     pub fn is_pending(&self) -> bool {
         self.value.get().is_none()
@@ -268,7 +275,7 @@ where
         }
     }
 
-    /// Returns the encoded signed transaction bytes as they appear in a block.
+    /// Returns the standalone signed bytes used by history and proofs.
     ///
     /// If this value came from block decoding or was packed, this shares the bytes it holds
     /// and does not materialize the transaction.
@@ -298,7 +305,7 @@ where
         }
     }
 
-    /// Returns the size of the encoded signed transaction as they appear in a block.
+    /// Returns the size of the standalone signed transaction.
     fn payload_size(&self) -> usize {
         if let Some(pending) = &self.pending {
             return pending.len();
@@ -308,7 +315,7 @@ where
             .encode_size()
     }
 
-    /// Writes the encoded signed transaction as they appear in a block.
+    /// Writes the standalone signed transaction.
     fn write_payload(&self, buf: &mut impl BufMut) {
         if let Some(pending) = &self.pending {
             buf.put_slice(pending);

@@ -13,6 +13,11 @@ of a batch fits, the remaining payments stay at the front of that queue.
 The batch status stays pending until every payment has an outcome. The
 reported height is the latest height at which a payment in the batch finalized.
 
+Admission charges the standalone signed bytes of each new payment. Proposal
+selection measures each queued entry as if it started a block. Earlier
+entries can supply extra references. After a split, the remaining payments
+are measured again so they can start the next block on their own.
+
 | Endpoint | Queue | Response |
 | --- | --- | --- |
 | `POST /transactions` | Foreground | Waits for a terminal transaction status. |

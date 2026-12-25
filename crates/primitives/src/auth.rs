@@ -660,6 +660,43 @@ mod tests {
     use core::num::NonZeroU64;
 
     #[test]
+    fn later_recovery_roundtrips_at_a_block_boundary() {
+        // Two resets use different recovery keys for the same address.
+        let seed = [34; 32];
+        let initial = Wallet::new(seed);
+        let restored = Wallet::restore(seed, 1);
+        let first = initial.reset().unwrap();
+        let second = restored.reset().unwrap();
+        let bytes = second.encode();
+        assert_ne!(initial.recovery_key(), restored.recovery_key());
+        assert_eq!(bytes.len(), 466);
+        assert!(second.verify_signature(TRANSACTION_NAMESPACE));
+        assert_eq!(
+            SignedTransaction::<Blake3>::decode(bytes.clone()).unwrap(),
+            second
+        );
+
+        // A standalone last frame cannot borrow bytes from the following transaction.
+        let lazy = LazySignedTransaction::<Blake3>::decode(bytes.clone()).unwrap();
+        assert_eq!(lazy.get(), Some(&second));
+        assert!(LazySignedTransaction::<Blake3>::decode(bytes.slice(..bytes.len() - 1)).is_err());
+        let items = vec![LazySignedTransaction::new(first), lazy];
+        let mut encoded = Vec::new();
+        LazySignedTransaction::write_body(&items, &mut encoded);
+        let parsed = LazySignedTransaction::<Blake3>::read_body(
+            &mut commonware_codec::Copying(&encoded[..]),
+            &(..=2).into(),
+        )
+        .unwrap();
+        assert_eq!(parsed, items);
+        assert!(verify_transaction_batch(
+            TRANSACTION_NAMESPACE,
+            &parsed,
+            &Sequential
+        ));
+    }
+
+    #[test]
     fn mixed_batches_authenticate_every_opening_and_slot() {
         let wallet = Wallet::new([4; 32]);
         let to = AccountKey::from([8; 32]);

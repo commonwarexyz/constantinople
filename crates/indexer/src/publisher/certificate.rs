@@ -399,7 +399,7 @@ where
     S: Verifier,
 {
     let height = block.height().get();
-    let body_bytes = block.body.encode_size();
+    let body_bytes = block.body.as_slice().encode_size();
     let mut prepared = info_span!(parent: parent, "indexer.simplex.prepare", height)
         .in_scope(|| prepare_upload(client, block, finalization, body_bytes));
 
@@ -602,7 +602,7 @@ mod tests {
                     .expect("reporter connects");
             let block = test_block(1);
             let digest = *block.seal();
-            let body_bytes = block.body.encode_size();
+            let body_bytes = block.body.as_slice().encode_size();
             let finalization = test_finalization(&block);
             let (expected_header, expected_body) =
                 crate::simplex_block::encode_simplex_block_parts(&block);

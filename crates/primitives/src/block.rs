@@ -261,6 +261,94 @@ impl<D: Digest> EncodeSize for StateSyncProof<D> {
     }
 }
 
+/// Immutable transactions and the exact size of their block encoding.
+///
+/// The proposer can prepare the wire bytes while computing the state root.
+/// Readers keep their individual frames and only record the byte count.
+pub struct BlockBody<H: Hasher> {
+    values: Arc<Vec<LazySignedTransaction<H>>>,
+    wire: Option<bytes::Bytes>,
+    size: usize,
+}
+
+impl<H: Hasher> Read for BlockBody<H> {
+    type Cfg = RangeCfg<usize>;
+
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
+        let mut buf = bytes::Buf::take(buf, MAXIMUM_BLOCK_SIZE);
+        let before = bytes::Buf::remaining(&buf);
+        let values = LazySignedTransaction::read_body(&mut buf, cfg)?;
+        Ok(Self {
+            values: Arc::new(values),
+            wire: None,
+            size: before - bytes::Buf::remaining(&buf),
+        })
+    }
+}
+
+impl<H: Hasher> Write for BlockBody<H> {
+    fn write(&self, buf: &mut impl bytes::BufMut) {
+        if let Some(bytes) = &self.wire {
+            buf.put_slice(bytes);
+        } else {
+            LazySignedTransaction::write_body(&self.values, buf);
+        }
+    }
+}
+
+impl<H: Hasher> EncodeSize for BlockBody<H> {
+    fn encode_size(&self) -> usize {
+        self.size
+    }
+}
+
+impl<H: Hasher> From<Vec<LazySignedTransaction<H>>> for BlockBody<H> {
+    fn from(values: Vec<LazySignedTransaction<H>>) -> Self {
+        // Literal frames bound the packed size. Reserve once to encode the
+        // proposal in a single pass while the state and history roots run.
+        let mut out = Vec::with_capacity(values.encode_size());
+        LazySignedTransaction::write_body(&values, &mut out);
+        Self {
+            values: Arc::new(values),
+            size: out.len(),
+            wire: Some(bytes::Bytes::from(out)),
+        }
+    }
+}
+
+impl<H: Hasher> core::ops::Deref for BlockBody<H> {
+    type Target = Arc<Vec<LazySignedTransaction<H>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl<H: Hasher> Clone for BlockBody<H> {
+    fn clone(&self) -> Self {
+        Self {
+            values: Arc::clone(&self.values),
+            wire: self.wire.clone(),
+            size: self.size,
+        }
+    }
+}
+
+impl<H: Hasher> PartialEq for BlockBody<H> {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl<H: Hasher> core::fmt::Debug for BlockBody<H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BlockBody")
+            .field("count", &self.values.len())
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
 /// A block containing signed transactions and required epoch-consensus metadata.
 #[derive(Debug)]
 pub struct Block<C, P, H>
@@ -281,7 +369,7 @@ where
     /// verify time via a [`commonware_parallel::Strategy`]. The list is shared
     /// behind an [`Arc`], so cloning a block copies neither the transactions
     /// nor their decoded values.
-    pub body: Arc<Vec<LazySignedTransaction<H>>>,
+    pub body: BlockBody<H>,
 }
 
 impl<C, P, H> Clone for Block<C, P, H>
@@ -294,7 +382,7 @@ where
         Self {
             header: self.header.clone(),
             state_sync: self.state_sync.clone(),
-            body: Arc::clone(&self.body),
+            body: self.body.clone(),
         }
     }
 }
@@ -319,7 +407,11 @@ where
         Ok(Self {
             header,
             state_sync,
-            body: Arc::new(body.into_iter().map(LazySignedTransaction::new).collect()),
+            body: body
+                .into_iter()
+                .map(LazySignedTransaction::new)
+                .collect::<Vec<_>>()
+                .into(),
         })
     }
 }
@@ -361,7 +453,11 @@ where
         Self {
             header,
             state_sync,
-            body: Arc::new(body.into_iter().map(LazySignedTransaction::new).collect()),
+            body: body
+                .into_iter()
+                .map(LazySignedTransaction::new)
+                .collect::<Vec<_>>()
+                .into(),
         }
     }
 
@@ -413,11 +509,10 @@ where
                 "state sync proof does not match header",
             ));
         }
-        let tx_vec_cfg = (cfg.max_transactions, ());
         Ok(Self {
             header,
             state_sync,
-            body: Arc::read_cfg(&mut buf, &tx_vec_cfg)?,
+            body: BlockBody::read_cfg(&mut buf, &cfg.max_transactions)?,
         })
     }
 }
@@ -642,7 +737,8 @@ mod tests {
         // The block can retain a framed payment even when the witness is invalid.
         let mut encoded = test_header().encode().to_vec();
         StateSyncProof::initial::<Blake3>().write(&mut encoded);
-        vec![crate::fixtures::malformed_payment(core::num::NonZeroU64::MIN); 2].write(&mut encoded);
+        let body = vec![crate::fixtures::malformed_payment(core::num::NonZeroU64::MIN); 2];
+        LazySignedTransaction::write_body(&body, &mut encoded);
         let block = TestBlock::decode_cfg(encoded.clone(), &BlockCfg::default()).unwrap();
         let weak = Arc::downgrade(&block.body);
 
@@ -722,7 +818,7 @@ mod tests {
         let packed = TestBlock {
             header: test_header(),
             state_sync: StateSyncProof::initial::<Blake3>(),
-            body: Arc::new(body),
+            body: body.into(),
         };
 
         // The packed block has the same bytes, size and digest, so its erasure-coded shards
@@ -742,7 +838,8 @@ mod tests {
     fn encoded_block_with_size(size: usize) -> Vec<u8> {
         let mut encoded = test_header().encode().to_vec();
         StateSyncProof::initial::<Blake3>().write(&mut encoded);
-        crate::fixtures::sized_block_body(size - encoded.len()).write(&mut encoded);
+        let body = crate::fixtures::sized_block_body(size - encoded.len());
+        LazySignedTransaction::write_body(&body, &mut encoded);
         encoded
     }
 

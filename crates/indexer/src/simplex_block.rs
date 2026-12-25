@@ -12,10 +12,12 @@ where
     P: PublicKey,
 {
     let header = Sealed::new_unchecked(block.header.clone(), *block.seal());
-    let mut body =
-        BytesMut::with_capacity(block.state_sync.encode_size() + block.body.encode_size());
+    // The Store exposes standalone payments to history and proof readers.
+    let mut body = BytesMut::with_capacity(
+        block.state_sync.encode_size() + block.body.as_slice().encode_size(),
+    );
     block.state_sync.write(&mut body);
-    block.body.write(&mut body);
+    block.body.as_slice().write(&mut body);
     (header, body.freeze())
 }
 

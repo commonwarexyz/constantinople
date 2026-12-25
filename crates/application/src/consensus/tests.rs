@@ -34,11 +34,11 @@ use commonware_storage::{
 use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_mempool::mocks::StaticTransactionSource;
 use constantinople_primitives::{
-    Account, Block, Header, LazySignedTransaction, Sealable, SealedBlock, SignedTransaction,
-    StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
+    Account, Block, BlockBody, Header, LazySignedTransaction, Sealable, SealedBlock,
+    SignedTransaction, StateSyncProof, Transaction, TransactionHistoryEntry, Wallet,
     epoch::{Identity, PrivateKey},
     fixtures::{key_use, sized_block_body, wallet},
-    proposal::MAXIMUM_BLOCK_SIZE,
+    proposal::{MAXIMUM_BLOCK_SIZE, MIN_PAYMENT_BYTES},
 };
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
@@ -335,7 +335,7 @@ fn propose_rejects_oversized_transaction_source_output() {
         // The application trusts its transaction source. Supply consecutive
         // affordable debits with unchecked signatures to isolate the size guard.
         let sample = transfer(&sender, &recipient, 1);
-        let count = MAXIMUM_BLOCK_SIZE / SignedTransaction::<Blake3>::MIN_SIZE + 1;
+        let count = MAXIMUM_BLOCK_SIZE / MIN_PAYMENT_BYTES + 1;
         let transactions = (0..count)
             .map(|position| {
                 let mut payment =
@@ -871,8 +871,10 @@ fn proposal_body_keeps_only_its_own_encoding_alive() {
                 .map(|transaction| transaction.get().expect("body decodes").clone())
                 .map(LazySignedTransaction::new)
                 .collect();
-            assert_eq!(body.encode(), values.encode());
-            assert_eq!(body.encode_size(), execution.body_size);
+            let expected = BlockBody::from(values);
+            let encoded = body.encode();
+            assert_eq!(encoded, expected.encode());
+            assert_eq!(body.encode_size(), encoded.len());
 
             // A full selection reuses the offered buffer, and a partial one leaves it.
             let encodings: Vec<_> = body
@@ -1757,7 +1759,7 @@ fn replay_uses_only_the_prepared_body() {
             .unwrap();
         let mut block = proposal.block.into_inner();
         let payment = LazySignedTransaction::decode(tx.encode()).unwrap();
-        block.body = Arc::new(vec![payment.clone()]);
+        block.body = vec![payment.clone()].into();
         let good = block.clone().seal(&mut Blake3::default());
 
         // Sequential finishes the job before returning to the delivery loop.
@@ -1766,7 +1768,7 @@ fn replay_uses_only_the_prepared_body() {
         assert!(!payment.is_pending());
 
         // The second body spends one signing position twice.
-        block.body = Arc::new(vec![payment.clone(), payment]);
+        block.body = vec![payment.clone(), payment].into();
         let bad = block.seal(&mut Blake3::default());
         assert_eq!(good.digest(), bad.digest());
         let invalid = app

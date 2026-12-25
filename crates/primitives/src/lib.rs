@@ -26,7 +26,7 @@ pub mod epoch;
 pub mod fixtures;
 
 mod block;
-pub use block::{Block, BlockCfg, Header, SealedBlock, StateSyncProof};
+pub use block::{Block, BlockBody, BlockCfg, Header, SealedBlock, StateSyncProof};
 
 pub mod proposal;
 

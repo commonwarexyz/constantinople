@@ -2,7 +2,7 @@
 
 use super::{
     Mailbox,
-    actor::{AccountReaderCell, IngestStatus},
+    actor::{AccountReaderCell, IngestStatus, Submitted},
     mailbox::SubmissionLane,
 };
 use axum::{
@@ -18,8 +18,7 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use constantinople_primitives::{
-    Account, AccountKey, SLOT_COUNT, SignedTransaction, TransactionSignature, VerifiedTransaction,
-    verify_transactions,
+    Account, AccountKey, SLOT_COUNT, SignedTransaction, TransactionSignature, verify_transactions,
 };
 use std::{
     fmt::Display,
@@ -274,7 +273,7 @@ where
     H: Hasher,
 {
     batch_id: String,
-    transactions: Vec<VerifiedTransaction<H>>,
+    transactions: Submitted<H>,
     digests: Vec<H::Digest>,
 }
 
@@ -356,10 +355,7 @@ where
         }
         drop(verify);
 
-        let digests = transactions
-            .iter()
-            .map(|transaction| *transaction.message_digest())
-            .collect();
+        let (transactions, digests) = Submitted::verified(transactions);
 
         Ok(VerifiedBatch {
             batch_id,
@@ -530,6 +526,21 @@ mod tests {
     }
 
     #[test]
+    fn single_later_recovery_fits_the_request_count_bound() {
+        let wallet = constantinople_primitives::Wallet::restore([27; 32], 1);
+        let body = vec![wallet.reset().unwrap()].encode();
+        assert_eq!(body.len(), 467);
+        assert_eq!(super::max_transaction_count(body.len()), Some(1));
+
+        // A regular payment is the smallest frame with eight independent slots.
+        let to = constantinople_primitives::AccountKey::from([70; 32]);
+        let payment = vec![wallet.sign_reserved(0, to, NonZeroU64::MIN).unwrap()].encode();
+        assert_eq!(payment.len(), 357);
+        assert_eq!(super::max_transaction_count(payment.len()), Some(1));
+        assert_eq!(super::max_transaction_count(payment.len() - 1), None);
+    }
+
+    #[test]
     fn verified_transaction_does_not_retain_request_body() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let (app, mut receiver) = test_router_with_receiver(context, 4 * 1024 * 1024);
@@ -546,7 +557,7 @@ mod tests {
                 );
 
             let Message::Submit {
-                mut transactions,
+                transactions,
                 result,
                 ..
             } = receiver.recv().await.expect("submission should arrive")
@@ -555,6 +566,7 @@ mod tests {
             };
 
             // A surviving transaction must not retain the rest of its submission.
+            let mut transactions = transactions.into_values();
             assert_eq!(transactions.len(), 128);
             let transaction = transactions.pop().unwrap();
             drop(transactions);

@@ -26,15 +26,35 @@ pub fn sized_block_body(size: usize) -> Vec<crate::LazySignedTransaction<Blake3>
     use commonware_codec::EncodeSize;
     use std::num::NonZeroU64;
 
-    // A two-byte amount adds one byte to an otherwise identical frame.
-    let small = malformed_payment(NonZeroU64::MIN);
-    let large = malformed_payment(NonZeroU64::new(128).unwrap());
-    let frame = small.encode_size();
-    let count = (size - (size / frame).encode_size()) / frame;
-    let mut body = vec![small; count];
-    let extra = size - count.encode_size() - count * frame;
-    body[..extra].fill(large);
-    assert_eq!(body.encode_size(), size);
+    type Frame = crate::LazySignedTransaction<Blake3>;
+    // Alternate amounts so changing their width always costs exactly one byte.
+    let one = [1, 2].map(|n| malformed_payment(NonZeroU64::new(n).unwrap()));
+    let two = [128, 129].map(|n| malformed_payment(NonZeroU64::new(n).unwrap()));
+
+    // After eight frames the references have a fixed width.
+    let sample: Vec<_> = one
+        .iter()
+        .cycle()
+        .take(crate::SLOT_COUNT + 1)
+        .cloned()
+        .collect();
+    let prefix = Frame::block_bytes(&sample[..crate::SLOT_COUNT]);
+    let step = Frame::block_bytes(&sample) - prefix;
+    let mut count = crate::SLOT_COUNT + (size - prefix) / step;
+    if count.encode_size() + prefix + (count - crate::SLOT_COUNT) * step > size {
+        count -= 1;
+    }
+    let extra = size - count.encode_size() - prefix - (count - crate::SLOT_COUNT) * step;
+    let body: Vec<_> = (0..count)
+        .map(|i| {
+            if i < extra {
+                two[i % 2].clone()
+            } else {
+                one[i % 2].clone()
+            }
+        })
+        .collect();
+    assert_eq!(count.encode_size() + Frame::block_bytes(&body), size);
     body
 }
 

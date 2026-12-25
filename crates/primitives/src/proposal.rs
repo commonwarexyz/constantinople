@@ -1,9 +1,14 @@
 //! Proposal budgets for the canonical BLAKE3 and SLH-DSA validator stack.
 
-use crate::{StateSyncProof, Transaction, TransactionSignature, epoch::Identity};
+use crate::{StateSyncProof, epoch::Identity};
+#[cfg(test)]
+use crate::{Transaction, TransactionSignature};
 use commonware_codec::{EncodeSize, FixedSize, varint::UInt};
 use commonware_consensus::types::coding::COMMITMENT_SIZE;
 use commonware_cryptography::blake3;
+
+/// Smallest payment on the wire when all available fields use block references.
+pub const MIN_PAYMENT_BYTES: usize = crate::signed::packed::MIN_FRAME;
 
 /// Maximum encoded block size accepted by consensus, including its header and body framing.
 pub const MAXIMUM_BLOCK_SIZE: usize = 31 * 1024 * 1024;
@@ -24,8 +29,7 @@ pub fn max_transaction_bytes(block_bytes: usize) -> Option<usize> {
         .checked_sub(StateSyncProof::<blake3::Digest>::max_encode_size())?;
 
     // Only the transaction count precedes the signed messages.
-    let minimum_transaction = Transaction::<blake3::Digest>::MIN_SIZE + TransactionSignature::SIZE;
-    let max_transaction_count = body_bytes / minimum_transaction;
+    let max_transaction_count = body_bytes / MIN_PAYMENT_BYTES;
     body_bytes.checked_sub(max_transaction_count.encode_size())
 }
 

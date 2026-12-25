@@ -1,5 +1,34 @@
 # Performance
 
+## Packed W512 payments on 50 US validators
+
+All 50 validators and the relayer applied **596,203,514 payments in 600
+seconds**. The final eight minutes averaged **1,001,684 TPS**. Five of
+the ten individual minutes exceeded one million. The comparison uses the
+full ten minutes of each deployment.
+
+| Metric | Previous proposal encoding | Packed proposals and faster account lookup |
+|---|---:|---:|
+| Applied payments per second | 951,007 | 993,673 |
+| Proposal bytes per payment | 336.11 | 310.11 |
+| Payments per block | 23,801 | 25,796 |
+| Milliseconds per block | 25.027 | 25.961 |
+| Public submissions with verified proofs | 1,874 of 1,875 | 1,874 of 1,875 |
+
+Both deployments used 8,000,000-byte blocks, 25 voters in Virginia and
+25 in Oregon, an Ohio relay and one Virginia proposer across epochs.
+The generators replayed a synthetic USDC activity pattern across 829,893
+wallets with eight spending slots each. Each of 576 streams sent 1,600
+individually signed payments per request and waited for its receipt.
+Signing happened before the clock started. Equal amounts and grouping
+payments by sender help this encoding.
+
+Both runs used instrumented builds with the December W512 library,
+12 views of lookahead and experimental quarter-rate account compaction.
+The earlier encoding already reused adjacent senders and labels. The
+4.49% gain compares those two builds. The repository's default storage
+policy and rotating leaders were outside this comparison.
+
 ## One million signed payments per second across 50 US validators
 
 All 50 voting validators and the relayer applied **273,935,233 payments in

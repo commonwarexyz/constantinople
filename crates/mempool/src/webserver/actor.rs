@@ -139,7 +139,7 @@ impl<D: Display> StoredBatchStatus<D> {
 pub struct Config<St: Strategy> {
     /// Maximum total bytes the pool will hold. Must exceed `max_propose_bytes`.
     pub max_pool_bytes: usize,
-    /// Maximum encoded signed transaction bytes per proposal and admitted batch.
+    /// Maximum packed bytes per proposal and standalone bytes per admitted batch.
     /// Callers must reserve block framing from their encoded-block budget
     /// before setting this limit.
     pub max_propose_bytes: usize,
@@ -155,31 +155,110 @@ pub struct Config<St: Strategy> {
     pub strategy: St,
 }
 
+/// The actor owns digest reservations. Verification workers can prepare the bytes independently.
+pub(super) enum Submitted<H: Hasher> {
+    Direct(Vec<VerifiedTransaction<H>>),
+    Prepared(PoolEntry<H>),
+}
+
+impl<H: Hasher> From<Vec<VerifiedTransaction<H>>> for Submitted<H> {
+    fn from(txs: Vec<VerifiedTransaction<H>>) -> Self {
+        Self::Direct(txs)
+    }
+}
+
+impl<H: Hasher> Submitted<H> {
+    pub(super) fn verified(txs: Vec<VerifiedTransaction<H>>) -> (Self, Vec<H::Digest>) {
+        // Every submitted position gets a result, even when the pool has seen the digest.
+        let digests: Vec<_> = txs.iter().map(|tx| *tx.message_digest()).collect();
+
+        // Admission charges the entire independently encoded payment.
+        let transactions: Vec<_> = txs.into_iter().map(LazySignedTransaction::new).collect();
+        let total_bytes = transactions.iter().map(EncodeSize::encode_size).sum();
+        let mut entry = PoolEntry {
+            transactions,
+            digests: digests.clone(),
+            total_bytes,
+            block_bytes: 0,
+        };
+        entry.pack();
+        (Self::Prepared(entry), digests)
+    }
+
+    /// Returns the accepted payments and whether their encoding still needs packing.
+    fn reserve(self, payments: &mut Payments<H::Digest>) -> (PoolEntry<H>, bool) {
+        let mut entry = match self {
+            Self::Direct(raw) => return (new_entry(raw, payments), true),
+            Self::Prepared(entry) => entry,
+        };
+
+        // Keep the first in-flight copy in FIFO order.
+        let original = entry.digests.len();
+        let mut kept = 0;
+        let mut scanned = 0;
+        entry.transactions.retain(|_| {
+            let digest = entry.digests[scanned];
+            scanned += 1;
+            let payment = payments.entry(digest).or_default();
+            if payment.in_flight {
+                return false;
+            }
+            payment.in_flight = true;
+            if kept != scanned - 1 {
+                entry.digests[kept] = digest;
+            }
+            kept += 1;
+            true
+        });
+
+        // Filtering changes both the charge and the adjacency of the surviving payments.
+        if kept != original {
+            entry.digests.truncate(kept);
+            entry.total_bytes = entry.transactions.iter().map(EncodeSize::encode_size).sum();
+        }
+        (entry, kept != original)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_values(self) -> Vec<VerifiedTransaction<H>> {
+        match self {
+            Self::Direct(raw) => raw,
+            Self::Prepared(entry) => entry
+                .transactions
+                .into_iter()
+                .map(|tx| tx.into_value().expect("verified payment"))
+                .collect(),
+        }
+    }
+}
+
 /// A batch of transactions waiting in the pool.
 ///
 /// Each handle can move directly into a block body. The handles in this entry
 /// share a buffer holding exactly their encoded payments.
-struct PoolEntry<H: Hasher> {
+pub(super) struct PoolEntry<H: Hasher> {
     transactions: Vec<LazySignedTransaction<H>>,
     /// The message digest of each transaction, in order.
     digests: Vec<H::Digest>,
     total_bytes: usize,
+    /// Encoded cost when this entry starts at a block boundary.
+    block_bytes: usize,
 }
 
 impl<H: Hasher> PoolEntry<H> {
+    fn pack(&mut self) {
+        LazySignedTransaction::pack(&mut self.transactions);
+        self.block_bytes = LazySignedTransaction::block_bytes(&self.transactions);
+    }
+
     /// Take the longest prefix that fits when the whole entry exceeds the budget.
     fn take_prefix(&mut self, budget: usize) -> Option<Self> {
         // Stop at the first payment that would break FIFO order if skipped.
-        let mut total_bytes = 0;
-        let mut count = 0;
-        for transaction in &self.transactions {
-            let size = transaction.encode_size();
-            if size > budget - total_bytes {
-                break;
-            }
-            total_bytes += size;
-            count += 1;
-        }
+        let (count, block_bytes) = LazySignedTransaction::block_prefix(&self.transactions, budget);
+        let total_bytes = self.transactions[..count]
+            .iter()
+            .map(EncodeSize::encode_size)
+            .sum::<usize>();
         if count == 0 {
             return None;
         }
@@ -187,9 +266,12 @@ impl<H: Hasher> PoolEntry<H> {
         // Each side can outlive the other. Give each its own encoding buffer.
         let mut transactions: Vec<_> = self.transactions.drain(..count).collect();
         LazySignedTransaction::pack(&mut transactions);
-        LazySignedTransaction::pack(&mut self.transactions);
         self.total_bytes -= total_bytes;
+
+        // The tail must stand alone when it leads the next proposal.
+        self.pack();
         Some(Self {
+            block_bytes,
             transactions,
             digests: self.digests.drain(..count).collect(),
             total_bytes,
@@ -426,7 +508,7 @@ fn forget_batch<D>(
 
 /// Pops pool entries for a proposal at `height`, recording each served batch.
 ///
-/// `filled` counts encoded signed transaction bytes already selected.
+/// `filled` counts the standalone bytes of payments already selected.
 /// Initial selections and refills both stay within the remaining budget.
 fn pop_lane_proposal<H>(
     pool: &mut PoolLane<H>,
@@ -444,7 +526,7 @@ where
 
     while let Some(front) = pool.entries.front_mut() {
         let remaining = budget - batch_bytes;
-        let entry = if front.total_bytes <= remaining {
+        let entry = if front.block_bytes <= remaining {
             pool.entries.pop_front().expect("front was Some")
         } else if let Some(prefix) = front.take_prefix(remaining) {
             prefix
@@ -452,7 +534,7 @@ where
             break;
         };
         pool.bytes -= entry.total_bytes;
-        batch_bytes += entry.total_bytes;
+        batch_bytes += entry.block_bytes;
         proposed.push_back(ProposedBatch {
             height,
             digests: entry.digests,
@@ -730,6 +812,7 @@ where
         transactions: Vec::with_capacity(transactions.len()),
         digests: Vec::with_capacity(transactions.len()),
         total_bytes: 0,
+        block_bytes: 0,
     };
     for transaction in transactions {
         let digest = *transaction.message_digest();
@@ -744,6 +827,7 @@ where
             .transactions
             .push(LazySignedTransaction::new(transaction));
     }
+    entry.block_bytes = entry.total_bytes;
     entry
 }
 
@@ -961,7 +1045,7 @@ where
                         continue;
                     }
 
-                    let mut entry = new_entry(transactions, &mut payments);
+                    let (mut entry, needs_pack) = transactions.reserve(&mut payments);
                     if !entry.transactions.is_empty()
                         && !can_admit_submission(
                             lane,
@@ -1022,9 +1106,9 @@ where
                         let _ = ingest_result.send(IngestStatus::Accepted);
                     }
                     if !entry.transactions.is_empty() {
-                        // The batch is queued with its encoding in one buffer, so a block that
-                        // takes it encodes it by copying that buffer.
-                        LazySignedTransaction::pack(&mut entry.transactions);
+                        if needs_pack {
+                            entry.pack();
+                        }
                         let pool = match lane {
                             SubmissionLane::Foreground => &mut foreground_pool,
                             SubmissionLane::Background => &mut background_pool,
@@ -1260,6 +1344,55 @@ mod tests {
         let status = status_for_finalized_block(11, &digests, &finalized);
 
         assert_eq!(status, Some(TxStatus::Finalized { height: 11 }));
+    }
+
+    #[test]
+    fn prepared_submissions_charge_only_fresh_payments_and_preserve_all_receipts() {
+        // Admit a middle payment, then repeat it and another payment in one submission.
+        let txs = signed_transactions(1, 4);
+        let submitted = vec![
+            txs[0].clone(),
+            txs[1].clone(),
+            txs[0].clone(),
+            txs[2].clone(),
+            txs[3].clone(),
+        ];
+        let mut payments = Payments::new();
+        let (first, _) = super::Submitted::verified(vec![txs[1].clone()]);
+        let (_, repack) = first.reserve(&mut payments);
+        assert!(!repack);
+        let (prepared, receipts) = super::Submitted::verified(submitted.clone());
+        assert_eq!(receipts, digests_of(&submitted));
+
+        // Check which bytes survive and what capacity they consume.
+        let (mut entry, repack) = prepared.reserve(&mut payments);
+        assert!(repack);
+        entry.pack();
+        let expected = vec![txs[0].clone(), txs[2].clone(), txs[3].clone()];
+        assert_eq!(entry.digests, digests_of(&expected));
+        assert_eq!(
+            entry.total_bytes,
+            entry
+                .transactions
+                .iter()
+                .map(|tx| tx.encode_size())
+                .sum::<usize>()
+        );
+        assert_eq!(
+            entry.block_bytes,
+            LazySignedTransaction::block_bytes(&entry.transactions)
+        );
+        for (actual, original) in entry.transactions.iter().zip(&expected) {
+            assert_eq!(actual.encoded_signed_transaction(), original.encode());
+        }
+
+        // Refusal releases only this admission. The earlier reservation survives.
+        rollback(&entry.digests, &mut payments);
+        assert_eq!(payments.len(), 1);
+        assert!(payments[&receipts[1]].in_flight);
+        let (retry, _) = super::Submitted::verified(submitted);
+        let (retried, _) = retry.reserve(&mut payments);
+        assert_eq!(retried.digests, entry.digests);
     }
 
     #[test]
@@ -1555,6 +1688,7 @@ mod tests {
                 .map(LazySignedTransaction::new)
                 .collect(),
             total_bytes,
+            block_bytes: total_bytes,
         }
     }
 
@@ -1566,23 +1700,63 @@ mod tests {
     }
 
     #[test]
+    fn packed_proposal_accounts_for_the_detached_tail() {
+        use commonware_codec::Decode;
+        use constantinople_primitives::{BlockBody, Wallet};
+
+        // Measure the entry before splitting it across proposals.
+        let payer = Wallet::new([97; 32]);
+        let payee = Wallet::new([101; 32]).public_key();
+        let signed = (0..5)
+            .map(|i| payer.sign_reserved(i, payee, NonZeroU64::MIN).unwrap())
+            .collect();
+        let mut entry = new_entry(signed, &mut Payments::new());
+        entry.pack();
+        let digests = entry.digests.clone();
+        let total = entry.total_bytes;
+        let encoded = entry.block_bytes;
+        let budget = LazySignedTransaction::block_bytes(&entry.transactions[..3]);
+        let last = LazySignedTransaction::block_bytes(&entry.transactions[3..]);
+        assert!(budget + last > encoded);
+        assert!(entry.take_prefix(1).is_none());
+
+        // Cut after three transfers. Both portions must encode independently.
+        let first = entry.take_prefix(budget).unwrap();
+        assert_eq!(first.block_bytes, budget);
+        assert_eq!(entry.block_bytes, last);
+        assert_eq!(first.total_bytes + entry.total_bytes, total);
+        assert_eq!(first.digests, digests[..3]);
+        assert_eq!(entry.digests, digests[3..]);
+
+        // Both sides must round-trip with an empty reference table.
+        for portion in [first, entry] {
+            let body = BlockBody::from(portion.transactions);
+            let bytes = body.encode();
+            assert_eq!(bytes.len(), portion.block_bytes + body.len().encode_size());
+            let decoded = BlockBody::<Blake3>::decode_cfg(bytes, &(..=5).into()).unwrap();
+            assert_eq!(decoded, body);
+        }
+    }
+
+    #[test]
     fn proposal_splits_a_batch_without_settling_the_tail() {
         // A refill has room for the first two payments, one byte short of the third.
         let mut known = Payments::new();
         let mut entry = new_entry(signed_transactions(1, 3), &mut known);
-        LazySignedTransaction::pack(&mut entry.transactions);
+        entry.pack();
         let original = entry.transactions[0].encoded_signed_transaction();
         let digests = entry.digests.clone();
-        let budget = entry.total_bytes;
+        let budget = entry.block_bytes;
+        let head_size = LazySignedTransaction::block_bytes(&entry.transactions[..2]);
         let tail = entry.transactions[2].encode_size();
         let mut pool = PoolLane {
+            bytes: entry.total_bytes,
             entries: VecDeque::from([entry]),
-            bytes: budget,
         };
         let mut proposed = VecDeque::new();
         let (head, used) = pop_lane_proposal(&mut pool, &mut proposed, 5, 1, budget);
         assert_eq!(head.iter().map(digest_of).collect::<Vec<_>>(), digests[..2]);
-        assert_eq!(used, budget - tail);
+        assert_eq!(used, head_size);
         assert_eq!(pool.bytes, tail);
         assert_eq!(pool.entries[0].digests, digests[2..]);
         assert_eq!(proposed[0].digests, digests[..2]);
@@ -1626,14 +1800,17 @@ mod tests {
         // The first payment fits now. Its outcome stays live until the second settles.
         let payments = signed_transactions(1, 2);
         let digests = digests_of(&payments);
-        let budget = total_bytes_for(&payments);
         let mut known = Payments::new();
+        let mut entry = new_entry(payments.clone(), &mut known);
+        entry.pack();
+        let budget = entry.total_bytes;
+        let filled = budget - entry.block_bytes + 1;
         let mut background = PoolLane {
-            entries: VecDeque::from([new_entry(payments.clone(), &mut known)]),
+            entries: VecDeque::from([entry]),
             bytes: budget,
         };
         let mut proposed = VecDeque::new();
-        let (prefix, _) = pop_lane_proposal(&mut background, &mut proposed, 5, 1, budget);
+        let (prefix, _) = pop_lane_proposal(&mut background, &mut proposed, 5, filled, budget);
         assert_eq!(prefix.len(), 1);
         watch_batch(&Arc::from("original"), &digests, &mut known);
         resolve_proposed_batches(
@@ -2013,14 +2190,17 @@ mod tests {
 
     #[test]
     fn proposal_lanes_share_remaining_headroom() {
+        // The prefix check reads the encoded payment even when an entry holds only one.
+        let bytes =
+            LazySignedTransaction::new(signed_transactions(8, 1).pop().unwrap()).encode_size();
         for filled in [0, 100] {
             let mut foreground_pool = PoolLane {
-                entries: VecDeque::from([pool_entry(8, 1, 600)]),
-                bytes: 600,
+                entries: VecDeque::from([pool_entry(8, 1, bytes)]),
+                bytes,
             };
             let mut background_pool = PoolLane {
-                entries: VecDeque::from([pool_entry(9, 1, 400)]),
-                bytes: 400,
+                entries: VecDeque::from([pool_entry(9, 1, bytes)]),
+                bytes,
             };
             let mut proposed = VecDeque::new();
 
@@ -2030,11 +2210,11 @@ mod tests {
                 &mut proposed,
                 5,
                 filled,
-                filled + 999,
+                filled + 2 * bytes - 1,
             );
             assert_eq!(transactions.len(), 1);
             assert_eq!(foreground_pool.bytes, 0);
-            assert_eq!(background_pool.bytes, 400);
+            assert_eq!(background_pool.bytes, bytes);
             assert_eq!(background_pool.entries.len(), 1);
             assert_eq!(proposed.len(), 1);
 
@@ -2043,8 +2223,8 @@ mod tests {
                 &mut background_pool,
                 &mut proposed,
                 5,
-                filled + 600,
-                filled + 1_000,
+                filled + bytes,
+                filled + 2 * bytes,
             );
             assert_eq!(transactions.len(), 1);
             assert_eq!(background_pool.bytes, 0);

@@ -142,10 +142,7 @@ where
             body: execution.body,
         };
 
-        // Selection summed the body's encoded size as it accepted each transaction.
-        let encoded_size =
-            block.header.encode_size() + block.state_sync.encode_size() + execution.body_size;
-        debug_assert_eq!(encoded_size, block.encode_size());
+        let encoded_size = block.encode_size();
 
         // A transaction source may exceed its budget. Trimming here would
         // invalidate the execution commitments.

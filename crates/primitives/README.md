@@ -57,9 +57,9 @@ outstanding payment in that generation. The last generation cannot reset.
 
 ## Transaction encoding
 
-The first byte identifies the operation. The integers that follow it use
-canonical unsigned varints. Together they determine the full frame size,
-so a block reader can skip a signature without decoding it.
+In a standalone transaction the first byte identifies the operation. The
+integers that follow it use canonical unsigned varints. Together they
+determine the full frame size, including the signature.
 
 ```text
 tag   operation         integers                    after sender, label and current key
@@ -84,6 +84,33 @@ payment                               116..138       356..378
 opening payment                       243..252       483..492
 reset                                 226..235       466..475
 initial reset                              257            497
-
-block body    count | signed transaction | signed transaction | ...
 ```
+
+## Block encoding
+
+Every block starts with an empty reference table. A validator can recover
+the exact signed messages from that block alone. Requests, history and
+proofs use the standalone encoding above.
+
+```text
+block body    count | packed frame | packed frame | ...
+payment       tag | integers | payer | keys | recipient | 240-byte signature
+
+tag bit        7       6        5         4        3..2    1..0
+              amount  zero gen current   recipient payer   operation
+```
+
+The payer field can carry the address and label, an address reference
+and label, or reuse the previous payer and label. In the last case the
+position can also be omitted if it increments by one. A payment can reuse
+an identical amount, a zero generation from the preceding payment and a
+matching successor key from eight payments earlier. Resets keep their
+standalone bytes and clear the previous payment and key history.
+
+An address reference carries the first two bytes of a nonzero address.
+The low 14 bits in little-endian order select a slot. The encoder checks
+the entire address before using a reference. The decoder checks both
+prefix bytes. Each payment records the sender and then the recipient
+after resolving both references. A collision replaces the previous entry.
+Readers reject missing references and redundant encodings before handing
+the expanded transactions to signature verification.
