@@ -30,9 +30,9 @@ function verifiedBundle(): VerifiedTransactionBundle {
     return {
         height: 19n, view: 4n, location: 120n, tip: 140n, proofSizeBytes: 240,
         blockDigest: root,
-        transaction: { digest, sender, recipient, value: 7n, nonce: 2n, location: 120n, index: 0 },
+        transaction: { digest, sender, recipient, value: 7n, generation: 0n, position: 2n, location: 120n, index: 0 },
         target: {
-            height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: root,
+            epoch: 0n, superRoot: '00'.repeat(32), height: 23n, view: 9n, contextView: 8n, timestampMs: 10n, blockDigest: root,
             stateRoot: root, stateStart: 1n, stateTip: 140n,
             transactionsRoot: root, transactionsStart: 1n, transactionsTip: 140n, sequenceNumber: 1n,
         },
@@ -45,7 +45,7 @@ test('stored display fields must match the proved body before finalization is pu
     assert.doesNotThrow(() => assertSubmittedTransactionMatches(local, verified.transaction));
     const changes: Partial<SubmittedTransaction>[] = [
         { sender: '44'.repeat(32) }, { to: '44'.repeat(32) },
-        { digest: '44'.repeat(32) }, { value: '999' }, { nonce: '999' },
+        { digest: '44'.repeat(32) }, { value: '999' }, { position: '999' }, { generation: '1' },
     ];
     for (const change of changes) {
         const restored = restoreSubmittedTransaction({ ...local, ...change, status: 'finalized' })!;
@@ -57,7 +57,7 @@ test('stored display fields must match the proved body before finalization is pu
         assert.equal(result.finalizedHeight, null);
         assert.equal(result.finalizationObservedInMs, null);
         assert.equal(result.proofObservedInMs, null);
-        assert.equal(result.nonce, restored.nonce);
+        assert.equal(result.position, restored.position);
         if (restored.digest === verified.transaction.digest) {
             assert.equal(result.certificate.status, 'error');
             assert.equal(result.proof.status, 'error');
@@ -73,7 +73,7 @@ function reconcilingTransaction(): SubmittedTransaction {
         digest,
         to: recipient,
         value: '7',
-        nonce: '2',
+        generation: '0', position: '2',
         submittedAt: 1_000,
         reportedInMs: null,
         reportedHeight: null,
@@ -222,7 +222,7 @@ test('wallet observation timing restores only nonnegative safe integer durations
         })!;
         assert.equal(restored.finalizationObservedInMs, expected);
         assert.equal(restored.proofObservedInMs, expected);
-        assert.equal(restored.nonce, '2');
+        assert.equal(restored.position, '2');
         assert.equal(shouldReconcileTransaction(restored, sender), true);
     }
 });
@@ -285,8 +285,8 @@ test('the submission timeline ends at the first pending or failed step and keeps
     const [failed] = markReconciliationError(digest, 'certificate failed verification', [reported]);
     assert.deepEqual(submissionTimeline(failed).map((step) => [step.state, step.detail]),
         [['done', ''], ['failed', 'certificate failed verification']]);
-    const [rejected] = markSubmissionRejected(digest, 'nonce already used', [submitted]);
-    assert.deepEqual(submissionTimeline(rejected).map((step) => [step.label, step.state, step.detail]), [['rejected', 'failed', 'nonce already used']]);
+    const [rejected] = markSubmissionRejected(digest, 'position already used', [submitted]);
+    assert.deepEqual(submissionTimeline(rejected).map((step) => [step.label, step.state, step.detail]), [['rejected', 'failed', 'position already used']]);
 });
 
 test('only waiting rows owned by the current sender are reconciled', () => {
@@ -442,7 +442,7 @@ test('stored status and proof claims cannot stop reconciliation or authorize bad
 
             assert.ok(transaction);
             assert.equal(transaction.status, 'reconciling');
-            assert.equal(transaction.nonce, '2');
+            assert.equal(transaction.position, '2');
             assert.equal(transaction.finalizedHeight, null);
             assert.equal(transaction.finalizationObservedInMs, 250);
             assert.equal(transaction.proofObservedInMs, 300);
@@ -456,7 +456,7 @@ test('stored status and proof claims cannot stop reconciliation or authorize bad
 
 test('restore ignores missing or malformed chain claims while retaining valid local fields', () => {
     const local = {
-        sender, digest, to: recipient, value: '7', nonce: '2', submittedAt: 1_000,
+        sender, digest, to: recipient, value: '7', generation: '0', position: '2', submittedAt: 1_000,
     };
     const expected = restoreSubmittedTransaction(local);
     assert.ok(expected);
@@ -469,12 +469,12 @@ test('restore ignores missing or malformed chain claims while retaining valid lo
     }), expected);
 
     for (const invalid of [
-        { nonce: '-1' }, { nonce: '18446744073709551616' }, { nonce: '0'.repeat(1000) },
+        { generation: '-1' }, { generation: '18446744073709551616' }, { position: '-1' }, { position: '18446744073709551616' }, { position: '0'.repeat(1000) },
         { value: '18446744073709551616' }, { submittedAt: NaN }, { submittedAt: Infinity },
         { sender: 'invalid' }, { digest: '' },
     ]) {
         assert.equal(restoreSubmittedTransaction({ ...local, ...invalid }), null);
     }
-    assert.equal(restoreSubmittedTransaction({ ...local, nonce: '18446744073709551615' })?.nonce,
+    assert.equal(restoreSubmittedTransaction({ ...local, position: '18446744073709551615' })?.position,
         '18446744073709551615');
 });

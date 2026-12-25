@@ -3,14 +3,15 @@
 
 use ahash::AHashMap;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::transfers::{Plan, Selection};
 use commonware_parallel::Sequential;
 use commonware_storage::qmdb::any::batch::Slot;
 use constantinople_application::executor::{
     PreparedTransfer, TransferAccount, account_slots, starting_accounts,
 };
-use constantinople_primitives::{Account, AccountKey, Nonce};
+use constantinople_primitives::{Account, AccountKey};
 use std::{
     hint::black_box,
     time::{Duration, Instant},
@@ -31,11 +32,11 @@ const WARMUP: u32 = 3;
 const ITERS: u32 = 30;
 
 fn key(index: u64) -> AccountKey {
-    AccountKey::try_from(Sha256::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
+    AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
 /// `n` transfers with unique senders, to unique or shared recipients. When `stale_every > 0`,
-/// every `stale_every`-th transfer carries an already-consumed nonce. Verification rejects a body
+/// every `stale_every`-th transfer repeats a spent key. Verification rejects a body
 /// holding one, so only selection runs on those fixtures.
 fn fixture(n: usize, shared: bool, stale_every: usize) -> (State, Vec<PreparedTransfer>) {
     let mut state = State::with_capacity(2 * n);
@@ -48,24 +49,24 @@ fn fixture(n: usize, shared: bool, stale_every: usize) -> (State, Vec<PreparedTr
             key(u64::MAX - i)
         };
 
-        // A stale sender has already consumed nonce 0, and its transfer below reuses it.
-        let mut nonce = Nonce::default();
+        // A stale sender has already consumed position 0, and its transfer below reuses it.
+        let mut signing = constantinople_primitives::SigningState::INITIAL;
         if stale_every > 0 && (i as usize).is_multiple_of(stale_every) {
-            assert!(nonce.consume(0));
+            assert!(signing.apply(&constantinople_primitives::fixtures::key_use(0)));
         }
         state.insert(
             sender,
             Account {
+                signing,
                 balance: 1_000_000,
-                nonce,
                 tx_count: 0,
             },
         );
         transfers.push(PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(0),
             sender,
             recipient,
             value: 1 + i % 97,
-            nonce: 0,
         });
     }
     (state, transfers)

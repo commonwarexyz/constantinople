@@ -1,11 +1,8 @@
 use super::*;
 use crate::{
-    publisher::{
-        fixture::{Scheme, threshold},
-        sql::{
-            AccountMetaRow, BlockMetaRow, TxMetaRow, encode_account_meta_row,
-            encode_block_meta_row, encode_tx_meta_row,
-        },
+    publisher::sql::{
+        AccountMetaRow, BlockMetaRow, TxMetaRow, encode_account_meta_row, encode_block_meta_row,
+        encode_tx_meta_row,
     },
     store::store_client,
 };
@@ -18,26 +15,29 @@ use axum::{
 };
 use commonware_codec::Encode;
 use commonware_consensus::{
-    marshal::coding::types::coding_config_for_participants,
-    simplex::types::{Context as SimplexContext, Finalization, Finalize, Proposal},
+    simplex::{
+        marshal::coding::types::coding_config_for_participants,
+        types::{Context as SimplexContext, Proposal},
+    },
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{Committable as _, Digest as _, Digested, Signer as _};
-use commonware_cryptography_curve25519::signing as ed25519;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
     journal::contiguous::fixed::Config as JournalConfig,
     merkle::{Family as _, mem::Mem},
-    qmdb::{current::unordered::fixed::Db, floor::Proportional},
+    qmdb::current::unordered::fixed::Db,
     translator::TwoCap,
 };
-use commonware_utils::{NZU16, NZU64, NZUsize, iter::NonEmpty, non_empty_range};
+use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range};
 use constantinople_application::consensus::TransactionHistoryOperation;
 use constantinople_engine::types::{EngineBlock, EngineCodedBlock};
 use constantinople_primitives::{
-    Block, Header as BlockHeader, Nonce, Sealable, StateSyncProof, TRANSACTION_NAMESPACE,
-    TransactionHistoryEntry, TransactionPublicKey,
+    Block, Header as BlockHeader, Sealable, StateSyncProof, TRANSACTION_NAMESPACE, Transaction,
+    TransactionHistoryEntry,
+    epoch::{Identity, PrivateKey},
+    fixtures::Committee,
 };
 use exoware_sdk::StoreWriteBatch;
 use exoware_simulator::{AppState, RocksStore, connect_stack};
@@ -121,7 +121,7 @@ impl Fixture {
                 .push(
                     &simplex,
                     &keys::header_by_digest(header.seal()),
-                    &header.encode(),
+                    header.encode(),
                 )
                 .unwrap();
         }
@@ -129,8 +129,8 @@ impl Fixture {
             batch
                 .push(
                     &simplex,
-                    &keys::finalized_by_height(Height::new(height)),
-                    &chain.certificate(height),
+                    &keys::finalization_by_height(Height::new(height)),
+                    chain.certificate(height),
                 )
                 .unwrap();
         }
@@ -162,9 +162,8 @@ impl Fixture {
 
 struct Chain {
     headers: Vec<Header>,
-    commitments: Vec<EngineCommitment<Sha256, VerifyingKey>>,
-    schemes: Vec<Scheme>,
-    verifier: Scheme,
+    commitments: Vec<EngineCommitment<Blake3, Identity>>,
+    committees: Vec<Committee>,
 }
 
 // Append the exact operations whose canonical root is sealed into each header.
@@ -174,7 +173,7 @@ fn append_root<Op: Encode>(
     end: u64,
     floor: u64,
 ) -> Digest {
-    let hasher = commonware_storage::qmdb::hasher::<Sha256>();
+    let hasher = commonware_storage::qmdb::hasher::<Blake3>();
     let mut batch = memory.new_batch();
     for operation in operations {
         batch = batch.add(&hasher, &operation.encode());
@@ -198,19 +197,16 @@ fn state_boundaries(
     deterministic::Runner::default().start(|context| async move {
         let page_cache = CacheRef::new(NZU16!(88), NZUsize!(8));
         let mut db =
-            Db::<mmr::Family, _, AccountKey, Account, Sha256, TwoCap, 32, Sequential>::init(
+            Db::<mmr::Family, _, AccountKey, Account, Blake3, TwoCap, 32, Sequential>::init(
                 context,
                 commonware_storage::qmdb::current::Config {
-                    merkle_config: commonware_storage::merkle::full::Config {
-                        journal_partition: "browse-state-merkle".into(),
-                        metadata_partition: "browse-state-merkle-meta".into(),
-                        items_per_blob: NZU64!(11),
-                        write_buffer: NZUsize!(1024),
+                    merkle: commonware_storage::journal::authenticated::Config {
+                        partition: "browse-state-merkle-meta".into(),
+                        resident_height: Default::default(),
                         replay_buffer: NZUsize!(1024),
                         strategy: Sequential,
-                        page_cache: page_cache.clone(),
                     },
-                    journal_config: JournalConfig {
+                    log: JournalConfig {
                         partition: "browse-state-operations".into(),
                         items_per_blob: NZU64!(7),
                         page_cache,
@@ -219,30 +215,29 @@ fn state_boundaries(
                     },
                     grafted_metadata_partition: "browse-state-grafted-meta".into(),
                     translator: TwoCap,
-                    init_cache: None,
                     init_buffer: NZUsize!(4096),
-                    init_concurrency: (),
+                    init_concurrency: NZUsize!(1),
                 },
                 None,
             )
             .await
             .unwrap();
         let mut boundaries = Vec::with_capacity(counts.len());
-        let mut nonce = 0;
+        let mut history_index = 0;
         for count in counts {
-            nonce += count;
+            history_index += count;
             let mut batch = db.new_batch();
             if count > 0 {
                 batch = batch.write(
                     account,
                     Some(Account {
+                        signing: Default::default(),
                         balance: 100,
-                        nonce: Nonce::new(nonce, 0),
-                        tx_count: nonce,
+                        tx_count: history_index,
                     }),
                 );
             }
-            let batch = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let batch = batch.merkleize(&db).await.unwrap();
             let state_sync = StateSyncProof {
                 ops_root: batch.ops_root(),
                 witness: batch.ops_root_witness().clone(),
@@ -264,13 +259,12 @@ fn state_boundaries(
 impl Chain {
     async fn new(counts: impl IntoIterator<Item = u64>) -> Self {
         let counts = counts.into_iter().collect::<Vec<_>>();
-        let mut rng = StdRng::from_seed([42; 32]);
-        let (schemes, verifier) = threshold(&mut rng, b"constantinople_CONSENSUS", 4);
-        let coding = coding_config_for_participants(schemes.len() as u16);
-        let signer = ed25519::SigningKey::from_seed(7);
-        let sender = TransactionPublicKey::ed25519(signer.public_key());
-        let account = AccountKey::from_public_key(&sender);
-        let leader = ed25519::SigningKey::from_seed(9).public_key();
+        let last_epoch = (counts.len() as u64 + 1) / EPOCH_LENGTH;
+        let committees = (0..=last_epoch).map(Committee::new).collect::<Vec<_>>();
+        let coding = coding_config_for_participants(committees[0].signers.len() as u16);
+        let signer = constantinople_primitives::Wallet::new([7; 32]);
+        let account = signer.public_key();
+        let leader = PrivateKey::from_seed(9).public_key();
 
         // The deterministic runner must not inherit this Tokio task's cooperative budget.
         let state_counts = counts.clone();
@@ -280,7 +274,7 @@ impl Chain {
         let mut transactions = Mem::<mmr::Family, Digest>::new();
         append_root(
             &mut transactions,
-            &[TransactionHistoryOperation::<Sha256>::Commit(
+            &[TransactionHistoryOperation::<Blake3>::Commit(
                 None,
                 Location::new(0),
             )],
@@ -289,11 +283,11 @@ impl Chain {
         );
         let mut transaction_end = 1;
         let mut parent_transaction_start = 0;
-        let mut nonce = 0;
+        let mut history_index = 0;
         let mut headers: Vec<Header> = Vec::new();
         let mut commitments = Vec::new();
         let mut parent = Digest::EMPTY;
-        let mut parent_commitment = EngineCommitment::<Sha256, VerifyingKey>::from((
+        let mut parent_commitment = EngineCommitment::<Blake3, Identity>::from((
             Digest::EMPTY,
             Digest::EMPTY,
             Digest::EMPTY,
@@ -307,43 +301,41 @@ impl Chain {
             parent_transaction_start = transaction_end;
             let body = (0..count)
                 .map(|_| {
-                    let transaction = Transaction::<Digest>::new(
-                        sender.clone(),
-                        sender.clone(),
-                        NonZeroU64::MIN,
-                        nonce,
-                    )
-                    .seal_and_sign(
-                        &signer,
-                        TRANSACTION_NAMESPACE,
-                        &mut Sha256::default(),
-                    );
-                    nonce += 1;
-                    transaction
+                    Transaction::<Digest>::new(account, account, NonZeroU64::MIN)
+                        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+                        .unwrap()
                 })
                 .collect::<Vec<_>>();
             let mut operations = body
                 .iter()
                 .map(|transaction| {
-                    TransactionHistoryOperation::<Sha256>::Append(TransactionHistoryEntry {
+                    let index = history_index;
+                    history_index += 1;
+                    TransactionHistoryOperation::<Blake3>::Append(TransactionHistoryEntry {
                         digest: *transaction.message_digest(),
-                        sender_index: transaction.value().nonce,
-                        recipient_index: transaction.value().nonce,
+                        sender_index: index,
+                        recipient_index: index,
                     })
                 })
                 .collect::<Vec<_>>();
-            operations.push(TransactionHistoryOperation::<Sha256>::Commit(
+            operations.push(TransactionHistoryOperation::<Blake3>::Commit(
                 None,
                 Location::new(floor),
             ));
             transaction_end += operations.len() as u64;
             let transactions_root =
                 append_root(&mut transactions, &operations, transaction_end, floor);
+            let epoch = height / EPOCH_LENGTH;
+            let view = if epoch == 0 {
+                height
+            } else {
+                height % EPOCH_LENGTH + 1
+            };
             let header = BlockHeader {
                 context: SimplexContext {
-                    round: Round::new(Epoch::zero(), View::new(height)),
+                    round: Round::new(Epoch::new(epoch), View::new(view)),
                     leader: leader.clone(),
-                    parent: (View::new(height - 1), parent_commitment),
+                    parent: (View::new(view - 1), parent_commitment),
                 },
                 parent,
                 height,
@@ -351,10 +343,11 @@ impl Chain {
                 state_root,
                 state_range: non_empty_range!(state_start, state_end),
                 transactions_root,
+                next_epoch: is_boundary(height).then(|| committees[epoch as usize + 1].checkpoint),
                 transactions_range: non_empty_range!(floor, transaction_end),
             };
-            let block: EngineBlock<Sha256, VerifyingKey> = Block::new(header, body, state_sync)
-                .seal(&mut Sha256::default())
+            let block: EngineBlock<Blake3, Identity> = Block::new(header, body, state_sync)
+                .seal(&mut Blake3::default())
                 .into();
             let coded = EngineCodedBlock::encode(
                 Digested::precomputed(block.clone(), *block.seal()),
@@ -370,8 +363,7 @@ impl Chain {
         Self {
             headers,
             commitments,
-            schemes,
-            verifier,
+            committees,
         }
     }
 
@@ -383,34 +375,29 @@ impl Chain {
         let header = self.header(height);
         let commitment = self.commitments[height as usize - 1];
         let proposal = Proposal::new(header.context.round, header.context.parent.0, commitment);
-        let votes = self
-            .schemes
-            .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
-            .collect::<Vec<_>>();
-        let proof = Finalization::from_finalizes(
-            &self.verifier,
-            NonEmpty::try_new(votes.iter()).unwrap(),
-            &Sequential,
-        )
-        .unwrap();
+        let proof = self.committees[(height / EPOCH_LENGTH) as usize].finalize(proposal);
         let certified =
-            CertifiedHeader::<Sha256, VerifyingKey>::decode((commitment, header.clone()).encode())
+            CertifiedHeader::<Blake3, Identity>::decode((commitment, header.clone()).encode())
                 .unwrap();
         Certificate::new(proof, certified).unwrap().encode()
     }
 
     fn assert_batch(&self, response: &proto::WatchBlocksResponse, head: u64, lowest: u64) {
         let certificate =
-            Certificate::decode_cfg(Bytes::copy_from_slice(&response.certificate), &((), ()))
+            Certificate::decode_cfg(Bytes::copy_from_slice(&response.certificate), &(4, ()))
                 .unwrap();
-        assert!(certificate.proof.verify(
-            &mut StdRng::from_seed([43; 32]),
-            &self.verifier,
-            &Sequential
-        ));
+        assert!(
+            certificate.finalization.verify(
+                &mut StdRng::from_seed([43; 32]),
+                &self.committees[(head / EPOCH_LENGTH) as usize]
+                    .checkpoint
+                    .verifier()
+                    .unwrap(),
+                &Sequential
+            )
+        );
         assert_eq!(
-            certificate.proof.proposal.payload,
+            certificate.finalization.proposal.payload,
             self.commitments[head as usize - 1]
         );
         assert_eq!(certificate.header.header(), self.header(head));
@@ -511,11 +498,14 @@ async fn shared_publication_batch_catches_up_by_certified_height_without_losing_
     let fixture = Fixture::open().await;
     let chain = Chain::new(std::iter::repeat_n(0, 4163)).await;
     fixture.rows(&chain, 1..=4163).await;
-    let certificates = (64..=4096)
+    let certificates = (64..EPOCH_LENGTH)
         .step_by(64)
-        .chain([4160, 4163])
+        .chain((EPOCH_LENGTH - 1..4163).step_by(64))
+        .chain([4163])
         .collect::<Vec<_>>();
-    fixture.evidence(&chain, 1..=4163, certificates).await;
+    fixture
+        .evidence(&chain, 1..=4163, certificates.iter().copied())
+        .await;
     assert!(
         fixture
             .explorer
@@ -531,14 +521,14 @@ async fn shared_publication_batch_catches_up_by_certified_height_without_losing_
 
     let mut after = 0;
     let mut delivered = Vec::new();
-    while after < 4163 {
+    for expected in certificates {
         let (head, event) = fixture
             .explorer
             .block_event(Some(after))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(head, (after + 64).min(4163));
+        assert_eq!(head, expected);
         chain.assert_batch(&event, head, after.max(1));
         assert_eq!(event.sequence_number, sequence);
         if after > 0 {
@@ -548,7 +538,7 @@ async fn shared_publication_batch_catches_up_by_certified_height_without_losing_
             );
         }
         let certificate =
-            Certificate::decode_cfg(Bytes::copy_from_slice(&event.certificate), &((), ())).unwrap();
+            Certificate::decode_cfg(Bytes::copy_from_slice(&event.certificate), &(4, ())).unwrap();
         let rows = event
             .headers
             .iter()
@@ -634,7 +624,7 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
     assert_eq!(event.sequence_number, sequence);
     assert_eq!(chain.header(1).timestamp, chain.header(2).timestamp);
     let certificate =
-        Certificate::decode_cfg(Bytes::copy_from_slice(&event.certificate), &((), ())).unwrap();
+        Certificate::decode_cfg(Bytes::copy_from_slice(&event.certificate), &(4, ())).unwrap();
     let mut returned = event
         .headers
         .iter()
@@ -660,7 +650,7 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
         1
     );
     let floors = fixture.reads.sql_floors.lock().unwrap().clone();
-    assert!(floors.iter().any(|floor| *floor == Some(sequence)));
+    assert!(floors.contains(&Some(sequence)));
     if let Some(path) = std::env::var_os("EXPLORER_FEED_FIXTURE_PATH") {
         let (_, after_zero) = fixture
             .explorer
@@ -674,12 +664,12 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
         let empty = Chain::new([0]).await;
         let conflicting = Chain::new([1]).await;
         assert_eq!(
-            empty.verifier.identity().encode(),
-            chain.verifier.identity().encode()
+            empty.committees[0].checkpoint.encode(),
+            chain.committees[0].checkpoint.encode()
         );
         assert_eq!(
-            conflicting.verifier.identity().encode(),
-            chain.verifier.identity().encode()
+            conflicting.committees[0].checkpoint.encode(),
+            chain.committees[0].checkpoint.encode()
         );
         let empty_first = proto::WatchBlocksResponse {
             certificate: empty.certificate(1).to_vec(),
@@ -692,8 +682,18 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
         empty.assert_batch(&empty_first, 1, 1);
         conflicting.assert_batch(&conflicting_first, 1, 1);
         assert_ne!(first.certificate, conflicting_first.certificate);
+        // Export two signed handoffs and a target for each successor.
+        let transitions = Chain::new(std::iter::repeat_n(0, (2 * EPOCH_LENGTH) as usize)).await;
+        let certificates = [
+            EPOCH_LENGTH - 1,
+            EPOCH_LENGTH,
+            2 * EPOCH_LENGTH - 1,
+            2 * EPOCH_LENGTH,
+        ]
+        .map(|height| hex(&transitions.certificate(height)));
         let export = serde_json::json!({
-            "verificationMaterial": hex(&chain.verifier.identity().encode()),
+            "verificationMaterial": hex(&chain.committees[0].checkpoint.encode()),
+            "transitions": certificates,
             "afterZero": feed_json(&after_zero),
             "bootstrap": feed_json(&bootstrap),
             "resumed": feed_json(&event),
@@ -708,19 +708,105 @@ async fn bootstrap_and_resume_ignore_sql_counts_and_preserve_advancing_floors() 
 }
 
 #[tokio::test]
-async fn sparse_certificates_enforce_the_4096_height_gap() {
+async fn resumed_feed_delivers_the_signed_boundary_before_the_next_epoch() {
+    let fixture = Fixture::open().await;
+    let chain = Chain::new(std::iter::repeat_n(0, EPOCH_LENGTH as usize)).await;
+    let last = EPOCH_LENGTH - 1;
+    let after = last - 1;
+
+    // The later certificate already exists when the client reconnects.
+    // Its ancestry contains the boundary, but cannot authenticate a new key.
+    fixture.rows(&chain, after..=EPOCH_LENGTH).await;
+    fixture.evidence(&chain, after..=last, [EPOCH_LENGTH]).await;
+    fixture.publish(&chain, after..=EPOCH_LENGTH).await;
+    assert!(
+        fixture
+            .explorer
+            .block_event(Some(after))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Only the signed boundary supplies the next verifier to the stream.
+    fixture.evidence(&chain, [], [last]).await;
+    let mut checkpoint = chain.committees[0].checkpoint;
+    for expected in [last, EPOCH_LENGTH] {
+        let (head, event) = fixture
+            .explorer
+            .block_event(Some(expected - 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, expected);
+        chain.assert_batch(&event, head, head - 1);
+        let verified = constantinople_account_proof::finality::verify_finalization(
+            checkpoint,
+            &event.certificate,
+        )
+        .unwrap();
+        if head == last {
+            checkpoint = verified.header.next_epoch.unwrap();
+        }
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn handoffs_require_the_published_boundary_at_every_epoch() {
+    let fixture = Fixture::open().await;
+    let chain = Chain::new(std::iter::repeat_n(0, 2 * EPOCH_LENGTH as usize)).await;
+    let first = EPOCH_LENGTH - 1;
+    let second = first + EPOCH_LENGTH;
+
+    // A signed but unpublished boundary and a published gap both fail closed.
+    fixture.evidence(&chain, [], [second]).await;
+    assert!(fixture.explorer.epoch_handoffs(0, 2).await.is_err());
+    fixture.publish(&chain, [first, second]).await;
+    assert!(fixture.explorer.epoch_handoffs(0, 2).await.is_err());
+
+    // Each direct proof authorizes the verifier used on the next proof.
+    fixture.evidence(&chain, [], [first]).await;
+    let proofs = fixture.explorer.epoch_handoffs(0, 2).await.unwrap();
+    let mut checkpoint = chain.committees[0].checkpoint;
+    for (raw, height) in proofs.iter().zip([first, second]) {
+        let verified =
+            constantinople_account_proof::finality::verify_finalization(checkpoint, raw).unwrap();
+        assert_eq!(verified.header.height, height);
+        checkpoint = verified.header.next_epoch.unwrap();
+    }
+    assert_eq!(checkpoint, chain.committees[2].checkpoint);
+    assert!(fixture.explorer.epoch_handoffs(0, 0).await.is_err());
+    assert!(fixture.explorer.epoch_handoffs(0, 8).await.is_err());
+    assert!(fixture.explorer.epoch_handoffs(u64::MAX, 1).await.is_err());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn sparse_block_proofs_enforce_the_4096_header_limit() {
     let chain = Chain::new(std::iter::repeat_n(0, 4098)).await;
     for (head, allowed) in [(4097, true), (4098, false)] {
         let fixture = Fixture::open().await;
         fixture.rows(&chain, 1..=4098).await;
         fixture.evidence(&chain, 1..=4098, head..=4098).await;
         fixture.publish(&chain, 1..=4098).await;
-        let result = fixture.explorer.block_event(Some(1)).await;
+        // A historical lookup can use a remote descendant. A resumed stream
+        // always stops at the next signed boundary.
+        let result = block(
+            &fixture.explorer,
+            proto::GetBlockRequest {
+                height: 2,
+                ..Default::default()
+            },
+        )
+        .await;
         if allowed {
-            let (height, event) = result.unwrap().unwrap();
-            assert_eq!(height, head);
-            chain.assert_batch(&event, head, 1);
-            assert_eq!(event.headers.len(), 4096);
+            let bundle = result.unwrap();
+            assert_eq!(bundle.headers.len(), 4096);
+            assert_eq!(
+                bundle.headers.last().unwrap(),
+                &chain.header(1).encode().to_vec()
+            );
         } else {
             assert_eq!(result.unwrap_err().0, ErrorCode::ResourceExhausted);
         }
@@ -751,7 +837,7 @@ async fn missing_or_wrong_ancestors_and_mismatched_publications_fail_closed() {
         .push(
             &simplex,
             &keys::header_by_digest(chain.header(2).seal()),
-            &chain.header(1).encode(),
+            chain.header(1).encode(),
         )
         .unwrap();
     batch.commit(&fixture.client).await.unwrap();
@@ -765,8 +851,8 @@ async fn missing_or_wrong_ancestors_and_mismatched_publications_fail_closed() {
     batch
         .push(
             &simplex,
-            &keys::finalized_by_height(Height::new(3)),
-            &chain.certificate(2),
+            &keys::finalization_by_height(Height::new(3)),
+            chain.certificate(2),
         )
         .unwrap();
     batch.commit(&fixture.client).await.unwrap();
@@ -808,7 +894,7 @@ async fn oversized_certificates_and_ancestor_headers_are_rejected_before_decodin
     batch
         .push(
             &simplex,
-            &keys::finalized_by_height(Height::new(2)),
+            &keys::finalization_by_height(Height::new(2)),
             certificate,
         )
         .unwrap();
@@ -930,8 +1016,7 @@ async fn generated_search_returns_one_match_and_validates_byte_width() {
         encode_account_meta_row(AccountMetaRow {
             account: [0xab; 32],
             balance: 1,
-            nonce_base: 0,
-            nonce_bitmap: 0,
+            generation: 0,
             qmdb_location: 1,
             tx_count: 0,
             write_height: 1,

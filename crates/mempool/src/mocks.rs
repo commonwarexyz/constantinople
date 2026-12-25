@@ -2,7 +2,7 @@
 
 use crate::TransactionSource;
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal::Update, types::Round};
+use commonware_consensus::{Reporter, simplex::marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_utils::Acknowledgement;
 use constantinople_primitives::{Header, LazySignedTransaction, VerifiedTransaction};
@@ -121,58 +121,59 @@ mod tests {
         simplex::types::Context,
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::{Digest, Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::{Digest, Signer, blake3};
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_utils::non_empty_range;
     use constantinople_primitives::{
-        Header, Transaction, TransactionPublicKey, VerifiedTransaction,
+        Header, Transaction, VerifiedTransaction,
+        epoch::{Identity, PrivateKey},
     };
     use core::num::NonZeroU64;
     use rand::{SeedableRng, rngs::StdRng};
 
     const NAMESPACE: &[u8] = b"mempool-test";
 
-    fn sign_tx(key: &ed25519::SigningKey, nonce: u64) -> VerifiedTransaction<sha256::Sha256> {
-        let hasher = &mut sha256::Sha256::default();
-        let public_key = TransactionPublicKey::ed25519(key.public_key());
+    fn sign_tx(key: &constantinople_primitives::Wallet) -> VerifiedTransaction<Blake3> {
+        let hasher = &mut Blake3::default();
+        let public_key = key.public_key();
         Transaction::new(
-            public_key.clone(),
+            public_key,
             public_key,
             NonZeroU64::new(1).expect("test value should be non-zero"),
-            nonce,
         )
         .seal_and_sign(key, NAMESPACE, hasher)
+        .unwrap()
     }
 
-    fn test_context() -> Context<sha256::Digest, ed25519::VerifyingKey> {
+    fn test_context() -> Context<blake3::Digest, Identity> {
         let mut rng = StdRng::from_seed([3; 32]);
-        let leader = ed25519::SigningKey::random(&mut rng).public_key();
+        let leader = PrivateKey::random(&mut rng).public_key();
         Context {
             round: Round::new(Epoch::zero(), View::zero()),
             leader,
-            parent: (View::zero(), sha256::Digest::EMPTY),
+            parent: (View::zero(), blake3::Digest::EMPTY),
         }
     }
 
     #[test]
     fn static_source_drains_batches_in_order() {
-        let mut rng = StdRng::from_seed([9; 32]);
-        let key = ed25519::SigningKey::random(&mut rng);
-        let tx1 = sign_tx(&key, 0);
-        let tx2 = sign_tx(&key, 1);
-        let mut source =
-            StaticTransactionSource::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::new(
-                vec![vec![tx1.clone()], vec![tx2]],
-            );
+        let key = constantinople_primitives::fixtures::wallet(9);
+        let tx1 = sign_tx(&key);
+        let tx2 = sign_tx(&key);
+        let mut source = StaticTransactionSource::<blake3::Digest, Identity, Blake3>::new(vec![
+            vec![tx1.clone()],
+            vec![tx2],
+        ]);
         let parent = Header {
             context: test_context(),
-            parent: sha256::Digest::EMPTY,
+            parent: blake3::Digest::EMPTY,
             height: 0,
             timestamp: 0,
-            state_root: sha256::Digest::EMPTY,
+            state_root: blake3::Digest::EMPTY,
             state_range: non_empty_range!(0, 1),
-            transactions_root: sha256::Digest::EMPTY,
+            transactions_root: blake3::Digest::EMPTY,
+            next_epoch: None,
             transactions_range: non_empty_range!(0, 1),
         };
 
@@ -184,7 +185,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].get(), Some(&tx1));
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].get().map(|tx| tx.value().nonce), Some(1));
+        assert_eq!(second[0].get().map(|tx| tx.value().key.position), Some(1));
         assert!(third.is_empty());
     }
 }

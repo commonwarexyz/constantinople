@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+commonware-stream-wots-c.workspace = true
 # Workspace
 constantinople-engine.workspace = true
 constantinople-indexer.workspace = true
@@ -22,28 +23,27 @@ constantinople-application.workspace = true
 
 # Commonware
 commonware-actor.workspace = true
-commonware-allocator.workspace = true
+commonware-allocator = { workspace = true, features = ["mailloc"] }
 commonware-p2p.workspace = true
 commonware-glue.workspace = true
 commonware-codec.workspace = true
 commonware-formatting.workspace = true
 commonware-utils.workspace = true
 commonware-macros.workspace = true
-commonware-runtime = { workspace = true, features = ["mimalloc"] }
+commonware-runtime = { workspace = true, features = ["mailloc"] }
 commonware-deployer.workspace = true
 commonware-parallel.workspace = true
 commonware-consensus.workspace = true
 commonware-storage.workspace = true
-commonware-stream.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-curve25519.workspace = true
+commonware-cryptography-blake3.workspace = true
 
 # Other
 ahash.workspace = true
 axum.workspace = true
 clap = { workspace = true, features = ["derive", "std"] }
 bytes.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -55,7 +55,8 @@ tracing-subscriber.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
-tower = { workspace = true, features = ["util"] }
+constantinople-primitives = { workspace = true, features = ["test-utils"] }
+commonware-runtime = { workspace = true, features = ["test-utils"] }
 
 [[bin]]
 name = "constantinople"

@@ -74,10 +74,12 @@ Combined account reads use those locations for one multi-proof and fetch the
 signed transaction bodies with a batch of digest-keyed `tx_meta` lookups.
 
 Transaction-history appends contain the message digest followed by two
-big-endian `u64` indices. With SHA-256 this is a 48-byte value. Account values
-contain balance, nonce base, nonce bitmap, and transaction count, each encoded
-as a big-endian `u64`, for 32 bytes. The publisher indexes the captured values;
-it does not reconstruct authenticated indices from SQL.
+big-endian `u64` indices. With BLAKE3 this is a 48-byte value. Account values
+take [216 bytes](../primitives/README.md#account-state). The first three
+big-endian `u64` fields supply the balance, transaction count and wallet
+generation in `account_meta`. Activity rows identify the sender's generation
+and signing position. The publisher reads the history indices from the
+captured appends.
 
 Account pages bind a retained account update to its inclusion block through
 parent headers and the block's state append interval. The account proof's
@@ -85,7 +87,7 @@ parent headers and the block's state append interval. The account proof's
 value in a later block. It does not establish the latest value at the certificate.
 The authenticated account count fixes a complete history interval. The first
 page ends at that count; every page returns exactly the indices
-`[max(0, end - 10), end)` in descending order. A next cursor is the eight-byte
+`[max(0, end - 50), end)` in descending order. A next cursor is the eight-byte
 big-endian lower endpoint and exists only when that endpoint is nonzero.
 Subsequent requests pin `at`, `digest`, and `account_location` from the first
 response.
@@ -117,7 +119,16 @@ without requiring a height certificate. Height/latest reads start from a
 finalization certificate, verify the commitment/header relationship, and fetch
 the full body only when requested. A height finalized through a descendant
 certificate, or backfilled after downtime, may have no certificate available at
-capture. Combined explorer reads assemble a descendant certificate and the
+capture. An epoch boundary always requires its own finalization. The indexer
+waits for marshal to obtain it, then stores the quorum signatures, signer paths
+and certified header in the Simplex height index.
+
+`GetEpochHandoffs` reads up to seven consecutive boundaries. It uses two
+parallel `GetMany` calls for the certificates and their publication markers,
+checks that their digests agree and returns them in epoch order. The QMDB and
+SQL adapters batch range reads with `RangeMany`.
+
+Combined explorer reads assemble a descendant certificate and the
 parent-header chain using batched SQL digest lookups. The browser verifies
 every link and proves the requested transactions against the certified QMDB
 root. Missing proof inputs remain retryable while their uploads catch up.
@@ -146,33 +157,42 @@ root. Missing proof inputs remain retryable while their uploads catch up.
   a verified finalized header. Establishing the exact inclusion height also
   requires authenticating that the location belongs to that block's new appends.
   Latest-finalized-height is derived from the Simplex finalization height index.
-- `[[bin]] chain-indexer` requires `--features chain-indexer`. It wraps
-  `exoware_simulator::server::run` for local development and deployer-managed remote bundles.
+- `[[bin]] chain-indexer` requires `--features chain-indexer`. It serves Exoware’s
+  RocksDB simulator. The table cache allows 16,384 open files. Set the process
+  limit higher before starting it, for example with `ulimit -n 65536`.
 - `[[bin]] explorer-indexer` serves certified block ancestry, indexed search,
   transaction submission, and the combined proof reads below. SQL, QMDB,
   and Store protocols remain internal to the service.
 
 ## Explorer service
 
-Run `explorer-indexer --store-url http://127.0.0.1:8090
+Run `explorer-indexer --batch-page-reads --store-url http://127.0.0.1:8090
 --relayer-url http://127.0.0.1:8080`. It listens on `0.0.0.0:8092` by default.
 `--host`, `--port`, and `--metrics-port` configure its listeners. `/health`
 and `/ready` report successful startup; `/metrics` shares the application
 listener unless a separate metrics port is configured.
 
-Deployer mode accepts `--hosts hosts.yaml --config config.yaml` with:
+Generated deployments with a bundled Store enable `--batch-page-reads` or
+`batch_page_reads: true` in YAML. This groups a page’s transaction locations
+into one QMDB multiproof and its digests into one SQL lookup. External Stores
+default to smaller parallel batches so a Store that reads keys serially can
+work on several requests at once. A CLI Store URL override discards the YAML
+read policy and credentials.
+
+In deployer mode, pass `--hosts hosts.yaml --config config.yaml`. A sample
+`config.yaml` follows.
 
 ```yaml
 port: 8092
 metrics_port: 9090
 store_url: http://chain-indexer:8090
+batch_page_reads: true
 api_key: store-read-key
 relayer_url: http://relayer:8080
 ```
 
-Named HTTP hosts in both service URLs resolve through the hosts file. A CLI
-`--store-url` override drops the YAML Store credential. `relayer_url` is
-optional; submission returns `unavailable` without it. The Store key is used
+Named HTTP hosts in both service URLs resolve through the hosts file.
+Without `relayer_url`, submission returns `unavailable`. The Store key is used
 only for Store requests.
 
 The service is `constantinople.explorer.v1.ExplorerService`. Its authoritative
@@ -201,7 +221,7 @@ The server prefers the newest certificate within the next 64 heights. If none
 exists there, it selects the nearest later certificate, allowing sparse
 certification to cover multiple blocks. A gap exceeding 4096 heights returns
 `resource_exhausted`; it never resets the cursor. Encoded headers are limited to
-512 bytes each, certificates to 16 KiB, and each response to 3 MiB. SQL supplies
+512 bytes each, certificates to 1 MiB, and each response to 3 MiB. SQL supplies
 only header lookup hints under the publication sequence floor. Clients derive
 block counts and proposal timestamps from authenticated headers. Caught-up
 streams poll every 250 ms; each read attempt times out after 10 seconds. An
@@ -216,14 +236,12 @@ are navigation hints; destination views verify their certificates and proofs.
 `/transactions` endpoint, without redirects or retries. A complete upstream reply
 retains its HTTP status, body, and content type, and recognized outcomes have typed
 fields. A finalization report for a single transaction may include transaction evidence
-hex-encoded. It is forwarded unverified as a typed `ProofBundle` when it decodes, is at
-most 16 KiB, and fits the 64 KiB reply bound together with the upstream body. Evidence that
-fails these checks is omitted from an otherwise unchanged report.
-An incomplete reply or transport failure carries an ambiguous outcome,
-because the transaction may have reached the relayer. Batch size is limited to 4 MiB plus
-the five-byte batch prefix, and upstream replies to 64 KiB. The transport bounds
-encoded request bodies and messages to 8 MiB and decoder element memory to 256 KiB.
-Its 11-second deadline includes request receipt and handler execution. A transport
+encoded in hex. The proxy forwards a decoded `ProofBundle` up to 1,040 KiB
+when it fits alongside the upstream body within 3,121 KiB. The browser checks it.
+An incomplete reply or transport failure leaves delivery uncertain. The relayer
+request has an 11-second deadline and permits a 4 MiB batch plus a five-byte
+length prefix. The RPC transport limits messages to 8 MiB, decoder element
+memory to 256 KiB and the request duration to 30 seconds. A transport
 deadline or client cancellation may end the RPC before an ambiguous reply can be
 sent; callers must treat that error as uncertain delivery too.
 
@@ -233,6 +251,10 @@ Proof responses use protobuf bytes for certificates, headers, transaction bodies
 and QMDB proofs; heights, locations, and sequence numbers use `uint64`. The schema
 represents account cursors and block offsets separately. All application requests
 use ConnectRPC; health, readiness, and metrics remain ordinary HTTP endpoints.
+
+A transaction lookup reads its signed body, height and location from one
+metadata row. The proof must bind the requested digest to that location, and
+the body must hash to the same digest.
 
 Block reads discover transaction digests from consecutive QMDB operations,
 then fetch bodies through the digest primary key. A later certificate can cover

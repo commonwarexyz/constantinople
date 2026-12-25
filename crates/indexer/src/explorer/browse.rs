@@ -58,16 +58,22 @@ impl Explorer {
             if height >= published.height {
                 return Ok(None);
             }
-            // Height bounds survive grouped Store publication. Prefer a full
-            // small batch, but let a sparse certificate bridge a larger gap.
-            let upper = height.saturating_add(TARGET_PAGE).min(published.height);
+            // A later committee cannot authenticate its own super root.
+            // End the batch at the outgoing committee's direct certificate.
+            //
+            //     after 254 -> cert 255 + next root -> cert 256 or later
+            let first = height + 1;
+            let last = boundary_height(first / EPOCH_LENGTH)
+                .unwrap_or(u64::MAX)
+                .min(published.height);
+            let upper = height.saturating_add(TARGET_PAGE).min(last);
             match self
-                .anchor_between(&published, height + 1, upper, None, true)
+                .anchor_between(&published, first, upper, None, true)
                 .await?
             {
                 Some(anchor) => Some(anchor),
-                None if upper < published.height => {
-                    self.anchor_between(&published, upper + 1, published.height, None, false)
+                None if upper < last => {
+                    self.anchor_between(&published, upper + 1, last, None, false)
                         .await?
                 }
                 None => None,
@@ -86,9 +92,6 @@ impl Explorer {
         // certificate or uploaded header. Bootstrap needs only the head's parent.
         let first = after.map_or(height, |after| after + 1);
         let reads = Box::pin(async {
-            if after.is_some_and(|after| height - after > MAX_HEADERS) {
-                return Err(Failure::limit("certificate gap exceeds 4096 heights"));
-            }
             if anchor.header.encode().len() > MAX_HEADER_BYTES {
                 return Err(Failure::limit("certified header exceeds 512 bytes"));
             }

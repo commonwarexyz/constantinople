@@ -9,18 +9,14 @@ mod traces;
 
 use crate::{config::IndexerConfig, run::CriticalTask};
 use budget::{FINALIZED_UPLOAD_AMPLIFICATION, FINALIZED_UPLOAD_BUDGET_QUANTUM_BYTES, UploadBudget};
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256::Sha256};
-use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_cryptography_blake3::Blake3;
 use commonware_parallel::Rayon;
 use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Strategizer as _, Supervisor as _,
     tokio::Context as RuntimeContext,
 };
 use constantinople_application::consensus::FinalizedHookFn;
-use constantinople_engine::{
-    ThresholdScheme,
-    types::{EngineBlock, EngineCommitment, FinalizationReader},
-};
+use constantinople_engine::types::{EngineBlock, EngineCommitment, FinalizationReader};
 use constantinople_indexer::{
     CertificateReporter, Publisher, StoreClientBuildError,
     namespaces::{
@@ -32,6 +28,7 @@ use constantinople_indexer::{
         qmdb::{CapturedFinalizedUpload, PublishError, QueuedFinalizedUpload},
     },
 };
+use constantinople_primitives::epoch::{Identity, LightVerifier, VoteTree};
 use consumer::{FinalizedUploadConsumer, FinalizedUploadMetrics};
 use payloads::PayloadStore;
 use producer::{FinalizedCaptureMetrics, FinalizedUploadProducer};
@@ -54,15 +51,13 @@ const DURATION_BUCKETS: [f64; 27] = [
     0.5, 0.63, 0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
-type EngineCertReporter =
-    CertificateReporter<Sha256, VerifyingKey, ThresholdScheme<VerifyingKey, MinSig>>;
-type EnginePublisher = Publisher<Sha256, VerifyingKey>;
-type EngineQueuedUpload = QueuedFinalizedUpload<Sha256, VerifyingKey, MinSig>;
-type EngineCapturedUpload = CapturedFinalizedUpload<Sha256, VerifyingKey, MinSig>;
+type EngineCertReporter = CertificateReporter<Blake3, Identity, LightVerifier>;
+type EnginePublisher = Publisher<Blake3, Identity>;
+type EngineQueuedUpload = QueuedFinalizedUpload<Blake3, Identity, VoteTree>;
+type EngineCapturedUpload = CapturedFinalizedUpload<Blake3, Identity, VoteTree>;
 type FinalizedPayloads = PayloadStore<RuntimeContext>;
-type EngineFinalizationReader = FinalizationReader<Sha256, VerifyingKey, MinSig>;
-type ValidatorFinalizedHook =
-    FinalizedHookFn<EngineCommitment<Sha256, VerifyingKey>, Sha256, VerifyingKey>;
+type EngineFinalizationReader = FinalizationReader<Blake3, Identity, VoteTree>;
+type ValidatorFinalizedHook = FinalizedHookFn<EngineCommitment<Blake3, Identity>, Blake3, Identity>;
 
 /// Saturating conversion for gauge increments and decrements.
 fn metric_i64(value: u64) -> i64 {

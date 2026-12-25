@@ -1,10 +1,326 @@
 # Performance
 
-This document describes how a Constantinople fleet performs under the configurations `deploy.sh`
-produces and explains why, so you can pick a configuration and know what to expect from it. Every
-figure comes from runs in November 2026, all but one on 50-validator fleets on AWS, and is quoted
-with the conditions it ran under. Figures marked *derived* are arithmetic on measured values.
-Explanations marked *inferred* fit the measurements but were not tested on their own.
+## Packed W512 payments on 50 US validators
+
+All 50 validators and the relayer applied **596,203,514 payments in 600
+seconds**. The final eight minutes averaged **1,001,684 TPS**. Five of
+the ten individual minutes exceeded one million. The comparison uses the
+full ten minutes of each deployment.
+
+| Metric | Previous proposal encoding | Packed proposals and faster account lookup |
+|---|---:|---:|
+| Applied payments per second | 951,007 | 993,673 |
+| Proposal bytes per payment | 336.11 | 310.11 |
+| Payments per block | 23,801 | 25,796 |
+| Milliseconds per block | 25.027 | 25.961 |
+| Public submissions with verified proofs | 1,874 of 1,875 | 1,874 of 1,875 |
+
+Both deployments used 8,000,000-byte blocks, 25 voters in Virginia and
+25 in Oregon, an Ohio relay and one Virginia proposer across epochs.
+The generators replayed a synthetic USDC activity pattern across 829,893
+wallets with eight spending slots each. Each of 576 streams sent 1,600
+individually signed payments per request and waited for its receipt.
+Signing happened before the clock started. Equal amounts and grouping
+payments by sender help this encoding.
+
+Both runs used instrumented builds with the December W512 library,
+12 views of lookahead and experimental quarter-rate account compaction.
+The earlier encoding already reused adjacent senders and labels. The
+4.49% gain compares those two builds. The repository's default storage
+policy and rotating leaders were outside this comparison.
+
+## One million signed payments per second across 50 US validators
+
+All 50 voting validators and the relayer applied **273,935,233 payments in
+266.754 seconds**, or **1,026,922 payments per second**. The largest encoded
+block used 7,998,148 of the allowed 8,000,000 bytes. The slowest rolling
+30-second interval averaged 1,003,416 TPS. Over five seconds the low was 910,083 TPS.
+
+This workload reuses accounts. Each of 576 streams made eight trips around
+a ring of 200 wallets per batch. That gave 115,200 active bulk wallets and
+1,600 signed transfers per batch. Each transfer had its own WOTS+C signature
+and history entry. A wallet could send and receive eight times in a block
+with one final state write. More distinct senders require more state work.
+
+### How the network rate was measured
+
+On December 22, 2026, the controller selected heights 3,584 through 16,383
+before releasing the clients. The 12,800 blocks covered 50 complete epochs,
+including 425 empty blocks and all 50 changes of leader. Each validator led
+once. Every replica saw all 50 peers in every load sample.
+
+Each replica logged the block digest, parent, state root, history root,
+encoded size and transfer count after applying each finalized block.
+The logs agreed through height 16,528. We counted each transfer once.
+All three clocks started when the first replica applied height 3,583.
+Only the end time changed.
+
+| End of measurement | Payments per second |
+|---|---:|
+| Last replica applies height 16,383 | 1,026,922 |
+| Last replica applies four more blocks | 1,025,327 |
+| All replicas apply at least six more blocks and report storage progress through 16,383 | 1,025,031 |
+
+The last row uses Marshal's processed height. No payments from the extra
+blocks enter either extended measurement.
+
+The benchmark binaries logged submission identifiers and ledger entries.
+All 171,209 bulk batches in the window matched their original submissions
+and finalization replies. A separate verifier checked all 833 public receipts
+against the signed payment, finalization certificate and history proof.
+Vote counters showed activity in all 2,500 voter-epoch pairs and both
+notarization and finalization votes in 2,462. Counters reset at epoch
+boundaries, so samples can miss votes.
+
+### Keeping new leaders supplied
+
+The relayer can queue new background batches with the incoming leader
+before the current term ends. Peers buffer early votes and certificates
+for verification after the previous boundary is durable. The first block
+carried bulk payments in 45 of the 50 epochs.
+
+The proposer records history positions while selecting transfers. Followers
+can decode and plan a finalized body while applying a previous block.
+State reads and writes stay ordered. A separate worker pool lets signature
+checks run alongside execution.
+
+In a separate comparison over 12 epochs, the original validator at
+`e0de786` averaged 742,263 TPS. Its first block carried bulk payments in
+one epoch, and a skipped turn left an 8.38-second gap between block headers.
+An intermediate build averaged 1,039,969 TPS and started all 12 epochs with
+bulk payments. Both used the same machines, live signer, workload, pacing
+and local peer discovery settings. The 40.1% difference includes the skipped
+turn and applies to that pair of runs.
+
+### Starting and catching up
+
+Four 50-epoch deployments used the managed host list. Each started from a fresh
+ledger. Readiness required all 1,275 peer links, six applied heights at
+every replica and both clients. The TPS clock excludes discovery and warmup.
+
+| Dial interval / minimum retry | All replicas applying | Ready for load | Applied TPS across 50 epochs |
+|---|---:|---:|---:|
+| 1 s / 60 s | 22.7 s | 226.5 s | Incomplete |
+| 1 s / 60 s | 27.5 s | 720.2 s | 1,024,044 |
+| 100 ms / 8 s | 7.1 s | 41.3 s | Incomplete |
+| 100 ms / 8 s | 7.1 s | 33.2 s | 1,026,922 |
+
+The first two launches staggered startup and held outgoing TCP requests
+until 1.44 seconds after launch. The last two started directly. Connection
+timings cover each launch procedure as a whole. Managed validators keep the
+same authentication, address checks, handshake quotas and timeouts. An
+eight-second cooldown leaves three seconds beyond the listener's five-second
+per-IP refill interval. The dialer also adds random delay.
+
+In the first run a voter stopped at height 28,747 after peers pruned the
+history it needed. The next three runs increased the incoming shard limit
+per peer from 64 to 512 and the reconstruction record limit from 128 to 512.
+
+In the third run two voters paused at height 7,172 while finalizations
+continued. A third voter fell behind later. Only 48 replicas reached the
+storage checkpoint. Nine public requests returned HTTP 202 without a receipt.
+Their message identifiers matched the first nine payments in block 16,640.
+
+The last run shortened the wait for missing blocks and finalizations.
+It kept the voting and database sync timers unchanged. This run completed,
+but it did not reproduce the same initial delay under controlled conditions.
+The two incomplete runs contribute no throughput result.
+
+### Reproducing the network profile
+
+Use fresh storage, identities and voting seeds for each run. The network had
+25 voting `c8a.16xlarge` instances in Virginia, 25 in Oregon and a nonvoting
+`c8a.16xlarge` relayer in Virginia. Each had a 480 GiB gp3 volume provisioned
+for 14,000 IOPS and 2,000 MiB/s. The load generators were `c8a.48xlarge`
+instances in Oregon and Ohio. The machines used default bandwidth weighting.
+The benchmark covered consensus, state, transaction history, the relayer and
+public receipts. It excluded the indexer, Store and explorer.
+
+Build the release binaries for Zen 5 with thin LTO. Generate the remote
+validator bundle with these settings, then apply the YAML overrides below.
+The measured run used the deployer's `--hosts` configuration on all 51 replicas.
+
+```sh
+constantinople-deploy generate --output-dir network \
+  --validators 50 --epochs 240 --relayer --spammer \
+  --max-propose-bytes 8000000 --max-pool-bytes 536870912 \
+  --worker-threads 6 --rayon-threads 28 \
+  --state-page-cache-bytes 4294967296 --history-page-cache-bytes 2147483648 \
+  --leader-term-length 1000000 --leader-optimistic-views 12 \
+  --mempool-propose-priority --propose-skip-final-refill \
+  --spammer-accounts 200 --spammer-batch-size 1600 --spammer-accounts-jitter 0 \
+  --spammer-presigned-batches 2 --spammer-submitters 48 --spammer-rayon-threads 32 \
+  remote --regions us-east-1,us-west-2 --instance-type c8a.16xlarge \
+  --spammer-instance-type c8a.48xlarge --storage-size 480 \
+  --storage-iops 14000 --storage-throughput 2000 \
+  --monitoring-instance-type c7i.2xlarge --monitoring-storage-size 100 \
+  --dashboard ./dashboard.json --traces 0
+```
+
+- Set `ingress_rayon_threads: 28`, `ingress_permits: 5` and `shard_window: 512`
+  on each voter and the relayer. Set `worker_threads: 10` on the relayer.
+  The two pools separate execution from ingress and block signature checks.
+  With 12 optimistic views, the defaults are 64 incoming shards per peer
+  and 28 block reconstruction records in total. The setting above raises
+  both to 512. A late voter can reuse more incoming shards and completed
+  reconstructions. Budget memory for both, especially as the number of
+  peers grows.
+- On all 51 replicas set `backfill: {timeout_ms: 750, retry_delay_ms: 100}`
+  for this network. Omit the setting to keep the 2,000 ms timeout and
+  300 ms retry delay. The timeout has to cover downloading a full block,
+  including the network round trip. A premature retry can duplicate a
+  large transfer.
+- Use the deployer's BBR and fair queuing setup. On each voter only, limit
+  each outgoing flow to 430 Mbit/s. For the measured 16-queue interface with
+  an `mq` root at handle `1:` and an existing `fq` on each transmit queue,
+  run the following as root with `dev` set to that interface.
+
+  ```sh
+  for q in $(seq 1 16); do
+      tc qdisc change dev "$dev" parent "1:$(printf '%x' "$q")" fq maxrate 430mbit
+  done
+  tc qdisc show dev "$dev"
+  ```
+
+- Run six signing processes on each load host in place of the single generated
+  spammer instance. Give each process 32 disjoint CPUs, its own metrics port,
+  the relayer URL and the comma-separated primary identities from the generated
+  roster. For process numbers 0 through 5 on each host, use the following
+  command with `i`, `url` and `targets` set accordingly.
+
+  ```sh
+  taskset -c "$((32*i))-$((32*i+31))" constantinople-spammer \
+    --relayer-url "$url" --relayer-targets "$targets" --relayer-submitters 48 \
+    --accounts 200 --batch-size 1600 --accounts-jitter 0 --presigned-batches 2 \
+    --rayon-threads 32 --metrics-port "$((9120+i))"
+  ```
+
+The schedule leaves room for discovery and warmup. The epoch length stays
+at 256 heights. The 1,000,000-view term allows a stable leader within each
+epoch. Every boundary still requires a signed handoff.
+
+## Earlier single-leader measurements on 50 US validators
+
+**551,154 finalized transfers per second** with [Commonware main](https://github.com/commonwarexyz/monorepo/commit/f9157da72c2d99a185abec1502a5a51a67330f63),
+[stack 6385](https://github.com/commonwarexyz/monorepo/stack/6385) and a separate QMDB change.
+The slowest 30-second interval reached 547,010 TPS. The largest encoded block was
+7,998,806 bytes under an 8,000,000-byte cap.
+
+The same Oregon host led all three runs on the same 50 US validator machines.
+Each run started a fresh chain and used a fixed 180-second window.
+
+| Commonware build | Finalized transfers | TPS | Blocks/s | Mean block build | Mean time to certificate |
+|---|---:|---:|---:|---:|---:|
+| Main | 82,070,276 | 455,946 | 25.47 | 35.4 ms | 160.0 ms |
+| Main + stack 6385 | 84,592,182 | 469,957 | 26.26 | 34.5 ms | 170.5 ms |
+| Main + stack + parent locations | 99,207,806 | 551,154 | 30.79 | 28.7 ms | 196.0 ms |
+
+Main at `f9157da72` includes the snapshot and Marshal section changes. The second build
+applied the eight changes through `55869e89b` to that same revision. The third added a
+patch that records the location each updated key replaces in its parent batch. QMDB uses
+that location to update the bitmap and applies pending index changes in order.
+
+The stack ran 3.1% faster than main. Adding parent locations lifted throughput another
+17.3%. All three averaged about 17,900 transfers per block. The extra throughput came
+from producing blocks faster.
+
+### Tail latency at full load
+
+Each cell shows the 95th and 99th percentiles in milliseconds. State merkleization
+computes the candidate state root. Glue finalization applies the finalized state and
+completes the application callback. The table pools observations across the 50 voters
+except for the leader's timer.
+
+| Measurement | Main | Main + stack | Main + stack + parent locations |
+|---|---:|---:|---:|
+| State merkleization | 19.03 / 22.28 | 18.55 / 22.06 | 16.45 / 20.86 |
+| Glue finalization | 23.23 / 28.29 | 22.75 / 27.56 | 20.88 / 28.35 |
+| Marshal certificate receipt to block dispatch | 25.17 / 32.14 | 26.67 / 34.12 | 34.85 / 46.65 |
+| Leader time to certificate | 186.11 / 202.03 | 196.09 / 209.05 | 232.45 / 254.28 |
+| Header timestamp to application | 241 / 260 | 251 / 270 | 286 / 322 |
+
+Computing state roots got faster. At the higher block rate, the leader took longer
+to assemble certificates and Marshal took longer to dispatch blocks. The leader timestamps
+the header after computing the roots. Header-to-application latency includes network
+delivery and clock skew. The intervals overlap. Each build ran once at the same client
+concurrency, and the achieved rates differed.
+
+The combined run on December 17, 2026 covered heights 2,812 through 8,353. All 50 voters
+and the relayer agreed on the hashes and transfer counts. Every voter sent finalization
+votes in every 30-second interval. The slowest observer applied 549,663 TPS. The client
+received 551,461 confirmations per second and recorded no drops, filtered transfers,
+submission errors or retries in the measured window.
+
+One Virginia voter fell behind near the end. At height 8,301 it took 939 ms from the
+header timestamp to application, including 615 ms between certificate receipt and
+Marshal dispatch. It applied height 8,353 at 476 ms past the end of the window.
+Taking the slowest voter at each height gives a p99 of 803 ms, compared with 322 ms
+across all voter observations. Ten seconds after the window ended, with the client stopped,
+the gap between that voter's processed and finalized heights had fallen from 20 to one.
+
+### How we counted
+
+Each node logged every finalized block after applying its state updates. We counted the
+transfers in the first Virginia validator's log over 180 seconds, including empty blocks
+and pauses. The window began on the first ten-second clock boundary at least 30 seconds
+after the measured client started. Simplex times certificate formation from when the leader
+records a completed proposal until it prepares the finalization certificate for broadcast.
+
+### Earlier runs on the pinned revision
+
+| Storage implementation | Leader | Finalized transfers in 180 s | TPS | Blocks/s | Mean finalization |
+|---|---|---:|---:|---:|---:|
+| Pinned Commonware | Virginia | 77,451,757 | 430,288 | 24.04 | 161 ms |
+| Commonware patch, prototype | Oregon | 91,200,953 | 506,672 | 28.31 | 191 ms |
+| Commonware patch, final | Oregon | 92,583,549 | 514,353 | 28.73 | 187 ms |
+
+The first run used the Commonware revision in `Cargo.lock`. In the other two, each changed
+key recorded the location it replaced in the parent batch. This let validators apply the
+pending batches in order without searching already applied changes for each key. The leader
+and host placement varied, so the table compares complete configurations.
+
+The last of these earlier runs covered heights 2,437 through 7,608. The six
+30-second intervals ranged from 511,546.50 to 519,572.40 TPS. The slowest observer
+applied 513,858 TPS.
+The client received 514,436 confirmations per second. Some receipts and the corresponding
+block applications fell on opposite sides of a window boundary. The client recorded
+no drops, filtered transfers, submission errors or retries in the window.
+
+All 50 validators sent finalization votes in every interval. The largest block was
+7,999,244 bytes. The 95th percentile from the header timestamp to application across voters
+was 279 ms. Across 100 ms samples, the gap between the fastest and slowest observers had
+a median of two blocks and a maximum of seven. The highest sampled resident memory
+of any validator was 12.83 GB.
+
+### Workload and deployment
+
+- Each of 180 streams used its own ring of 1,550 wallets. A batch held one transfer per wallet
+  plus up to 10% more. The stream waited for its result before sending another batch and kept
+  two signed batches ready. Each payment advanced one signing slot. The measured windows
+  covered steady payments on already opened slots. The measured build used 564 bytes
+  for an opening and 436 for a subsequent payment, including framing. See
+  [transaction encoding](crates/primitives/README.md#transaction-encoding) for current sizes.
+- Virginia and Oregon each hosted 25 voting `c8a.16xlarge` instances. A separate Virginia
+  `c8a.16xlarge` relayed transactions from a `c8a.24xlarge` load generator. The test excluded
+  the indexer, Store and explorer. The client used 88 signing threads and jitter seed 74123.
+- Each validator had 64 vCPUs, a 480 GiB gp3 volume with 14,000 IOPS and 2,000 MiB/s of
+  provisioned throughput, and default bandwidth weighting. It used 6 runtime threads,
+  38 Rayon threads, 20 ingress threads and 5 ingress permits. The state and history caches
+  held 4 GiB and 2 GiB respectively.
+- The stable leader had a 1,000,000-view term and 16 optimistic views. The mempool held
+  512 MiB. Proposal priority and skipping the final refill were enabled.
+- Payments and votes used WOTS+C W256. Peer records used W256Balanced and handshakes used
+  SLH-DSA. Protocol hashes used BLAKE3. The release binaries targeted AMD Zen 5.
+- The benchmark build used 27,000 heights and 65,536 vote keys per epoch. The last fifth
+  of each epoch was reserved for pacing toward an hour. Every measured block preceded
+  pacing and the first handoff. The demo uses 256-height epochs.
+
+## Historical measurements with the original transaction format
+
+The remaining results are from November 2026, before the change to hash-based signatures.
+They used smaller transfers and different hardware. The commands and defaults in this section
+describe those builds. Figures marked *derived* are arithmetic on measurements.
+Explanations marked *inferred* were not tested in isolation.
 
 | Configuration | TPS | Blocks/s | Finalization | Measured on |
 |---|---:|---:|---:|---|
@@ -19,27 +335,32 @@ minutes. The last two ran with the whole indexing path and with `leader_optimist
 which `deploy.sh` does not expose (its stable preset uses 16). The sections below give the rest of
 each row's conditions.
 
-## Reading the numbers
+### Reading the numbers
 
-### The load
+#### The load
 
-The spammer drives every run. It signs batches of transfers and submits them through the relayer in
-independent streams, as many as `--spammer-submitters` sets. A batch holds `--spammer-accounts`
-transfers plus a random jitter of up to a tenth more, which `deploy.sh` fixes at 0.1. Each stream is
-a closed loop. It keeps one batch outstanding and sends the next only after the relayer reports the
-last one's outcome, with two signed batches in reserve (`--spammer-presigned-batches 2`). Offered
-load is therefore not a fixed rate. It is the number of transfers in flight divided by the time a
-batch takes to travel from the spammer through the relayer to the leader and come back finalized, so
-anything that lengthens that round trip lowers throughput even when the validators have room to
-spare.
+The spammer signs batches of transfers and submits them through the relayer.
+`--spammer-submitters` sets the number of independent streams per process. Each stream keeps
+one batch outstanding, with two more signed batches in reserve (`--spammer-presigned-batches 2`).
+It sends the next batch when the relayer reports the previous outcome. A longer round trip
+lowers throughput even when the validators have room to spare.
+
+By default, `deploy.sh` sends one payment per wallet plus up to 10% extra. Set
+`--spammer-batch-size` to fix the number of payments per batch while varying the number of
+wallets with `--spammer-accounts`. Each payment still needs a signature and a history entry.
+Repeated payments from a wallet in one block share a state update, so report both counts.
 
 Under a rotating leader each stream names one validator, and the relayer forwards its batches there
-to wait for that validator's turn. Under a stable leader the relayer sends every batch to the leader
-of the current term. If the term ends before a batch resolves, the relayer answers 503 and the
-spammer retries the same batch with the next leader. The spammer runs at most 512 streams, because
-each holds one Tokio blocking thread, and the `deploy.sh` defaults stay below that.
+to wait for that validator's turn. With a stable leader, the relayer sends new batches to the
+next scheduled leader once the first term's optimistic window reaches the epoch boundary.
+Outstanding requests stay with the chosen leader. If its turn ends or is skipped before
+a batch resolves, the relayer answers 503 with
+`Retry-After: 0`. On a batch's first attempt, that hint spreads retries of the same signed bytes
+over the next 500 ms. Capacity refusals, network errors and subsequent attempts use the usual
+backoff. Each stream holds a Tokio blocking thread. The runtime defaults to 512 such threads
+per process, and the `deploy.sh` defaults stay below that.
 
-### The metrics
+#### The metrics
 
 | Metric | Meaning |
 |---|---|
@@ -49,7 +370,7 @@ each holds one Tokio blocking thread, and the `deploy.sh` defaults stay below th
 | Store commit latency | Time for the chain indexer's Store to commit a write, sampled every 15 s as a 30 s mean seen by the indexer. Percentiles are over those samples. |
 | Publication lag | Time from a block's finalization until the indexer has published it, which is when the explorer can serve it. |
 
-### The fleet
+#### The fleet
 
 Unless a section says otherwise, a fleet is what `deploy.sh` generates. There are 50 validators on
 c8a.4xlarge, each with a 300 GiB gp3 volume at 500 MB/s, spread evenly over `--regions` (default
@@ -59,7 +380,7 @@ region in the list, and the deployer places the monitoring instance in us-east-1
 relayer and spammer launch with `vpc-1` bandwidth weighting. Runs are short, from 3 to 26 minutes,
 and most cases ran once.
 
-## Rotating or stable
+### Rotating or stable
 
 `--leader` chooses between a new leader every view and one leader for a term of 1,000,000 views. The
 two presets differ in more than the term, because a stable leader receives every stream and a
@@ -107,7 +428,7 @@ first leader is not known in advance. The trials saw streams get 503, retry and 
 the stable leader stopped under load at 16 MiB, the streams got 503 for six seconds, consensus moved
 to the next term, and throughput was back at 719k 37 seconds after the stop.
 
-## Where the validators sit
+### Where the validators sit
 
 `--regions` spreads the validators evenly over the listed regions. C8a is offered in us-east-1,
 us-east-2 and us-west-2 but not in us-west-1, so a US-only c8a fleet uses those three. The table
@@ -140,12 +461,12 @@ and 33k with the leader in eu-west-1. On the Nov 14 US-only fleet, with the spam
 the leader in us-east-2, the same streams gave 41k, and raising the batch to 250 accounts restored
 50k. Size the in-flight load for the farthest leader the chain might settle on, not for the nearest.
 
-## Block size
+### Block size
 
 `--max-propose-bytes` caps a block's encoded size, framing included, at no more than 16 MiB. A
 transfer takes 147 bytes plus 2 bytes of framing, so 8 MiB holds about 56,280 transfers.
 
-### Large caps
+#### Large caps
 
 Larger blocks help rotating leaders and not a stable one. In the geography table, rotating leaders
 went from 368k to 470k on US-only regions when the cap doubled from 8 to 16 MiB, while the stable
@@ -162,7 +483,7 @@ also needs enough batches waiting when its turn comes. With at most 512 streams 
 validators, each leader has about 10 batches per turn however many streams are configured. Check
 transfers per block against capacity before reading a run as full-block throughput.
 
-### Even blocks at a steady rate
+#### Even blocks at a steady rate
 
 Far below capacity, a large cap makes blocks bursty. With a stable leader at 50k TPS on the Nov 14
 US-only fleet, an 8 MiB cap and 40 streams of 250 accounts, 42% of blocks were empty and the largest
@@ -194,7 +515,7 @@ change needs only a spammer restart. `deploy.sh` would derive batches of 100 acc
 
 Even blocks also put more steady work on the indexing path, covered below.
 
-## Bandwidth
+### Bandwidth
 
 The deployer gives hosts only public addresses, and validators dial each other on them, so all
 peer-to-peer traffic, even between validators in one region, passes through the AWS internet
@@ -215,11 +536,11 @@ MB ran at about 7.4 Gbps, at the cap.
 A block leaves its proposer as erasure-coded shards, one per validator, each about a seventeenth of
 the block on these 50-validator fleets, so the proposer sends about 2.9 times the block. At the
 stable preset's 730k TPS that averages about 2.6 Gbps from the leader, with bursts above the average
-(derived). No run has compared `vpc-1` with `default` on the current code, so the gain from the
+(derived). No run has compared `vpc-1` with `default` on the November build, so the gain from the
 weighting there is not measured. Use `ebs-1` only for an instance whose limit is its disk, such as a
 Store on EBS.
 
-## The indexing path
+### The indexing path
 
 `deploy.sh` always deploys the indexing services. The indexer secondary is a non-voting node running
 the validator binary in indexer mode. It captures each finalized block and uploads it to the chain
@@ -227,7 +548,7 @@ indexer, an Exoware Store backed by RocksDB, and the explorer indexer serves the
 Store. Every fleet measurement in this section was taken with a stable leader at about 50k TPS and
 49 to 54 blocks a second. None was taken at the presets' full rate.
 
-### Indexer secondary
+#### Indexer secondary
 
 The secondary's capture is a durable queue on disk, so its write latency bounds how many blocks a
 second it can follow. On gp3 it spent 22 to 25 ms per block in finalization (capture 21 ms, opening
@@ -239,7 +560,7 @@ volume at 16,000 IOPS its capture took 4.4 ms and its finalization 5 ms a block,
 `config.yaml` before creating the fleet. Keep it on persistent storage. The node may not state sync,
 so losing its partition means rebuilding the index.
 
-### Store file count
+#### Store file count
 
 Every Store commit ingests files into RocksDB, and RocksDB rebuilds the target column family's file
 list, walking every live file, twice per ingestion. Before exowarexyz/monorepo#256 the Store's log
@@ -255,7 +576,7 @@ one Put at a time, the p50 stayed at about 0.5 ms through 300,000 commits, again
 commits without the change. The branch store-file-count pins the chain indexer to #256's head and
 caps RocksDB's open table files at 16,384. #256 is not merged yet.
 
-### Compaction and disk bandwidth
+#### Compaction and disk bandwidth
 
 What remains is the state family's compaction. Each large state file spans the whole key space, so
 universal compaction rewrites the state about 5.5 times as it merges sorted runs, and the largest
@@ -280,7 +601,7 @@ vCPUs against 16, with the same 12 RocksDB background jobs. Runs D to F ran on N
 fleet from branch store-file-count (#256's head), D with an 8 MiB cap and E and F with the
 168,000-byte cap and 64 streams of 226 accounts. Each run started from genesis.
 
-### A compaction rate limit
+#### A compaction rate limit
 
 A RocksDB rate limiter caps what compactions and flushes may write. Runs C and D set one at 600
 MB/s on the Store through a chain indexer option that has since been removed. A limit spreads a
@@ -302,7 +623,7 @@ Size the disk for the compaction demand instead of limiting it.
 While a long compaction runs, RocksDB keeps obsolete files on disk, so a count of `*.sst` files
 overstates the live files. Read live counts from `compacted to: files[...]` in the RocksDB LOG.
 
-### EBS or NVMe
+#### EBS or NVMe
 
 Bandwidth is not the only limit. Each block becomes about three ingestions on the Store's single
 commit thread, and each ingestion makes three fdatasync calls and one fsync. On the c8a.8xlarge EBS
@@ -322,7 +643,7 @@ without further setup. An instance changed to an NVMe type after creation has to
 mounted by hand, which is how run F was set up. The NVMe measurement used c8id.8xlarge, and
 c8id.4xlarge, with half the disk, has not been measured.
 
-### Explorer and wallet
+#### Explorer and wallet
 
 The explorer can show a block once the indexer has published it. After capture a block's data is one
 Store write, and then it waits for the publication barrier, of which one is in flight at a time, so
@@ -340,7 +661,7 @@ report, against 1.3 and 2.0 s through the indexer for two submissions without th
 balance still waits for publication, and on a young Store it read `updating` for about 1.0 s after
 each certificate.
 
-### Disk sizing
+#### Disk sizing
 
 | Host | Load | Growth | Measured on |
 |---|---|---|---|
@@ -353,33 +674,26 @@ in marshal's view cache), which is about 164 GiB of full 16 MiB blocks beside th
 `--storage-size` defaults to 300 GiB. No run lasted long enough to show whether the Store's growth
 levels off, so size its disk as growth per minute times the planned run length, with headroom.
 
-## Choosing a configuration
+### What the earlier deployments showed
 
-For peak throughput, run `./deploy.sh --leader stable`. On the default two-region fleet expect 706k
-to 738k TPS at about 14 blocks a second and about 183 ms to finalization. Keep the 512 MiB pool. The
-indexing services are deployed but unmeasured at this rate, so do not expect the explorer to keep
-up.
+With the earlier transaction format, a stable leader and a 512 MiB pool reached 706k to
+738k TPS. Rotating leaders reached 342k to 345k TPS with 16 MiB blocks. Neither result
+included a measurement of the indexing path at that rate.
 
-For rotating leaders, run `./deploy.sh` with no leader option and expect 342k to 345k TPS at 3.3
-blocks a second and 272 ms to finalization. Keep 16 MiB blocks, because rotating leaders lose
-throughput at smaller caps.
-
-For a fleet whose explorer stays current, run a stable leader at about 50k TPS with even blocks,
-using the command under Block size, keep the Store on the preset's local NVMe and put the indexer
-secondary on io2 at 16,000 IOPS. Expect about 49k TPS at 52 blocks a second, Store commits near 10
-ms and publication lag near 71 ms. The measured runs differed from what `deploy.sh` produces in two
-ways that have not been tested separately. They used `leader_optimistic_views` 4 instead of 16, and
-the Store ran on c8id.8xlarge instead of c8id.4xlarge.
+The explorer stayed current at about 49k TPS and 52 blocks a second with even blocks,
+Store commits near 10 ms and publication lag near 71 ms. The indexer secondary used io2
+at 16,000 IOPS. These runs used four optimistic views and a c8id.8xlarge Store host.
+The preset used 16 views and c8id.4xlarge. We did not isolate those two differences.
 
 For any of these, adding European regions to a US-only fleet in us-east-1, us-east-2 and us-west-2
 cost 3 to 16% of throughput and 44 to 54 ms of finalization in the runs above.
 
-## What is not measured
+### What the November runs left open
 
 - The indexing path at the presets' full rate. Every Store and secondary result is at about 50k
   TPS.
-- `vpc-1` against `default` bandwidth weighting on the current code.
-- 1, 2 and 4 MiB caps and the 168,000-byte cap on US and European regions on the current code.
+- `vpc-1` against `default` bandwidth weighting on the November build.
+- 1, 2 and 4 MiB caps and the 168,000-byte cap on US and European regions on the November build.
 
 - The effect of `leader_optimistic_views` 4 against the preset's 16.
 - The chain indexer on c8id.4xlarge, the size `deploy.sh` picks.

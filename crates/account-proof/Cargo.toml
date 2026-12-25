@@ -1,6 +1,6 @@
 [package]
 name = "constantinople-account-proof"
-description = "Verify Constantinople current account inclusion proofs"
+description = "Verify Constantinople finality, transfers and account proofs in the browser"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -19,15 +19,21 @@ workspace = true
 wasm = ["dep:js-sys", "dep:wasm-bindgen"]
 
 [dependencies]
+commonware-parallel.workspace = true
+commonware-consensus.workspace = true
+commonware-coding-reed-solomon.workspace = true
 constantinople-primitives.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3.workspace = true
 commonware-storage.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "=0.3.103", optional = true }
 wasm-bindgen = { version = "=0.2.126", optional = true }
 
 [dev-dependencies]
-commonware-parallel.workspace = true
+constantinople-primitives = { workspace = true, features = ["test-utils"] }
 commonware-runtime.workspace = true
 commonware-utils.workspace = true

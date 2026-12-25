@@ -15,22 +15,14 @@ use common::{
 };
 use commonware_consensus::{
     Heightable,
-    marshal::{coding::types::coding_config_for_participants, core::CommitmentFallback},
     simplex::{
         elector::RoundRobin,
+        marshal::{coding::types::coding_config_for_participants, core::CommitmentFallback},
         types::{Finalization, Finalize, Proposal},
     },
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{
-    Digest as _, Signer,
-    bls12381::{
-        dkg::feldman_desmedt::Output,
-        primitives::{group::Share, variant::MinSig},
-    },
-    certificate::ConstantProvider,
-    sha256,
-};
+use commonware_cryptography::{Digest as _, Signer, blake3, certificate::Provider};
 use commonware_glue::{
     simulate::{
         action::{Action, Crash, Schedule},
@@ -49,10 +41,13 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Quota, Spawner, Supervisor};
 use commonware_utils::{
     NZDuration, NZU64, NZUsize, TryCollect, channel::oneshot, non_empty, ordered::Set, probability,
-    sync::Mutex, union,
+    sync::Mutex,
 };
 use constantinople_mempool::mocks::StaticTransactionSource;
-use constantinople_primitives::PublicKeyCache;
+use constantinople_primitives::{
+    epoch::{EPOCH_LENGTH, Schedule as VoteSchedule, VoteTree},
+    fixtures::vote_seed,
+};
 use properties::{
     BlockAgreementAtHeight, FinalizedHeightAtLeast, LateJoinerStateSyncHandoff, PipelinedHandoffs,
     RestartPreservesProcessedHeight, RestartRecoveryComplete, StateSyncReadyAtHeight,
@@ -61,7 +56,6 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
 use tracing::{info, warn};
 
 const NUM_VALIDATORS: u32 = 4;
-const ENGINE_NAMESPACE: &[u8] = b"constantinople-engine-test";
 const MAX_PROBE_MESSAGE_SIZE: u32 = 12 * 1024 * 1024;
 
 const fn default_link() -> Link {
@@ -83,12 +77,11 @@ const fn lossy_link() -> Link {
 #[derive(Clone)]
 struct TestEngineDefinition {
     signers: Vec<TestPrivateKey>,
-    output: Output<MinSig, TestPublicKey>,
-    shares: BTreeMap<TestPublicKey, Option<Share>>,
+    votes: VoteSchedule,
     enable_state_sync: bool,
     /// When `true`, every node re-tracks peer set 0 during `init` as
-    /// `TrackedPeers::new(primary, secondary)`, where primary nodes hold a DKG
-    /// share and secondary nodes do not. Exercises the p2p discovery secondary
+    /// `TrackedPeers::new(primary, secondary)`, where primary nodes hold voting
+    /// keys and secondary nodes only verify. Exercises the p2p discovery secondary
     /// mechanism. Default `false` leaves all nodes in the primary set as
     /// configured by `PlanBuilder`.
     use_discovery_split: bool,
@@ -96,7 +89,7 @@ struct TestEngineDefinition {
     genesis_commitments:
         Arc<Mutex<BTreeMap<TestPublicKey, EngineCommitment<TestHasher, TestPublicKey>>>>,
     restart_barrier: Option<RestartBarrier>,
-    pending_sync_floor: Option<EngineFinalization<TestPublicKey, MinSig>>,
+    pending_sync_floor: Option<EngineFinalization<TestPublicKey, VoteTree>>,
     prunable_items_per_section: NonZeroU64,
     retained_marshal_blocks: usize,
 
@@ -107,12 +100,11 @@ struct TestEngineDefinition {
 
 impl TestEngineDefinition {
     fn new(validators: u32) -> Self {
-        let (signers, output, shares) = validator_fixture(validators);
+        let (signers, votes) = validator_fixture(validators);
 
         Self {
             signers,
-            output,
-            shares,
+            votes,
             enable_state_sync: false,
             use_discovery_split: false,
             sync_heights: Arc::new(Mutex::new(BTreeMap::new())),
@@ -127,8 +119,8 @@ impl TestEngineDefinition {
 
     /// Extend the node set with `count` secondary (non-voting) participants.
     ///
-    /// Secondaries receive an ed25519 identity but no DKG share, so the engine
-    /// constructs their threshold scheme in verifier mode (`me() == None`).
+    /// Secondaries receive an SLH-DSA identity but no voting seed, so the engine
+    /// constructs their voting scheme in verifier mode (`me() == None`).
     /// Simplex then runs as a silent observer that sends no votes or
     /// certificates. The node only processes inbound messages and drives its
     /// local state machine.
@@ -136,7 +128,6 @@ impl TestEngineDefinition {
         const SECONDARY_SEED_OFFSET: u64 = 1_000_000;
         for i in 0..count {
             let signer = TestPrivateKey::from_seed(SECONDARY_SEED_OFFSET + u64::from(i));
-            self.shares.insert(signer.public_key(), None);
             self.signers.push(signer);
         }
         self
@@ -146,7 +137,7 @@ impl TestEngineDefinition {
     ///
     /// With this enabled, each node re-tracks peer set 0 as
     /// `TrackedPeers::new(primary, secondary)` during `init`. Primary = nodes
-    /// with a DKG share, secondary = the rest.
+    /// with a voting seed, secondary = the rest.
     const fn with_discovery_split(mut self) -> Self {
         self.use_discovery_split = true;
         self
@@ -168,26 +159,28 @@ impl TestEngineDefinition {
             round: Round::new(Epoch::zero(), View::new(1)),
             parent: View::zero(),
             payload: EngineCommitment::<TestHasher, TestPublicKey>::from((
-                sha256::Digest::EMPTY,
-                sha256::Digest::EMPTY,
-                sha256::Digest::EMPTY,
+                blake3::Digest::EMPTY,
+                blake3::Digest::EMPTY,
+                blake3::Digest::EMPTY,
                 coding_config_for_participants(
-                    u16::try_from(self.output.players().len()).expect("fixture fits coding limit"),
+                    u16::try_from(self.votes.participants().len())
+                        .expect("fixture fits coding limit"),
                 ),
             )),
         };
         let schemes = self
-            .shares
-            .values()
-            .filter_map(Option::as_ref)
-            .map(|share| {
-                TestScheme::signer(
-                    &union(ENGINE_NAMESPACE, b"_CONSENSUS"),
-                    self.output.players().clone(),
-                    self.output.public().clone(),
-                    share.clone(),
-                )
-                .expect("fixture share must create a signing scheme")
+            .votes
+            .participants()
+            .iter()
+            .map(|name| {
+                self.votes
+                    .clone()
+                    .with_signer(name, &vote_seed(name))
+                    .unwrap()
+                    .verifier(Epoch::zero())
+                    .unwrap()
+                    .as_ref()
+                    .clone()
             })
             .collect::<Vec<_>>();
         let finalizes = schemes
@@ -215,11 +208,11 @@ impl TestEngineDefinition {
 }
 
 impl EngineDefinition for TestEngineDefinition {
-    type PublicKey = TestPublicKey;
+    type Name = TestPublicKey;
     type Engine = Handle<()>;
     type State = ValidatorState;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.signers
             .iter()
             .map(TestPrivateKey::public_key)
@@ -243,11 +236,11 @@ impl EngineDefinition for TestEngineDefinition {
         self.max_message_size
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
-            public_key,
+            name: public_key,
             oracle,
             channels,
             participants: _,
@@ -256,9 +249,13 @@ impl EngineDefinition for TestEngineDefinition {
         } = ctx;
         let public_key = public_key.clone();
         let signer = self.signers[index].clone();
-        let share = self.shares.get(&public_key).cloned().flatten();
+        let mut schedule = self.votes.clone();
+        if schedule.participants().position(&public_key).is_some() {
+            schedule = schedule
+                .with_signer(&public_key, &vote_seed(&public_key))
+                .unwrap();
+        }
         let partition_prefix = format!("validator-{index}");
-        let output = self.output.clone();
         let sync_heights = self.sync_heights.clone();
         let genesis_commitments = self.genesis_commitments.clone();
         let prunable_items_per_section = self.prunable_items_per_section;
@@ -284,7 +281,7 @@ impl EngineDefinition for TestEngineDefinition {
                 .signers
                 .iter()
                 .map(TestPrivateKey::public_key)
-                .partition(|pk| self.shares.get(pk).is_some_and(|share| share.is_some()));
+                .partition(|pk| self.votes.participants().position(pk).is_some());
             let primary: Set<TestPublicKey> = primary.into_iter().try_collect().unwrap();
             let secondary: Set<TestPublicKey> = secondary.into_iter().try_collect().unwrap();
             manager.track(0, TrackedPeers::new(primary, secondary));
@@ -307,11 +304,7 @@ impl EngineDefinition for TestEngineDefinition {
             assert!(channels.next().is_none(), "unexpected extra channel");
 
             let (probe_handle, probe_mailbox) = if enable_state_sync {
-                let provider = ConstantProvider::new(TestScheme::verifier(
-                    &union(ENGINE_NAMESPACE, b"_CONSENSUS"),
-                    output.players().clone(),
-                    output.public().clone(),
-                ));
+                let provider = schedule.clone();
                 let (probe, probe_mailbox) = Probe::new(ProbeConfig {
                     context: context.child("probe"),
                     provider,
@@ -367,6 +360,7 @@ impl EngineDefinition for TestEngineDefinition {
                     SyncPlan::<_, TestScheme, EngineVariant<TestHasher, TestPublicKey>>::init(
                         context.child("engine").child("stateful_startup"),
                         format!("{partition_prefix}_stateful"),
+                        schedule.certificate_codec_config_unbounded(),
                     )
                     .await;
                 drop(plan.set_floor(floor).await);
@@ -378,31 +372,26 @@ impl EngineDefinition for TestEngineDefinition {
                 _,
                 _,
                 TestHasher,
-                MinSig,
+                VoteTree,
                 RoundRobin<TestHasher>,
                 _,
                 _,
-                crate::types::NoopActivityReporter<TestPublicKey, MinSig>,
+                crate::types::NoopActivityReporter<TestPublicKey, VoteTree>,
             >::new(
                 context.child("engine"),
                 Config {
                     signer,
                     manager,
                     blocker,
-                    namespace: ENGINE_NAMESPACE.to_vec(),
+                    schedule,
                     // Small: simulation state is tiny and large caches slow
                     // deterministic runs.
                     state_page_cache_bytes: 32 * 1024 * 1024,
                     history_page_cache_bytes: 32 * 1024 * 1024,
-                    output,
-                    share,
                     input,
                     partition_prefix,
                     strategy: Sequential,
-                    public_key_cache: PublicKeyCache::new(
-                        context.child("public_key_cache"),
-                        NZUsize!(1024),
-                    ),
+
                     startup,
                     allow_state_sync,
                     sync_config: SyncEngineConfig {
@@ -437,6 +426,13 @@ impl EngineDefinition for TestEngineDefinition {
 
             let selected_sync_floor = engine.startup_sync_floor();
             let startup_processed_height = engine.startup_processed_height();
+            if is_restart
+                && restart_barrier
+                    .as_ref()
+                    .is_some_and(|b| b.processed_height() == EPOCH_LENGTH - 2)
+            {
+                assert_eq!(engine.startup_epoch(), Epoch::new(1));
+            }
             let marshal = engine.marshal_mailbox();
             let engine_handle = engine.start(channels, Some(reporter));
             let startup_sync_height = if let Some(finalization) = selected_sync_floor {
@@ -567,19 +563,22 @@ fn run_restart_at_processed_height(processed_height: u64) {
     let barrier = RestartBarrier::new(processed_height);
     let engine = TestEngineDefinition::new(NUM_VALIDATORS).with_restart_barrier(barrier.clone());
     let validator = engine.participants()[0].clone();
+    // Restart inside the second epoch, while the other voters are still live.
+    let crash = if processed_height == EPOCH_LENGTH - 2 {
+        12
+    } else {
+        10
+    };
 
     PlanBuilder::new(engine)
         .link(default_link())
         .seed(0)
         .crash(Crash::Schedule(
             Schedule::new()
-                .at(
-                    Duration::from_millis(10_000),
-                    Action::Crash(validator.clone()),
-                )
-                .at(Duration::from_millis(11_000), Action::Restart(validator)),
+                .at(Duration::from_secs(crash), Action::Crash(validator.clone()))
+                .at(Duration::from_secs(crash + 1), Action::Restart(validator)),
         ))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
         .exit_condition(RestartRecoveryComplete::new(barrier.clone()))
         .property(RestartPreservesProcessedHeight::new(barrier))
         .property(PipelinedHandoffs)
@@ -882,6 +881,14 @@ fn deterministic_across_seeds() {
 #[test_traced("DEBUG")]
 fn restart_preserves_genesis_after_pruning() {
     run_crash_restart(TestEngineDefinition::new(NUM_VALIDATORS).with_aggressive_pruning());
+}
+
+#[test_group("slow")]
+#[test_traced("DEBUG")]
+fn restart_replays_a_signed_boundary_after_persisting_the_next_epoch() {
+    // Hold the external reporter's acknowledgement at the boundary. The epoch
+    // driver must have entered epoch one when the node restarts.
+    run_restart_at_processed_height(EPOCH_LENGTH - 2);
 }
 
 #[test_group("slow")]

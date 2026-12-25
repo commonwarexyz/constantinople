@@ -2,7 +2,7 @@
 
 use super::{
     Mailbox,
-    actor::{AccountReaderCell, IngestStatus},
+    actor::{AccountReaderCell, IngestStatus, Submitted},
     mailbox::SubmissionLane,
 };
 use axum::{
@@ -17,10 +17,8 @@ use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_formatting::from_hex;
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
-use commonware_utils::sys_rng;
 use constantinople_primitives::{
-    Account, Nonce, PublicKeyCache, SignedTransaction, TransactionPublicKey, TransactionSignature,
-    VerifiedTransaction, verify_transactions,
+    Account, AccountKey, SLOT_COUNT, SignedTransaction, TransactionSignature, verify_transactions,
 };
 use std::{
     fmt::Display,
@@ -42,22 +40,15 @@ const MAX_BATCH_LENGTH_PREFIX_BYTES: usize = 5;
 /// Minimum bytes needed to encode the batch-length prefix.
 const MIN_BATCH_LENGTH_PREFIX_BYTES: usize = 1;
 
-/// Minimum bytes needed to encode a `u64` varint.
-const MIN_U64_VARINT_BYTES: usize = 1;
-
-/// Maximum ingress batches admitted to CPU verification concurrently, shared
-/// across all POST endpoints.
+/// Default limit on concurrent verification jobs across all POST endpoints.
 ///
-/// Ingress decode and verification run on the strategy's worker pool, which
-/// consensus execution and block verification also share. Admitting one
-/// batch at a time keeps a burst of relayer posts from queueing CPU bursts
-/// ahead of consensus-critical work, while excess requests wait cheaply on
-/// the semaphore in the async layer.
+/// When ingress shares workers with consensus, admitting one batch at a time
+/// bounds the work that can queue ahead of block verification. The same limit
+/// applies when ingress has its own pool.
 ///
-/// The owned permit is acquired in `verify_body` after the request body is
-/// buffered and before the pool job dispatches. It moves into the job itself,
-/// so slow uploads and mailbox waits never hold it and a client disconnect
-/// cannot release it while the job runs.
+/// `verify_body` takes a permit after buffering the body. The job owns it
+/// until verification ends, even if the client disconnects. Slow uploads
+/// and mailbox waits hold no permit.
 pub(super) const MAX_CONCURRENT_INGRESS: usize = 1;
 
 /// Ingress batches admitted to verification at once, when overridden at startup.
@@ -87,9 +78,10 @@ where
     /// message.
     pub background_bytes: Arc<AtomicUsize>,
     pub strategy: St,
-    pub public_key_cache: PublicKeyCache,
     pub account_reader: AccountReaderCell,
     pub ingress_permits: Arc<Semaphore>,
+    /// Only the next background request waits alongside foreground requests.
+    pub background_waiter: tokio::sync::Mutex<()>,
 }
 
 type SharedState<C, P, H, St> = Arc<AppState<C, P, H, St>>;
@@ -117,7 +109,10 @@ where
         )
         .route("/transactions/ingest", post(ingest_batch::<C, P, H, St>))
         .route("/transactions/{batch_id}", get(fetch_status::<C, P, H, St>))
-        .route("/account/{public_key}", get(fetch_account::<C, P, H, St>))
+        .route(
+            "/account/{public_key}",
+            get(fetch_account).with_state(state.account_reader.clone()),
+        )
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(cors)
         .with_state(state)
@@ -128,11 +123,8 @@ const fn max_request_bytes(max_batch_bytes: usize) -> usize {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    TransactionPublicKey::SIZE
-        + TransactionPublicKey::SIZE
-        + MIN_U64_VARINT_BYTES
-        + MIN_U64_VARINT_BYTES
-        + TransactionSignature::MIN_SIZE
+    constantinople_primitives::Transaction::<commonware_cryptography::blake3::Digest>::MIN_SIZE
+        + TransactionSignature::SIZE
 }
 
 fn max_transaction_count(body_len: usize) -> Option<usize> {
@@ -193,7 +185,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    let batch = match verify_body::<P, H, _>(&state, body).await {
+    let batch = match verify_body::<P, H, _>(&state, body, SubmissionLane::Foreground).await {
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
@@ -251,7 +243,7 @@ where
     H: Hasher,
     St: Strategy,
 {
-    let batch = match verify_body::<P, H, _>(&state, body).await {
+    let batch = match verify_body::<P, H, _>(&state, body, lane).await {
         Ok(batch) => batch,
         Err(status) => return (status, String::new()),
     };
@@ -281,13 +273,14 @@ where
     H: Hasher,
 {
     batch_id: String,
-    transactions: Vec<VerifiedTransaction<H>>,
+    transactions: Submitted<H>,
     digests: Vec<H::Digest>,
 }
 
 async fn verify_body<P, H, St>(
     state: &AppState<impl Digest, P, H, St>,
     body: Bytes,
+    lane: SubmissionLane,
 ) -> Result<VerifiedBatch<H>, StatusCode>
 where
     P: PublicKey,
@@ -302,19 +295,28 @@ where
         return Err(StatusCode::BAD_REQUEST);
     };
 
-    // Admission control: the owned permit moves into the pool job below, so
-    // it is held for exactly the job's lifetime. A client disconnect drops
-    // the handler future but cannot release the permit while the
-    // uncancellable job still occupies the pool.
+    // At most one background request can be ahead of a new foreground
+    // request in the queue for permits.
+    //
+    //   Background -> one waiter --+
+    //                              +-> verification permits -> pool
+    //   Foreground ----------------+
+    let waiting = match lane {
+        SubmissionLane::Background => Some(state.background_waiter.lock().await),
+        SubmissionLane::Foreground => None,
+    };
+
+    // The next background request can queue as soon as this one gets a permit.
+    // The job keeps its permit even if the client disconnects.
     let Ok(permit) = state.ingress_permits.clone().acquire_owned().await else {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    drop(waiting);
 
     // Pool threads have an empty tracing context, so capture the caller's span explicitly.
     let parent = tracing::Span::current();
     let max_batch_bytes = state.max_batch_bytes;
     let namespace = state.namespace;
-    let public_key_cache = state.public_key_cache.clone();
     let work_size = body.len();
     let strategy = state.strategy.clone();
     let job = move || {
@@ -348,21 +350,12 @@ where
             bytes = total_bytes.traced(),
         )
         .entered();
-        if !verify_transactions::<H, _>(
-            namespace,
-            &mut sys_rng(),
-            &public_key_cache,
-            &transactions,
-            &strategy,
-        ) {
+        if !verify_transactions::<H, _>(namespace, &transactions, &strategy) {
             return Err(StatusCode::BAD_REQUEST);
         }
         drop(verify);
 
-        let digests = transactions
-            .iter()
-            .map(|transaction| *transaction.message_digest())
-            .collect();
+        let (transactions, digests) = Submitted::verified(transactions);
 
         Ok(VerifiedBatch {
             batch_id,
@@ -413,70 +406,40 @@ where
     ok_json(&status.to_wire())
 }
 
-/// Returns the committed account for the hex-encoded public key.
-///
-/// Responds with:
-/// - `200 OK` and account JSON if the account exists.
-/// - `404 Not Found` if the account has not been written.
-/// - `400 Bad Request` if the path is not a valid public key hex string.
-/// - `503 Service Unavailable` if the state database has not been attached yet.
-async fn fetch_account<C, P, H, St>(
-    State(state): State<SharedState<C, P, H, St>>,
-    Path(public_key): Path<String>,
-) -> (StatusCode, String)
-where
-    C: Digest,
-    P: PublicKey,
-    H: Hasher,
-    St: Strategy,
-{
-    let Some(bytes) = from_hex(&public_key) else {
+/// Returns the committed account for a hex-encoded address.
+/// A missing account returns 404. An unavailable database returns 503.
+pub async fn fetch_account(
+    State(readers): State<AccountReaderCell>,
+    Path(address): Path<String>,
+) -> (StatusCode, String) {
+    let Some(address) = from_hex(&address).and_then(|bytes| AccountKey::decode(bytes).ok()) else {
         return (StatusCode::BAD_REQUEST, String::new());
-    };
-    if bytes.len() != TransactionPublicKey::SIZE {
-        return (StatusCode::BAD_REQUEST, String::new());
-    }
-    let public_key = match TransactionPublicKey::decode(bytes) {
-        Ok(public_key) => public_key,
-        Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
     };
 
-    let Some(reader) = state.account_reader.get() else {
+    let Some(reader) = readers.get() else {
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     };
 
-    reader.get(public_key).await.map_or_else(
-        || (StatusCode::NOT_FOUND, String::new()),
-        |account| ok_json(&AccountResponse::from(account)),
-    )
+    match reader.get(address).await {
+        Ok(Some(account)) => ok_json(&AccountResponse::from(account)),
+        Ok(None) => (StatusCode::NOT_FOUND, String::new()),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+    }
 }
 
 #[derive(serde::Serialize)]
 struct AccountResponse {
     balance: u64,
-    nonce: NonceResponse,
-}
-
-#[derive(serde::Serialize)]
-struct NonceResponse {
-    base: u64,
-    bitmap: u64,
+    generation: u64,
+    steps: [u32; SLOT_COUNT],
 }
 
 impl From<Account> for AccountResponse {
     fn from(account: Account) -> Self {
         Self {
             balance: account.balance,
-            nonce: NonceResponse::from(account.nonce),
-        }
-    }
-}
-
-impl From<Nonce> for NonceResponse {
-    fn from(nonce: Nonce) -> Self {
-        Self {
-            base: nonce.base,
-            bitmap: nonce.bitmap,
+            generation: account.signing.generation,
+            steps: account.signing.slots.map(|head| head.step),
         }
     }
 }
@@ -488,19 +451,18 @@ mod tests {
             TxStatus,
             mailbox::{Message, SubmissionLane},
         },
-        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, PublicKeyCache, Semaphore, router,
+        AppState, AtomicUsize, MAX_CONCURRENT_INGRESS, Semaphore, router,
     };
     use axum::{
         body::Body,
         http::{Method, Request, StatusCode, header},
     };
     use commonware_codec::Encode;
-    use commonware_cryptography::{Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Metrics, Runner as _};
-    use commonware_utils::NZUsize;
-    use constantinople_primitives::{Transaction, TransactionPublicKey};
+    use constantinople_primitives::{Transaction, epoch::Identity};
     use core::num::NonZeroU64;
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -508,21 +470,24 @@ mod tests {
 
     const HTTP_TEST_NAMESPACE: &[u8] = b"mempool-http-test";
 
-    type TestMessage = Message<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+    type TestMessage = Message<blake3::Digest, Identity, Blake3>;
 
     fn test_router_with_receiver(
         context: impl Metrics,
         max_batch_bytes: usize,
     ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
-        test_router_with_background(context, max_batch_bytes, usize::MAX, 0)
+        let (app, receiver, _) =
+            test_router_with_background(context, max_batch_bytes, usize::MAX, 0);
+        (app, receiver)
     }
 
     fn test_router_with_background(
-        context: impl Metrics,
+        _context: impl Metrics,
         max_batch_bytes: usize,
         background_capacity: usize,
         background_bytes: usize,
-    ) -> (axum::Router, mpsc::Receiver<TestMessage>) {
+    ) -> (axum::Router, mpsc::Receiver<TestMessage>, Arc<Semaphore>) {
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS));
         let (sender, receiver) = mpsc::channel(1);
         let state = Arc::new(AppState {
             mailbox: super::super::mailbox::Mailbox::new(sender),
@@ -531,14 +496,15 @@ mod tests {
             background_capacity,
             background_bytes: Arc::new(AtomicUsize::new(background_bytes)),
             strategy: Sequential,
-            public_key_cache: PublicKeyCache::new(context, NZUsize!(16)),
             account_reader: std::sync::Arc::new(std::sync::OnceLock::new()),
-            ingress_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INGRESS)),
+            ingress_permits: permits.clone(),
+            background_waiter: tokio::sync::Mutex::new(()),
         });
 
         (
-            router::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256, Sequential>(state),
+            router::<blake3::Digest, Identity, Blake3, Sequential>(state),
             receiver,
+            permits,
         )
     }
 
@@ -547,16 +513,31 @@ mod tests {
     }
 
     fn signed_body(count: usize) -> bytes::Bytes {
-        let signer = ed25519::SigningKey::from_seed(1);
-        let recipient = ed25519::SigningKey::from_seed(2).public_key();
+        let signer = constantinople_primitives::fixtures::wallet(1);
+        let recipient = constantinople_primitives::fixtures::wallet(2).public_key();
         let transaction = Transaction::new(
-            TransactionPublicKey::ed25519(signer.public_key()),
-            TransactionPublicKey::ed25519(recipient),
+            signer.public_key(),
+            recipient,
             NonZeroU64::new(1).expect("non-zero"),
-            0,
         )
-        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut sha256::Sha256::default());
+        .seal_and_sign(&signer, HTTP_TEST_NAMESPACE, &mut Blake3::default())
+        .unwrap();
         vec![transaction; count].encode()
+    }
+
+    #[test]
+    fn single_later_recovery_fits_the_request_count_bound() {
+        let wallet = constantinople_primitives::Wallet::restore([27; 32], 1);
+        let body = vec![wallet.reset().unwrap()].encode();
+        assert_eq!(body.len(), 467);
+        assert_eq!(super::max_transaction_count(body.len()), Some(1));
+
+        // A regular payment is the smallest frame with eight independent slots.
+        let to = constantinople_primitives::AccountKey::from([70; 32]);
+        let payment = vec![wallet.sign_reserved(0, to, NonZeroU64::MIN).unwrap()].encode();
+        assert_eq!(payment.len(), 357);
+        assert_eq!(super::max_transaction_count(payment.len()), Some(1));
+        assert_eq!(super::max_transaction_count(payment.len() - 1), None);
     }
 
     #[test]
@@ -576,7 +557,7 @@ mod tests {
                 );
 
             let Message::Submit {
-                mut transactions,
+                transactions,
                 result,
                 ..
             } = receiver.recv().await.expect("submission should arrive")
@@ -585,6 +566,7 @@ mod tests {
             };
 
             // A surviving transaction must not retain the rest of its submission.
+            let mut transactions = transactions.into_values();
             assert_eq!(transactions.len(), 128);
             let transaction = transactions.pop().unwrap();
             drop(transactions);
@@ -599,7 +581,10 @@ mod tests {
                 owner.upgrade().is_none(),
                 "transaction retained request body"
             );
-            assert!(transaction.value().sender().is_some());
+            assert_eq!(
+                transaction.value().sender(),
+                constantinople_primitives::fixtures::wallet(1).public_key()
+            );
         });
     }
 
@@ -633,6 +618,49 @@ mod tests {
             let response = app.oneshot(request).await.expect("router should respond");
 
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        });
+    }
+
+    #[test]
+    fn foreground_waits_behind_only_the_next_background_request() {
+        commonware_runtime::tokio::Runner::default().start(|context| async move {
+            // Queue two background requests and a foreground request while verification is busy.
+            let (app, mut receiver, permits) =
+                test_router_with_background(context, 4 * 1024 * 1024, usize::MAX, 0);
+            let busy = permits.acquire().await.unwrap();
+            let body = signed_body(1);
+            let submit = |path: &'static str| {
+                app.clone()
+                    .oneshot(Request::post(path).body(Body::from(body.clone())).unwrap())
+            };
+            let mut first = std::pin::pin!(submit("/transactions/background"));
+            let mut second = std::pin::pin!(submit("/transactions/background"));
+            let mut user = std::pin::pin!(submit("/transactions"));
+            for request in [&mut first, &mut second, &mut user] {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+            }
+            assert!(receiver.try_recv().is_err());
+
+            // The shared permit changes hands in this order.
+            //
+            //   First background -> Foreground -> Second background
+            drop(busy);
+            for (mut request, expected) in [
+                (first, SubmissionLane::Background),
+                (user, SubmissionLane::Foreground),
+                (second, SubmissionLane::Background),
+            ] {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                let Ok(Message::Submit { lane, result, .. }) = receiver.try_recv() else {
+                    panic!("expected a {expected:?} submission");
+                };
+                assert_eq!(lane, expected);
+                result
+                    .unwrap()
+                    .send(TxStatus::Finalized { height: 7 })
+                    .unwrap();
+                assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+            }
         });
     }
 
@@ -709,7 +737,7 @@ mod tests {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let body = signed_body(4);
             let capacity = 2 * body.len();
-            let (app, mut receiver) = test_router_with_background(
+            let (app, mut receiver, _) = test_router_with_background(
                 context,
                 4 * 1024 * 1024,
                 capacity,
@@ -736,7 +764,7 @@ mod tests {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             let body = signed_body(4);
             let capacity = body.len() - 1;
-            let (app, mut receiver) =
+            let (app, mut receiver, _) =
                 test_router_with_background(context, 4 * 1024 * 1024, capacity, capacity);
             let request = Request::builder()
                 .method("POST")
@@ -761,6 +789,42 @@ mod tests {
             let response = request_task.await.expect("request task should finish");
 
             assert_eq!(response.status(), StatusCode::OK);
+        });
+    }
+
+    #[test]
+    fn account_lookup_distinguishes_missing_state_from_a_failed_read() {
+        use crate::webserver::AccountReader;
+        use axum::extract::{Path, State};
+        use constantinople_primitives::{Account, AccountKey};
+        use futures::future::BoxFuture;
+
+        struct Reader(Result<Option<Account>, &'static str>);
+
+        impl AccountReader for Reader {
+            fn get(&self, _: AccountKey) -> BoxFuture<'_, Result<Option<Account>, axum::BoxError>> {
+                Box::pin(std::future::ready(self.0.map_err(Into::into)))
+            }
+        }
+
+        commonware_runtime::tokio::Runner::default().start(|_| async move {
+            let key = constantinople_primitives::fixtures::wallet(1).public_key();
+            let path = commonware_formatting::hex(&key.encode());
+            assert_eq!(path.len(), 64);
+            let cell = Arc::new(std::sync::OnceLock::new());
+            let (status, _) = super::fetch_account(State(cell), Path(format!("03{path}"))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            for (result, expected) in [
+                (Ok(Some(Account::default())), StatusCode::OK),
+                (Ok(None), StatusCode::NOT_FOUND),
+                (Err("database closed"), StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let reader: Arc<dyn AccountReader> = Arc::new(Reader(result));
+                let cell = Arc::new(std::sync::OnceLock::from(reader));
+                let (status, _) = super::fetch_account(State(cell), Path(path.clone())).await;
+                assert_eq!(status, expected);
+            }
         });
     }
 

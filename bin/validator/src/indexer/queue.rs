@@ -2,11 +2,8 @@
 
 use super::{FinalizedPayloads, payloads::PayloadDescriptor};
 use commonware_codec::{Buf, FixedSize, Read, ReadExt as _, Write};
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    sha256::{Digest, Sha256},
-};
-use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Supervisor,
     buffer::paged::{self, CacheRef},
@@ -20,6 +17,7 @@ use commonware_storage::{
 use commonware_utils::{NZU64, NZUsize, sequence::U64};
 use constantinople_engine::types::EngineBlock;
 use constantinople_indexer::publisher::qmdb::{OperationList, QueuedFinalizedUpload};
+use constantinople_primitives::epoch::{Identity, VoteTree};
 use std::{
     collections::BTreeSet,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
@@ -84,7 +82,7 @@ pub(super) struct LatestCaptureReceipt {
 
 impl LatestCaptureReceipt {
     pub(super) fn from_upload<S: OperationList, T: OperationList>(
-        upload: &QueuedFinalizedUpload<Sha256, VerifyingKey, MinSig, S, T>,
+        upload: &QueuedFinalizedUpload<Blake3, Identity, VoteTree, S, T>,
     ) -> Self {
         Self {
             height: upload.height(),
@@ -94,7 +92,7 @@ impl LatestCaptureReceipt {
         }
     }
 
-    pub(super) fn matches_block(&self, block: &EngineBlock<Sha256, VerifyingKey>) -> bool {
+    pub(super) fn matches_block(&self, block: &EngineBlock<Blake3, Identity>) -> bool {
         self.height == block.header.height
             && self.block_digest == *block.seal()
             && self.state_end == block.header.state_range.end()
@@ -145,14 +143,14 @@ impl FinalizedQueueRecord {
 }
 
 impl FixedSize for FinalizedQueueRecord {
-    const SIZE: usize = LatestCaptureReceipt::SIZE + u64::SIZE + u32::SIZE;
+    const SIZE: usize = LatestCaptureReceipt::SIZE + u64::SIZE + Digest::SIZE;
 }
 
 impl Write for FinalizedQueueRecord {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         self.receipt.write(buf);
         self.payload.len.write(buf);
-        self.payload.crc.write(buf);
+        self.payload.digest.write(buf);
     }
 }
 
@@ -164,7 +162,7 @@ impl Read for FinalizedQueueRecord {
             receipt: LatestCaptureReceipt::read(buf)?,
             payload: PayloadDescriptor {
                 len: u64::read(buf)?,
-                crc: u32::read(buf)?,
+                digest: Digest::read(buf)?,
             },
         })
     }
@@ -373,7 +371,7 @@ mod tests {
             assert!(receipt.is_none());
             store.persist(capture_receipt(1, 2, 2)).await;
 
-            context.storage_fault_config().write().sync_rate = Some(probability!(1.0));
+            context.storage().set_sync_rate(Some(probability!(1.0)));
             let persist = AssertUnwindSafe(store.persist(capture_receipt(2, 3, 3))).catch_unwind();
             let panic = tokio::select! {
                 result = persist => result.expect_err("receipt sync failure must panic"),
@@ -392,7 +390,7 @@ mod tests {
             receipt: capture_receipt(7, 11, 13),
             payload: PayloadDescriptor {
                 len: 31_000_000,
-                crc: 0xdead_beef,
+                digest: super::Digest([7; 32]),
             },
         };
         let encoded = record.encode();

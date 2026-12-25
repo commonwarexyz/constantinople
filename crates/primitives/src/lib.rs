@@ -12,27 +12,32 @@ pub use signed::{
 };
 
 mod account;
-pub use account::{Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce};
+pub use account::{Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, SigningState, SlotHead};
 
 mod history;
 pub use history::TransactionHistoryEntry;
 
 mod auth;
-pub use auth::{TransactionPublicKey, TransactionSignature};
+pub use auth::{KeyUse, SLOT_COUNT, TransactionSignature, Wallet};
 
-mod cache;
-pub use cache::PublicKeyCache;
+pub mod epoch;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixtures;
 
 mod block;
-pub use block::{Block, BlockCfg, Header, SealedBlock, StateSyncProof};
+pub use block::{Block, BlockBody, BlockCfg, Header, SealedBlock, StateSyncProof};
 
 pub mod proposal;
 
 mod transaction;
 pub use transaction::{SignedTransaction, Transaction, VerifiedTransaction};
 
+/// Wallets, consensus votes and peer records use the same WOTS+C profile.
+pub type WotsProfile = commonware_cryptography_wots_c::WotsCBlake3W512;
+
 /// Signing namespace for transaction signatures.
-pub const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-tx";
+pub const TRANSACTION_NAMESPACE: &[u8] = b"constantinople-tx/v5";
 
 // Finalization consumes the hasher and returns it reset for the next caller.
 fn finalize_in_place<H: commonware_cryptography::Hasher>(hasher: &mut H) -> H::Digest {

@@ -6,24 +6,17 @@ mod remote;
 
 use clap::{Args, Parser, Subcommand};
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_codec::{Copying, Encode, Read as CodecRead};
-use commonware_cryptography::{
-    Signer,
-    bls12381::{
-        dkg::feldman_desmedt as dkg,
-        primitives::{
-            group::Share,
-            sharing::{Mode, ModeVersion},
-            variant::MinSig,
-        },
-    },
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_codec::{Copying, Decode, Encode};
+use commonware_cryptography::Signer;
 use commonware_formatting::{from_hex, hex};
 use commonware_math::algebra::Random;
-use commonware_utils::{N3f1, NZU32, NZUsize, TryCollect};
-use constantinople_primitives::proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes};
-use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use commonware_utils::{NZU32, NZUsize, TryCollect};
+use constantinople_primitives::{
+    epoch::{self, Identity, MAX_PARTICIPANTS, PrivateKey, Roster, Schedule, VoteSeed},
+    proposal::{MAXIMUM_BLOCK_SIZE, max_transaction_bytes},
+};
+use rand::RngExt;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -68,12 +61,10 @@ const SPAMMER_HOST: &str = "spammer";
 const SIMPLEX_VERIFICATION_MATERIAL_FILE: &str = "simplex-verification-material.hex";
 const DEFAULT_CHAIN_INDEXER_PORT: u16 = 8090;
 const DEFAULT_EXPLORER_INDEXER_PORT: u16 = 8092;
-const DEFAULT_BOOTSTRAPPERS: usize = 3;
 const INDEXER_UPLOAD_MAX_IN_FLIGHT: usize = 64;
 const INDEXER_UPLOAD_BUDGET_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const DEFAULT_SPAMMER_PRESIGNED_BATCHES: usize = 16;
 const DEFAULT_SPAMMER_RAYON_THREADS: usize = 2;
-const DEFAULT_PUBLIC_KEY_CACHE_SIZE: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,7 +104,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct SimplexVerificationMaterialArgs {
-    /// Generated validator or secondary YAML containing `dkg_output`.
+    /// Generated validator or secondary YAML containing `vote_schedule`.
     #[arg(long)]
     config: PathBuf,
 }
@@ -123,6 +114,9 @@ pub(crate) struct GenerateArgs {
     /// Number of primary (voting) validators.
     #[arg(long)]
     validators: u32,
+    /// Number of voting epochs. Each ends with a signed successor checkpoint.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..65535))]
+    epochs: u16,
     /// Include the full indexer secondary and shared indexer services.
     #[arg(long, default_value_t = false)]
     indexer: bool,
@@ -150,10 +144,7 @@ pub(crate) struct GenerateArgs {
     /// Rayon threads reserved for index publication.
     #[arg(long, default_value_t = default_publisher_rayon_threads())]
     indexer_publisher_rayon_threads: NonZeroUsize,
-    /// Capacity of each node's decompressed secp256r1 (WebAuthn) public key cache.
-    #[arg(long, default_value_t = DEFAULT_PUBLIC_KEY_CACHE_SIZE)]
-    public_key_cache_size: usize,
-    /// Maximum encoded block bytes, including framing. At most 16 MiB.
+    /// Maximum encoded block bytes, including framing. At most 31 MiB.
     /// Submission budgets reserve space for block encoding overhead.
     #[arg(long = "max-propose-bytes", default_value_t = default_max_propose_bytes())]
     max_propose_bytes: usize,
@@ -177,7 +168,7 @@ pub(crate) struct GenerateArgs {
     /// Views a stable leader may run ahead of certified ancestry.
     #[arg(long, default_value_t = 16)]
     leader_optimistic_views: u64,
-    /// Serve mempool proposal requests ahead of other queued messages.
+    /// Run the mempool on a dedicated thread and serve queued proposals first.
     #[arg(long, default_value_t = false)]
     mempool_propose_priority: bool,
     /// End a proposal build after a selection round that drops nothing.
@@ -190,19 +181,19 @@ pub(crate) struct GenerateArgs {
     /// Number of spam accounts per relayer submitter.
     #[arg(long, default_value_t = 10)]
     spammer_accounts: u32,
+    /// Payments per batch before jitter. Defaults to the number of accounts per submitter.
+    #[arg(long)]
+    spammer_batch_size: Option<NonZeroU32>,
     /// Transfer value per spam transaction.
     #[arg(long, default_value_t = 1)]
     spammer_value: u64,
-    /// Seed offset for deterministic spam accounts. Omit for fresh accounts.
+    /// Seed offset for reproducible batch jitter. Signing keys are always fresh.
     #[arg(long)]
     spammer_seed_offset: Option<u64>,
     /// Number of rayon threads for spammer parallel signing.
     #[arg(long, default_value_t = DEFAULT_SPAMMER_RAYON_THREADS)]
     spammer_rayon_threads: usize,
-    /// Fractional account-count jitter per spammer batch.
-    ///
-    /// `0.2` submits `spammer_accounts + rand(0..=floor(spammer_accounts * 0.2))`
-    /// txs per batch.
+    /// Fraction of the base batch size to add as random extra payments.
     #[arg(long, default_value_t = 0.0, value_parser = parse_accounts_jitter)]
     spammer_accounts_jitter: f64,
     /// Concurrent spammer submitters. Defaults to the validator count.
@@ -242,10 +233,10 @@ pub(crate) struct LocalArgs {
     /// Local `chain-indexer` Store port.
     #[arg(long = "chain-indexer-port", default_value_t = DEFAULT_CHAIN_INDEXER_PORT)]
     chain_indexer_port: u16,
-    /// RocksDB parallelism for the local `chain-indexer` store. Omitted
-    /// leaves RocksDB's stock parallelism.
+    /// RocksDB background jobs for the local `chain-indexer` store. Omitted
+    /// uses the store's default.
     #[arg(long = "chain-indexer-db-parallelism")]
-    chain_indexer_db_parallelism: Option<i32>,
+    chain_indexer_db_parallelism: Option<NonZeroU32>,
     /// Local `explorer-indexer` HTTP port.
     #[arg(long = "explorer-indexer-port", default_value_t = DEFAULT_EXPLORER_INDEXER_PORT)]
     explorer_indexer_port: u16,
@@ -329,10 +320,10 @@ pub(crate) struct RemoteArgs {
     /// Shared `chain-indexer` Store port.
     #[arg(long = "chain-indexer-port", default_value_t = DEFAULT_CHAIN_INDEXER_PORT)]
     chain_indexer_port: u16,
-    /// RocksDB parallelism for the shared `chain-indexer` store. Omitted
-    /// leaves RocksDB's stock parallelism.
+    /// RocksDB background jobs for the shared `chain-indexer` store. Omitted
+    /// uses the store's default.
     #[arg(long = "chain-indexer-db-parallelism")]
-    chain_indexer_db_parallelism: Option<i32>,
+    chain_indexer_db_parallelism: Option<NonZeroU32>,
     /// Shared `explorer-indexer` HTTP port.
     #[arg(long = "explorer-indexer-port", default_value_t = DEFAULT_EXPLORER_INDEXER_PORT)]
     explorer_indexer_port: u16,
@@ -360,9 +351,12 @@ pub(crate) struct RemoteArgs {
 pub(crate) struct SpammerConfig {
     /// Number of spam accounts per submitter.
     pub accounts: u32,
+    /// Payments per batch before jitter. Omit to send once from each account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<NonZeroU32>,
     /// Transfer value per spam transaction.
     pub value: u64,
-    /// Explicit seed offset for reproducible spam account keys.
+    /// Seed offset for reproducible batch jitter. Wallet keys are always fresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_offset: Option<u64>,
     /// Number of rayon threads used for parallel signing.
@@ -378,16 +372,14 @@ pub(crate) struct SpammerConfig {
     /// Fully signed local batches to keep ready per submitter.
     #[serde(default = "default_spammer_presigned_batches")]
     pub presigned_batches: usize,
-    /// Hex-encoded ed25519 public keys of primary (voting) validators.
+    /// Hex-encoded SLH-DSA public keys of primary (voting) validators.
     ///
     /// In `--hosts` mode the spammer cannot distinguish primaries from
     /// secondaries by host name alone, because both use hex pubkeys. This list
     /// lets the spammer target only primaries.
     #[serde(default)]
     pub primary_validators: Vec<String>,
-    /// Fractional account-count jitter per submitted batch.
-    ///
-    /// `0.2` submits `accounts + rand(0..=floor(accounts * 0.2))` txs per batch.
+    /// Fraction of the base batch size to add as random extra payments.
     #[serde(default)]
     pub accounts_jitter: f64,
 }
@@ -401,7 +393,7 @@ pub(crate) struct RelayerConfig {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RelayerLeaderConfig {
-    /// Hex-encoded ed25519 public key of the target leader.
+    /// Hex-encoded SLH-DSA public key of the target leader.
     pub public_key: String,
     /// Relayer URL for submitting to this leader.
     pub url: String,
@@ -461,38 +453,28 @@ fn parse_sampling_rate(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct NamedBootstrapperEntry {
-    /// Hex-encoded ed25519 public key of the bootstrapper.
-    public_key: String,
-    /// Host name used to resolve the bootstrapper's address.
-    name: String,
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ValidatorConfig {
-    /// Hex-encoded ed25519 private key.
+    /// Hex-encoded SLH-DSA private key.
     private_key: String,
-    /// Hex-encoded DKG output (threshold public material).
-    dkg_output: String,
-    /// Hex-encoded DKG share for this validator. Empty string `""` indicates
-    /// a secondary (non-voting) validator that holds no share.
-    dkg_share: String,
+    /// Hex-encoded public roots for every voting epoch.
+    vote_schedule: String,
+    /// Hex-encoded private voting seed. Empty on non-voting nodes.
+    vote_seed: String,
     /// Startup sync mode.
     startup: StartupModeConfig,
     /// p2p listen port.
     listen_port: u16,
-    /// Hex-encoded ed25519 public key of the genesis leader.
+    /// Hex-encoded SLH-DSA public key of the genesis leader.
     genesis_leader: String,
     /// Storage partition prefix for this validator.
     partition_prefix: String,
-    /// Number of primary validators (DKG participant count).
+    /// Number of voting validators.
     num_validators: u32,
-    /// Hex-encoded ed25519 public keys of the primary (voting) validators,
-    /// in DKG order. Must be identical across every validator config in the
-    /// deployment so all peers agree on the discovery bitvec ordering.
+    /// Hex-encoded SLH-DSA public keys of the primary (voting) validators,
+    /// in voter order. Each peer uses this order to interpret signer indices.
     primary_validators: Vec<String>,
-    /// Hex-encoded ed25519 public keys of the secondary (non-voting) validators.
+    /// Hex-encoded SLH-DSA public keys of the secondary (non-voting) validators.
     /// Must be identical across every validator config in the deployment.
     secondary_validators: Vec<String>,
     /// Logging verbosity.
@@ -505,14 +487,13 @@ pub(crate) struct ValidatorConfig {
     http_port: u16,
     /// Prometheus metrics port.
     metrics_port: u16,
-    /// Maximum encoded block bytes, including framing. At most 16 MiB.
+    /// Maximum encoded block bytes, including framing. At most 31 MiB.
     max_propose_bytes: usize,
     /// Views per leader term. One rotates the leader every view.
     leader_term_length: NonZeroU32,
     /// Views a stable leader may run ahead of certified ancestry.
     leader_optimistic_views: u64,
-    /// Whether the mempool serves proposal requests ahead of other queued
-    /// messages.
+    /// Whether the mempool has its own thread and serves queued proposals first.
     mempool_propose_priority: bool,
     /// Whether a proposal build ends after a selection round that drops
     /// nothing.
@@ -525,14 +506,9 @@ pub(crate) struct ValidatorConfig {
     /// block, finalization, and marshal archives, transaction history, and
     /// the simplex vote journal.
     history_page_cache_bytes: usize,
-    /// Capacity of the decompressed secp256r1 (WebAuthn) public key cache.
-    #[serde(default = "default_public_key_cache_size")]
-    public_key_cache_size: usize,
     /// Trace sampling rate (0.0..=1.0); 0.0 disables uploads.
     #[serde(default)]
     traces: f64,
-    /// Bootstrapper peers used for initial p2p discovery.
-    bootstrappers: Vec<NamedBootstrapperEntry>,
     /// Optional indexer wiring. Set on secondary validators only when the
     /// local or remote deploy job enables the shared `chain-indexer` stack.
     /// Primaries always leave this unset; the validator runtime ignores it for
@@ -571,10 +547,10 @@ pub(crate) struct ChainIndexerConfig {
     pub port: u16,
     /// Directory for chain-indexer data.
     pub data_dir: PathBuf,
-    /// RocksDB parallelism (background compaction/flush jobs). Omitted
-    /// leaves RocksDB's stock parallelism.
+    /// RocksDB background compaction and flush jobs. Omitted uses the
+    /// store's default.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub db_parallelism: Option<i32>,
+    pub db_parallelism: Option<NonZeroU32>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -586,6 +562,9 @@ pub(crate) struct ExplorerIndexerConfig {
     pub port: u16,
     /// URL of the Store to read from.
     pub store_url: String,
+    /// Use one multiproof and one body lookup per page on the bundled Store.
+    #[serde(default)]
+    pub batch_page_reads: bool,
     /// Store read credential used by the explorer API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -615,25 +594,25 @@ pub(crate) struct PeersConfig {
 
 #[derive(Debug, Deserialize)]
 struct SimplexMaterialConfig {
-    /// Hex-encoded DKG output.
-    dkg_output: String,
+    /// Hex-encoded public voting schedule.
+    vote_schedule: String,
     /// Number of primary validators.
     num_validators: u32,
 }
 
 pub(crate) struct ClusterMaterial {
     /// Primary (voting) validator private keys.
-    pub signers: Vec<ed25519::SigningKey>,
-    /// Primary (voting) validator public keys, in DKG order.
-    pub public_keys: Vec<ed25519::VerifyingKey>,
+    pub signers: Vec<PrivateKey>,
+    /// Primary (voting) validator public keys, in voter order.
+    pub public_keys: Vec<Identity>,
     /// Secondary (non-voting) validator private keys.
-    pub secondary_signers: Vec<ed25519::SigningKey>,
+    pub secondary_signers: Vec<PrivateKey>,
     /// Secondary (non-voting) validator public keys.
-    pub secondary_public_keys: Vec<ed25519::VerifyingKey>,
-    /// DKG output over the primary validators.
-    pub dkg_output: dkg::Output<MinSig, ed25519::VerifyingKey>,
-    /// DKG share per primary validator.
-    pub shares: BTreeMap<ed25519::VerifyingKey, Share>,
+    pub secondary_public_keys: Vec<Identity>,
+    /// Public voting roots, ordered by epoch and validator identity.
+    pub vote_schedule: String,
+    pub vote_seeds: BTreeMap<Identity, VoteSeed>,
+    checkpoint: String,
     /// Hex-encoded genesis leader public key.
     pub genesis_leader: String,
 }
@@ -654,7 +633,7 @@ impl ClusterMaterial {
     }
 
     pub fn simplex_verification_material_hex(&self) -> String {
-        hex(&self.dkg_output.public().public().encode())
+        self.checkpoint.clone()
     }
 }
 
@@ -700,10 +679,6 @@ fn main() -> ExitCode {
         }
     }
 }
-
-/// Secondary ed25519 seeds are drawn from this offset onward to guarantee
-/// disjointness from the primary seed range (which uses raw validator indices).
-const SECONDARY_SEED_OFFSET: u64 = 1_000_000;
 
 fn init_tracing() {
     fmt()
@@ -780,7 +755,10 @@ pub(crate) fn validate_generate_args(args: &GenerateArgs) {
         "--spammer requires --relayer"
     );
     assert!(args.validators >= 4, "--validators must be at least 4");
-    u16::try_from(args.validators).expect("--validators must be at most 65535");
+    assert!(
+        args.validators <= MAX_PARTICIPANTS,
+        "--validators must be at most {MAX_PARTICIPANTS}"
+    );
     assert!(
         args.max_propose_bytes <= MAXIMUM_BLOCK_SIZE,
         "--max-propose-bytes {} exceeds encoded block limit {MAXIMUM_BLOCK_SIZE}",
@@ -797,69 +775,63 @@ pub(crate) fn validate_generate_args(args: &GenerateArgs) {
     );
 }
 
-pub(crate) fn generate_local_cluster_material(
+pub(crate) fn generate_cluster_material(
     validators: u32,
     secondaries: u32,
+    epochs: u16,
 ) -> ClusterMaterial {
-    let signers = (0..validators)
-        .map(|index| ed25519::SigningKey::from_seed(index.into()))
-        .collect::<Vec<_>>();
-    let secondary_signers = (0..secondaries)
-        .map(|index| ed25519::SigningKey::from_seed(SECONDARY_SEED_OFFSET + u64::from(index)))
-        .collect::<Vec<_>>();
-    build_cluster_material(
-        signers,
-        secondary_signers,
-        &mut commonware_utils::test_rng(),
-    )
-}
-
-pub(crate) fn generate_remote_cluster_material(
-    validators: u32,
-    secondaries: u32,
-) -> ClusterMaterial {
-    let mut rng = UnwrapErr(SysRng);
-    let mut signers = (0..validators)
-        .map(|_| ed25519::SigningKey::random(rng))
-        .collect::<Vec<_>>();
-    signers.sort_by_key(Signer::public_key);
-    let mut secondary_signers = (0..secondaries)
-        .map(|_| ed25519::SigningKey::random(rng))
-        .collect::<Vec<_>>();
-    secondary_signers.sort_by_key(Signer::public_key);
-    build_cluster_material(signers, secondary_signers, &mut rng)
-}
-
-fn build_cluster_material(
-    signers: Vec<ed25519::SigningKey>,
-    secondary_signers: Vec<ed25519::SigningKey>,
-    rng: &mut impl rand::CryptoRng,
-) -> ClusterMaterial {
-    let public_keys = signers.iter().map(Signer::public_key).collect::<Vec<_>>();
-    let secondary_public_keys = secondary_signers
-        .iter()
-        .map(Signer::public_key)
-        .collect::<Vec<_>>();
-
-    // DKG runs over primary validators only; secondaries hold ed25519 identities
-    // but no threshold share. The resulting polynomial's total must equal the
-    // primary count or `threshold_scheme` will panic at validator load.
-    let participants = public_keys.clone().into_iter().try_collect().unwrap();
-    let (dkg_output, raw_shares) =
-        dkg::deal::<MinSig, _, N3f1>(rng, Mode::NonZeroCounter, participants)
-            .expect("DKG deal failed");
-    let shares = raw_shares.into_iter().collect();
+    // Every deployment has fresh peer and voting keys, including local demos.
+    let mut rng = commonware_utils::sys_rng();
+    let mut identities = |count| {
+        let mut keys: Vec<_> = (0..count).map(|_| PrivateKey::random(&mut rng)).collect();
+        keys.sort_by_key(Signer::public_key);
+        let names = keys.iter().map(Signer::public_key).collect::<Vec<_>>();
+        (keys, names)
+    };
+    let (signers, public_keys) = identities(validators);
+    let (secondary_signers, secondary_public_keys) = identities(secondaries);
     let genesis_leader = hex(&public_keys[0].encode());
+    let vote_seeds: BTreeMap<_, _> = public_keys
+        .iter()
+        .map(|id| (id.clone(), VoteSeed::new(rng.random())))
+        .collect();
 
+    // The last boundary must still name a fresh successor. Only the public
+    // registrations are distributed to every node.
+    let rosters: Vec<Roster> = (0..=epochs)
+        .into_par_iter()
+        .map(|epoch| {
+            vote_seeds
+                .iter()
+                .map(|(identity, seed)| {
+                    (
+                        identity.clone(),
+                        epoch::roots(seed, identity, u64::from(epoch)),
+                    )
+                })
+                .try_collect()
+                .expect("duplicate validator")
+        })
+        .collect();
+    let vote_schedule = hex(&rosters.encode());
+    let schedule =
+        Schedule::new(epoch::CONSENSUS_NAMESPACE, rosters).expect("invalid voting schedule");
+    let checkpoint = hex(&schedule.checkpoints()[0].encode());
     ClusterMaterial {
         signers,
         public_keys,
         secondary_signers,
         secondary_public_keys,
-        dkg_output,
-        shares,
+        vote_schedule,
+        vote_seeds,
+        checkpoint,
         genesis_leader,
     }
+}
+
+#[cfg(test)]
+fn generate_local_cluster_material(validators: u32, secondaries: u32) -> ClusterMaterial {
+    generate_cluster_material(validators, secondaries, 1)
 }
 
 pub(crate) fn write_yaml_config<T: Serialize>(path: &Path, config: &T) {
@@ -879,29 +851,10 @@ fn simplex_verification_material_from_config(config_path: &Path) -> String {
     let raw = fs::read_to_string(config_path).expect("failed to read validator config");
     let config: SimplexMaterialConfig =
         serde_yaml::from_str(&raw).expect("failed to parse validator config");
-    let bytes = from_hex(&config.dkg_output).expect("bad dkg_output hex");
-    let dkg_output = dkg::Output::<MinSig, ed25519::VerifyingKey>::read_cfg(
-        &mut Copying(&bytes),
-        &(NZU32!(config.num_validators), ModeVersion::v0()),
-    )
-    .expect("failed to decode dkg_output");
-    hex(&dkg_output.public().public().encode())
-}
-
-pub(crate) fn default_bootstrappers(
-    public_keys: &[ed25519::VerifyingKey],
-) -> Vec<NamedBootstrapperEntry> {
-    public_keys
-        .iter()
-        .take(DEFAULT_BOOTSTRAPPERS.min(public_keys.len()))
-        .map(|public_key| {
-            let name = hex(&public_key.encode());
-            NamedBootstrapperEntry {
-                public_key: name.clone(),
-                name,
-            }
-        })
-        .collect()
+    let bytes = from_hex(&config.vote_schedule).expect("bad vote_schedule hex");
+    let schedule: Schedule = Schedule::decode_cfg(Copying(&bytes), &config.num_validators)
+        .expect("failed to decode voting schedule");
+    hex(&schedule.checkpoints()[0].encode())
 }
 
 pub(crate) const fn default_max_propose_bytes() -> usize {
@@ -922,10 +875,6 @@ pub(crate) const fn default_history_page_cache_bytes() -> usize {
     2 * 1024 * 1024 * 1024
 }
 
-pub(crate) const fn default_public_key_cache_size() -> usize {
-    DEFAULT_PUBLIC_KEY_CACHE_SIZE
-}
-
 pub(crate) fn generate_deployer_tag() -> String {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -944,9 +893,7 @@ mod tests {
         simplex_verification_material_from_config, write_simplex_verification_material,
     };
     use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind};
-    use commonware_codec::Encode;
     use commonware_deployer::aws;
-    use commonware_formatting::hex;
     use std::{
         fs,
         panic::{AssertUnwindSafe, catch_unwind},
@@ -1672,7 +1619,7 @@ mod tests {
 
     #[test]
     fn accepts_maximum_proposal_budget_independent_of_validator_count() {
-        for validators in [4, 7, u32::from(u16::MAX)] {
+        for validators in [4, 7, super::MAX_PARTICIPANTS] {
             let args = proposal_args(validators, super::MAXIMUM_BLOCK_SIZE);
             super::validate_generate_args(&args);
         }
@@ -1714,9 +1661,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "--validators must be at most 65535")]
-    fn rejects_validator_count_above_coding_maximum() {
-        let args = proposal_args(u32::from(u16::MAX) + 1, 0);
+    #[should_panic(expected = "--validators must be at most 1024")]
+    fn rejects_validator_count_above_certificate_limit() {
+        let args = proposal_args(super::MAX_PARTICIPANTS + 1, super::MAXIMUM_BLOCK_SIZE);
         super::validate_generate_args(&args);
     }
 
@@ -1811,8 +1758,8 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "dkg_output: {}\nnum_validators: 4\n",
-                hex(&material.dkg_output.encode())
+                "vote_schedule: {}\nnum_validators: 4\n",
+                material.vote_schedule
             ),
         )
         .expect("failed to write config");

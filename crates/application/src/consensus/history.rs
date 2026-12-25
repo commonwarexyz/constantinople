@@ -41,8 +41,8 @@ pub(super) fn tx_counts(slots: &[Slot<Account>]) -> Vec<Option<u64>> {
 /// Every accepted participant has a `Put` slot because its count increased.
 /// Walking backward consumes exactly those increments, independent of staged
 /// key order or proposal candidates that were dropped.
-pub(super) fn entries<D: Digest>(
-    accepted: impl DoubleEndedIterator<Item = (PreparedTransfer, D)> + ExactSizeIterator,
+pub(super) fn entries<'a, D: Digest>(
+    accepted: impl DoubleEndedIterator<Item = (&'a PreparedTransfer, D)> + ExactSizeIterator,
     keys: &[AccountKey],
     counts: &[Option<u64>],
 ) -> Vec<TransactionHistoryEntry<D>> {
@@ -82,7 +82,7 @@ pub(super) fn entries<D: Digest>(
     result
 }
 
-pub(super) const fn header_range_to_target<D>(
+pub(super) fn header_range_to_target<D>(
     root: D,
     range: commonware_utils::range::NonEmptyRange<u64>,
 ) -> TransactionHistoryTarget<D>
@@ -91,7 +91,10 @@ where
 {
     TransactionHistoryTarget {
         root,
-        size: mmr::Location::new(range.end()),
+        range: commonware_utils::non_empty_range!(
+            mmr::Location::new(range.end() - 1),
+            mmr::Location::new(range.end())
+        ),
     }
 }
 
@@ -119,7 +122,7 @@ mod tests {
     use super::*;
     use crate::executor::{TransferAccount, account_slots, starting_accounts};
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::sha256;
+    use commonware_cryptography::blake3;
     use commonware_glue::transfers::{Plan, Selection};
     use commonware_parallel::Sequential;
     use commonware_utils::TestRng;
@@ -130,12 +133,12 @@ mod tests {
         AccountKey::from([index; AccountKey::SIZE])
     }
 
-    fn transfer(sender: u8, recipient: u8, nonce: u64) -> PreparedTransfer {
+    fn transfer(sender: u8, recipient: u8, position: u64) -> PreparedTransfer {
         PreparedTransfer {
+            key: constantinople_primitives::fixtures::key_use(position),
             sender: key(sender),
             recipient: key(recipient),
             value: 1,
-            nonce,
         }
     }
 
@@ -154,7 +157,7 @@ mod tests {
                 .collect();
             selection.register(starting_accounts(reads));
             for (transfer, keep) in round.iter().zip(selection.apply(round)) {
-                let digest = sha256::Digest::from([position; 32]);
+                let digest = blake3::Digest::from([position; 32]);
                 position += 1;
                 if !keep {
                     continue;
@@ -170,7 +173,7 @@ mod tests {
                     sender_index,
                     recipient_index,
                 });
-                accepted.push((*transfer, digest));
+                accepted.push((transfer, digest));
             }
         }
         let mut keys = selection.keys().to_vec();
@@ -192,7 +195,10 @@ mod tests {
             expected
         );
 
-        let body: Vec<_> = accepted.iter().map(|(transfer, _)| *transfer).collect();
+        let body: Vec<_> = accepted
+            .iter()
+            .map(|(transfer, _)| (*transfer).clone())
+            .collect();
         for seed in [0, 1, 2] {
             let plan = Plan::with_seed(&body, seed, &Sequential).unwrap();
             let reads = plan

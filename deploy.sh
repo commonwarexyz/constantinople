@@ -10,6 +10,7 @@ usage() {
     echo "  --adapter-store-api-key <key>           explorer Store read credential" >&2
     echo "  Credentials may also use CONSTANTINOPLE_STORE_API_KEY and CONSTANTINOPLE_ADAPTER_STORE_API_KEY." >&2
     echo "  --validators <count>                    default 50" >&2
+    echo "  --epochs <count>                        256 blocks per voting epoch, default 64" >&2
     echo "  --regions <comma-separated-regions>     default us-east-1,us-west-2" >&2
     echo "  --leader <rotating|stable>              default rotating" >&2
     echo "      rotating: a new leader every view" >&2
@@ -17,7 +18,8 @@ usage() {
     echo "  --bandwidth-weighting <default|vpc-1|ebs-1>" >&2
     echo "                                          default vpc-1 on validators, relayer, and spammer" >&2
     echo "  --max-propose-bytes <bytes>             default 16777216 rotating, 8388608 stable" >&2
-    echo "  --spammer-accounts <count>              default derived from the block cap, 12700 at 16 MiB" >&2
+    echo "  --spammer-accounts <count>              default derived from the block cap" >&2
+    echo "  --spammer-batch-size <count>            fixed payments per batch, disables jitter" >&2
     echo "  --spammer-submitters <count>            default 500 rotating, 200 stable" >&2
     echo "  --max-pool-bytes <bytes>                default deploy CLI value rotating, 536870912 stable" >&2
     echo "  --storage-size <gib>                    default 300" >&2
@@ -29,11 +31,13 @@ reset_options() {
     STORE_API_KEY=${CONSTANTINOPLE_STORE_API_KEY:-}
     ADAPTER_STORE_API_KEY=${CONSTANTINOPLE_ADAPTER_STORE_API_KEY:-}
     VALIDATORS=50
+    EPOCHS=64
     REGIONS=us-east-1,us-west-2
     LEADER=rotating
     BANDWIDTH_WEIGHTING=vpc-1
     MAX_PROPOSE_BYTES=
     SPAMMER_ACCOUNTS=
+    SPAMMER_BATCH_SIZE=
     SPAMMER_SUBMITTERS=
     MAX_POOL_BYTES=
     # Validators retain up to about 10,500 blocks, which is 164 GiB of full
@@ -69,6 +73,9 @@ parse_options() {
             --validators)
                 target=VALIDATORS
                 ;;
+            --epochs)
+                target=EPOCHS
+                ;;
             --regions)
                 target=REGIONS
                 ;;
@@ -80,6 +87,9 @@ parse_options() {
                 ;;
             --spammer-accounts)
                 target=SPAMMER_ACCOUNTS
+                ;;
+            --spammer-batch-size)
+                target=SPAMMER_BATCH_SIZE
                 ;;
             --max-propose-bytes)
                 target=MAX_PROPOSE_BYTES
@@ -169,24 +179,27 @@ prepare_deployment() {
         return 2
     fi
 
-    # A block holds at least one spammer transfer per 150 bytes of its cap. The
-    # default batch is the largest multiple of 100 accounts for which eight
-    # batches at their largest jittered size, the accounts plus a tenth, fit in
-    # one block.
-    local block_transfers=$((max_propose_bytes / 150))
-    local default_accounts=$((block_transfers / 8 * 10 / 11 / 100 * 100))
+    # Reserve 512 bytes for the header, proof and count. Each opening
+    # with the load generator's one-unit payment uses 483 bytes.
+    local block_transfers=$(((max_propose_bytes - 512) / 483))
+    local default_accounts=$((block_transfers / 8 * 10 / 11))
+    if ((default_accounts >= 100)); then
+        default_accounts=$((default_accounts / 100 * 100))
+    elif ((default_accounts < 2)); then
+        default_accounts=2
+    fi
 
     # Two signed batches per stream bound the spammer's memory at these stream
     # counts.
     GENERATE_ARGS=(
         --validators "$VALIDATORS"
+        --epochs "$EPOCHS"
         --relayer
         --spammer
         --indexer
         "${leader_args[@]}"
         --spammer-accounts "${SPAMMER_ACCOUNTS:-$default_accounts}"
         --spammer-submitters "${SPAMMER_SUBMITTERS:-$default_submitters}"
-        --spammer-accounts-jitter 0.1
         --spammer-presigned-batches 2
         --spammer-rayon-threads 14
         --worker-threads 3
@@ -194,9 +207,14 @@ prepare_deployment() {
         --indexer-worker-threads 8
         --indexer-rayon-threads 12
         --indexer-publisher-rayon-threads 4
-        --public-key-cache-size 5000000
         --max-propose-bytes "$max_propose_bytes"
     )
+
+    if [ -n "$SPAMMER_BATCH_SIZE" ]; then
+        GENERATE_ARGS+=(--spammer-batch-size "$SPAMMER_BATCH_SIZE")
+    else
+        GENERATE_ARGS+=(--spammer-accounts-jitter 0.1)
+    fi
 
     local max_pool_bytes=${MAX_POOL_BYTES:-$default_max_pool_bytes}
     if [ -n "$max_pool_bytes" ]; then
@@ -240,7 +258,7 @@ generate_deployment() (
     if [ -n "$ADAPTER_STORE_API_KEY" ]; then
         export CONSTANTINOPLE_ADAPTER_STORE_API_KEY="$ADAPTER_STORE_API_KEY"
     fi
-    cargo run --bin constantinople-deploy -- generate "${GENERATE_ARGS[@]}" \
+    cargo run --release --bin constantinople-deploy -- generate "${GENERATE_ARGS[@]}" \
         --output-dir "$bundle_dir/bundle" \
         remote \
         --http-cidr 0.0.0.0/0 --regions "$REGIONS" \

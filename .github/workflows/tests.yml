@@ -127,12 +127,9 @@ jobs:
           submodules: recursive
       - name: Run setup
         uses: ./.github/actions/setup
-        with:
-          additional-toolchain: nightly
-          additional-components: rustfmt,clippy
       - uses: taiki-e/install-action@just
       - name: fmt + lint
-        run: just lint
+        run: just install-lint-toolchain lint
 
   docs:
     name: Check Docs
@@ -164,14 +161,12 @@ jobs:
         uses: ./.github/actions/disk
       - name: Run setup
         uses: ./.github/actions/setup
-        with:
-          additional-toolchain: nightly
       - name: Install just & cargo-udeps
         uses: taiki-e/install-action@v2
         with:
           tool: just@1.43.0,cargo-udeps@${{ env.UDEPS_VERSION }}
       - name: Check for unused dependencies
-        run: just udeps
+        run: just install-lint-toolchain udeps
 
   # wasm:
   #   name: Build WASM

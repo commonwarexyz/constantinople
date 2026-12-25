@@ -9,18 +9,16 @@ use super::{Bundle, Certificate, TransactionRow};
 use crate::publisher::certificate::CertifiedHeader;
 use buffa::Message;
 use commonware_codec::Encode;
-use commonware_cryptography::{
-    bls12381::primitives::variant::MinSig,
-    sha256::{Digest, Sha256},
-};
-use commonware_cryptography_curve25519::signing::VerifyingKey;
+use commonware_cryptography::blake3::Digest;
+use commonware_cryptography_blake3::Blake3;
 use commonware_storage::{
     merkle::{Family as _, Location, Proof, mem::Mem, mmr, multi_proof_positions},
     qmdb,
 };
 use constantinople_application::consensus::{FinalizedTransactions, TransactionHistoryOperation};
-use constantinople_engine::types::{EngineBlock, EngineFinalization};
-use exoware_qmdb::proof::{RawBatchMultiProof, encode_operation_multi_proof};
+use constantinople_engine::types::{EngineBlock, LightFinalization};
+use constantinople_primitives::epoch::{Identity, VoteTree};
+use exoware_qmdb::proof::{OperationMultiProof, encode_operation_multi_proof};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -42,10 +40,10 @@ pub(super) const RETAINED_BLOCKS: usize = 64;
 const EVIDENCE_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Largest encoded evidence bundle a finalization report carries.
-pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
+pub const MAX_EVIDENCE_BYTES: usize = super::MAX_CERTIFICATE_BYTES + 16 * 1024;
 
-type Block = EngineBlock<Sha256, VerifyingKey>;
-type Finalization = EngineFinalization<VerifyingKey, MinSig>;
+type Block = EngineBlock<Blake3, Identity>;
+type Finalization = LightFinalization<Identity, VoteTree>;
 
 /// Why a node has no evidence for a transaction it was asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +72,8 @@ struct Tree {
 impl Tree {
     /// Extends the frontier before the block with its operations. Returns `None` when the result
     /// does not reproduce the header's transactions root.
-    fn new(block: &Block, transactions: &FinalizedTransactions<Sha256>) -> Option<Self> {
-        let hasher = qmdb::hasher::<Sha256>();
+    fn new(block: &Block, transactions: &FinalizedTransactions<Blake3>) -> Option<Self> {
+        let hasher = qmdb::hasher::<Blake3>();
         let mut nodes = Mem::<mmr::Family, Digest>::from_components(
             Vec::new(),
             transactions.start,
@@ -85,7 +83,7 @@ impl Tree {
         let mut batch = nodes.new_batch();
         let mut indices = HashMap::with_capacity(transactions.operations.len());
         for (index, operation) in transactions.operations.iter().enumerate() {
-            if let TransactionHistoryOperation::<Sha256>::Append(entry) = operation {
+            if let TransactionHistoryOperation::<Blake3>::Append(entry) = operation {
                 indices.insert(entry.digest, index);
             }
             batch = batch.add(&hasher, &operation.encode());
@@ -100,7 +98,7 @@ impl Tree {
 }
 
 /// Peaks below the inactivity floor that the header's transactions root commits to.
-fn inactive_peaks(block: &Block, transactions: &FinalizedTransactions<Sha256>) -> usize {
+fn inactive_peaks(block: &Block, transactions: &FinalizedTransactions<Blake3>) -> usize {
     mmr::Family::inactive_peaks(
         transactions.end,
         Location::new(block.header.transactions_range.start()),
@@ -110,7 +108,7 @@ fn inactive_peaks(block: &Block, transactions: &FinalizedTransactions<Sha256>) -
 /// A finalized block, the transaction-history range it appended and its lazily built tree.
 struct Recorded {
     block: Block,
-    transactions: FinalizedTransactions<Sha256>,
+    transactions: FinalizedTransactions<Blake3>,
     tree: OnceLock<Option<Tree>>,
     /// Set once the job that builds the tree has been started.
     building: AtomicBool,
@@ -152,7 +150,7 @@ impl Recorded {
         let header = &self.block.header;
         let transactions = &self.transactions;
         let operation = transactions.operations.get(index)?;
-        let TransactionHistoryOperation::<Sha256>::Append(entry) = operation else {
+        let TransactionHistoryOperation::<Blake3>::Append(entry) = operation else {
             return None;
         };
         let transaction = self.block.body.get(index)?;
@@ -164,8 +162,8 @@ impl Recorded {
             .into_iter()
             .map(|position| tree.nodes.get_node(position))
             .collect::<Option<Vec<_>>>()?;
-        let proof = RawBatchMultiProof {
-            watermark: Location::new(transactions.end.as_u64().checked_sub(1)?),
+        let proof = OperationMultiProof {
+            tip: Location::new(transactions.end.as_u64().checked_sub(1)?),
             ops_root: header.transactions_root,
             ops_root_witness: None,
             proof: Proof {
@@ -173,7 +171,7 @@ impl Recorded {
                 inactive_peaks: inactive_peaks(&self.block, transactions),
                 digests,
             },
-            operations: vec![(location, operation.encode())],
+            encoded_operations: vec![(location, operation.encode())],
         };
 
         // Block one has no parent header. Every later block links to its parent's digest.
@@ -235,7 +233,7 @@ impl RecentFinalized {
 
     /// Records a finalized block with the transaction-history range it appended. Recording
     /// stores shared handles and never waits, so it can run on the finalization path.
-    pub fn record(&self, block: Block, transactions: FinalizedTransactions<Sha256>) {
+    pub fn record(&self, block: Block, transactions: FinalizedTransactions<Blake3>) {
         let height = block.header.height;
         let recorded = Arc::new(Recorded {
             block,

@@ -10,16 +10,16 @@ use super::{
 };
 use ahash::{AHashMap, AHashSet};
 use commonware_codec::EncodeSize;
-use commonware_consensus::marshal::Update;
+use commonware_consensus::simplex::marshal::Update;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
 use commonware_utils::{Acknowledgement, channel::fallible::OneshotExt};
-use constantinople_primitives::{LazySignedTransaction, PublicKeyCache, VerifiedTransaction};
+use constantinople_primitives::{LazySignedTransaction, VerifiedTransaction};
 use futures::future::{Either, select};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{VecDeque, hash_map::Entry},
     fmt::Display,
     hash::Hash,
     pin::pin,
@@ -53,15 +53,15 @@ pub type AccountReaderCell = Arc<OnceLock<Arc<dyn AccountReader>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TxStatus {
-    /// The batch's block was finalized.
+    /// Every payment finalized. The height is the last one that included a payment.
     Finalized { height: u64 },
-    /// The batch's block was finalized, but some transactions were filtered.
+    /// Some payments finalized. The height is the last one that included a payment.
     PartiallyFinalized {
         height: u64,
         included: u64,
         filtered: u64,
     },
-    /// The batch was proposed but its block was not finalized.
+    /// No payment in the batch was recorded as finalized.
     Dropped,
 }
 
@@ -76,15 +76,15 @@ pub enum TxStatus {
 pub enum BatchStatus {
     /// The batch is accepted by this validator but has not resolved yet.
     Accepted,
-    /// The batch's block was finalized.
+    /// Every payment finalized. The height is the last one that included a payment.
     Finalized { height: u64 },
-    /// The batch's block was finalized, but some transactions were filtered.
+    /// Some payments finalized. The height is the last one that included a payment.
     PartiallyFinalized {
         height: u64,
         included: Vec<String>,
         filtered: Vec<String>,
     },
-    /// The batch was proposed but its block was not finalized.
+    /// No payment in the batch was recorded as finalized.
     Dropped,
 }
 
@@ -139,34 +139,144 @@ impl<D: Display> StoredBatchStatus<D> {
 pub struct Config<St: Strategy> {
     /// Maximum total bytes the pool will hold. Must exceed `max_propose_bytes`.
     pub max_pool_bytes: usize,
-    /// Maximum encoded signed transaction bytes per proposal and admitted batch.
+    /// Maximum packed bytes per proposal and standalone bytes per admitted batch.
     /// Callers must reserve block framing from their encoded-block budget
     /// before setting this limit.
     pub max_propose_bytes: usize,
     /// Transaction signing namespace used for signature verification.
     pub namespace: &'static [u8],
-    /// Number of finalized blocks to wait before marking a proposed
-    /// batch as [`TxStatus::Dropped`].
+    /// Number of finalized blocks to wait before dropping an outstanding payment,
+    /// counted from the height where it was proposed.
     pub drop_grace_blocks: u64,
     /// Parallel execution strategy for ingress batch verification (decoding,
     /// seal hashing, batch signature verification), finalized-block digest
     /// extraction and block release in the actor, and hex-encoding digest
     /// lists for status responses.
     pub strategy: St,
-    /// Shared cache of decompressed secp256r1 transaction public keys.
-    pub public_key_cache: PublicKeyCache,
+}
+
+/// The actor owns digest reservations. Verification workers can prepare the bytes independently.
+pub(super) enum Submitted<H: Hasher> {
+    Direct(Vec<VerifiedTransaction<H>>),
+    Prepared(PoolEntry<H>),
+}
+
+impl<H: Hasher> From<Vec<VerifiedTransaction<H>>> for Submitted<H> {
+    fn from(txs: Vec<VerifiedTransaction<H>>) -> Self {
+        Self::Direct(txs)
+    }
+}
+
+impl<H: Hasher> Submitted<H> {
+    pub(super) fn verified(txs: Vec<VerifiedTransaction<H>>) -> (Self, Vec<H::Digest>) {
+        // Every submitted position gets a result, even when the pool has seen the digest.
+        let digests: Vec<_> = txs.iter().map(|tx| *tx.message_digest()).collect();
+
+        // Admission charges the entire independently encoded payment.
+        let transactions: Vec<_> = txs.into_iter().map(LazySignedTransaction::new).collect();
+        let total_bytes = transactions.iter().map(EncodeSize::encode_size).sum();
+        let mut entry = PoolEntry {
+            transactions,
+            digests: digests.clone(),
+            total_bytes,
+            block_bytes: 0,
+        };
+        entry.pack();
+        (Self::Prepared(entry), digests)
+    }
+
+    /// Returns the accepted payments and whether their encoding still needs packing.
+    fn reserve(self, payments: &mut Payments<H::Digest>) -> (PoolEntry<H>, bool) {
+        let mut entry = match self {
+            Self::Direct(raw) => return (new_entry(raw, payments), true),
+            Self::Prepared(entry) => entry,
+        };
+
+        // Keep the first in-flight copy in FIFO order.
+        let original = entry.digests.len();
+        let mut kept = 0;
+        let mut scanned = 0;
+        entry.transactions.retain(|_| {
+            let digest = entry.digests[scanned];
+            scanned += 1;
+            let payment = payments.entry(digest).or_default();
+            if payment.in_flight {
+                return false;
+            }
+            payment.in_flight = true;
+            if kept != scanned - 1 {
+                entry.digests[kept] = digest;
+            }
+            kept += 1;
+            true
+        });
+
+        // Filtering changes both the charge and the adjacency of the surviving payments.
+        if kept != original {
+            entry.digests.truncate(kept);
+            entry.total_bytes = entry.transactions.iter().map(EncodeSize::encode_size).sum();
+        }
+        (entry, kept != original)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_values(self) -> Vec<VerifiedTransaction<H>> {
+        match self {
+            Self::Direct(raw) => raw,
+            Self::Prepared(entry) => entry
+                .transactions
+                .into_iter()
+                .map(|tx| tx.into_value().expect("verified payment"))
+                .collect(),
+        }
+    }
 }
 
 /// A batch of transactions waiting in the pool.
 ///
-/// Each transaction is held behind a shared handle, the element type of a block body, so serving
-/// a proposal moves handles rather than transactions. The handles of an admitted batch share one
-/// buffer of `total_bytes` that holds the batch's encoding and nothing else.
-struct PoolEntry<H: Hasher> {
+/// Each handle can move directly into a block body. The handles in this entry
+/// share a buffer holding exactly their encoded payments.
+pub(super) struct PoolEntry<H: Hasher> {
     transactions: Vec<LazySignedTransaction<H>>,
     /// The message digest of each transaction, in order.
     digests: Vec<H::Digest>,
     total_bytes: usize,
+    /// Encoded cost when this entry starts at a block boundary.
+    block_bytes: usize,
+}
+
+impl<H: Hasher> PoolEntry<H> {
+    fn pack(&mut self) {
+        LazySignedTransaction::pack(&mut self.transactions);
+        self.block_bytes = LazySignedTransaction::block_bytes(&self.transactions);
+    }
+
+    /// Take the longest prefix that fits when the whole entry exceeds the budget.
+    fn take_prefix(&mut self, budget: usize) -> Option<Self> {
+        // Stop at the first payment that would break FIFO order if skipped.
+        let (count, block_bytes) = LazySignedTransaction::block_prefix(&self.transactions, budget);
+        let total_bytes = self.transactions[..count]
+            .iter()
+            .map(EncodeSize::encode_size)
+            .sum::<usize>();
+        if count == 0 {
+            return None;
+        }
+
+        // Each side can outlive the other. Give each its own encoding buffer.
+        let mut transactions: Vec<_> = self.transactions.drain(..count).collect();
+        LazySignedTransaction::pack(&mut transactions);
+        self.total_bytes -= total_bytes;
+
+        // The tail must stand alone when it leads the next proposal.
+        self.pack();
+        Some(Self {
+            block_bytes,
+            transactions,
+            digests: self.digests.drain(..count).collect(),
+            total_bytes,
+        })
+    }
 }
 
 struct PoolLane<H: Hasher> {
@@ -183,7 +293,7 @@ impl<H: Hasher> PoolLane<H> {
     }
 }
 
-/// A batch proposed at a given height.
+/// Payments selected together at one proposal height.
 struct ProposedBatch<D> {
     height: u64,
     digests: Vec<D>,
@@ -247,7 +357,7 @@ where
 
 fn batch_status_from_outcomes<D>(
     digests: &[D],
-    outcomes: &AHashMap<D, DigestOutcome>,
+    payments: &Payments<D>,
 ) -> Option<StoredBatchStatus<D>>
 where
     D: Copy + Eq + Hash,
@@ -257,9 +367,9 @@ where
     let mut finalized_height = 0;
 
     for digest in digests {
-        match outcomes.get(digest) {
+        match payments.get(digest)?.outcome {
             Some(DigestOutcome::Finalized { height }) => {
-                finalized_height = finalized_height.max(*height);
+                finalized_height = finalized_height.max(height);
                 included.push(*digest);
             }
             Some(DigestOutcome::Dropped) => filtered.push(*digest),
@@ -339,27 +449,33 @@ fn send_pending_waiters<D>(
     }
 }
 
-fn watch_batch<D>(batch_id: &Arc<str>, digests: &[D], watchers: &mut AHashMap<D, Vec<Arc<str>>>)
+/// A retry can be in flight while an earlier outcome still belongs to a split batch.
+#[derive(Default)]
+struct Payment {
+    in_flight: bool,
+    outcome: Option<DigestOutcome>,
+    batches: smallvec::SmallVec<[Arc<str>; 1]>,
+}
+
+type Payments<D> = AHashMap<D, Payment>;
+
+fn watch_batch<D>(batch_id: &Arc<str>, digests: &[D], payments: &mut Payments<D>)
 where
     D: Copy + Eq + Hash,
 {
-    let mut seen: AHashSet<D> = AHashSet::new();
     for digest in digests {
-        if !seen.insert(*digest) {
-            continue;
+        // One submission registers all its positions before another can append.
+        let payment = payments.entry(*digest).or_default();
+        if payment.batches.last() != Some(batch_id) {
+            payment.batches.push(Arc::clone(batch_id));
         }
-        watchers
-            .entry(*digest)
-            .or_default()
-            .push(Arc::clone(batch_id));
     }
 }
 
 fn forget_batch<D>(
     batch_id: &str,
     batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-    watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-    outcomes: &mut AHashMap<D, DigestOutcome>,
+    payments: &mut Payments<D>,
     pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
 ) where
     D: Copy + Eq + Hash,
@@ -369,62 +485,30 @@ fn forget_batch<D>(
         return;
     };
 
-    let mut seen: AHashSet<D> = AHashSet::new();
+    // Bound the cost of repeated positions in a batch shared with other submitters.
+    let mut shared = AHashSet::new();
     for digest in digests {
-        if !seen.insert(digest) {
-            continue;
+        if let Entry::Occupied(mut slot) = payments.entry(digest) {
+            let payment = slot.get_mut();
+            if payment.batches.len() > 1 && !shared.insert(digest) {
+                continue;
+            }
+            payment.batches.retain(|id| id.as_ref() != batch_id);
+            if payment.batches.is_empty() {
+                // Eviction of the last receipt does not cancel the queued payment.
+                if payment.in_flight {
+                    payment.outcome = None;
+                } else {
+                    slot.remove();
+                }
+            }
         }
-        let Some(batch_ids) = watchers.get_mut(&digest) else {
-            continue;
-        };
-        batch_ids.retain(|known| known.as_ref() != batch_id);
-        if batch_ids.is_empty() {
-            watchers.remove(&digest);
-            outcomes.remove(&digest);
-        }
     }
-}
-
-fn forget_expired_batches<D>(
-    expired: Vec<Arc<str>>,
-    batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-    watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-    outcomes: &mut AHashMap<D, DigestOutcome>,
-    pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
-) where
-    D: Copy + Eq + Hash,
-{
-    for batch_id in expired {
-        forget_batch(
-            &batch_id,
-            batch_digests,
-            watchers,
-            outcomes,
-            pending_waiters,
-        );
-    }
-}
-
-fn watched_batches_for<D>(
-    digests: &[D],
-    watchers: &AHashMap<D, Vec<Arc<str>>>,
-) -> AHashSet<Arc<str>>
-where
-    D: Copy + Eq + Hash,
-{
-    let mut affected: AHashSet<Arc<str>> = AHashSet::new();
-    for digest in digests {
-        let Some(batch_ids) = watchers.get(digest) else {
-            continue;
-        };
-        affected.extend(batch_ids.iter().cloned());
-    }
-    affected
 }
 
 /// Pops pool entries for a proposal at `height`, recording each served batch.
 ///
-/// `filled` counts encoded signed transaction bytes already selected.
+/// `filled` counts the standalone bytes of payments already selected.
 /// Initial selections and refills both stay within the remaining budget.
 fn pop_lane_proposal<H>(
     pool: &mut PoolLane<H>,
@@ -440,13 +524,17 @@ where
     let mut batch_txs = Vec::new();
     let mut batch_bytes = 0;
 
-    while let Some(entry) = pool.entries.front() {
-        if entry.total_bytes > budget - batch_bytes {
+    while let Some(front) = pool.entries.front_mut() {
+        let remaining = budget - batch_bytes;
+        let entry = if front.block_bytes <= remaining {
+            pool.entries.pop_front().expect("front was Some")
+        } else if let Some(prefix) = front.take_prefix(remaining) {
+            prefix
+        } else {
             break;
-        }
-        let entry = pool.entries.pop_front().expect("front was Some");
+        };
         pool.bytes -= entry.total_bytes;
-        batch_bytes += entry.total_bytes;
+        batch_bytes += entry.block_bytes;
         proposed.push_back(ProposedBatch {
             height,
             digests: entry.digests,
@@ -481,7 +569,7 @@ where
 }
 
 /// Applies one finalized block's digest set to the outstanding proposed
-/// batches, recording per-digest outcomes and pruning `known_digests`.
+/// batches, recording the outcome of each payment.
 ///
 /// Returns the batch ids whose digests gained outcomes, for terminal-status
 /// resolution by the caller.
@@ -491,22 +579,13 @@ fn resolve_proposed_batches<D>(
     finalized: &AHashSet<D>,
     height: u64,
     drop_grace_blocks: u64,
-    known_digests: &mut AHashSet<D>,
-    digest_outcomes: &mut AHashMap<D, DigestOutcome>,
-    digest_watchers: &AHashMap<D, Vec<Arc<str>>>,
+    payments: &mut Payments<D>,
 ) -> Vec<Arc<str>>
 where
     D: Copy + Eq + Hash,
 {
     let mut resolution = ReportResolution::new(height, drop_grace_blocks, proposed.len());
-    resolution.examine(
-        proposed,
-        finalized,
-        usize::MAX,
-        known_digests,
-        digest_outcomes,
-        digest_watchers,
-    );
+    resolution.examine(proposed, finalized, usize::MAX, payments);
     resolution.unsettled
 }
 
@@ -533,14 +612,15 @@ struct ReportResolution<D> {
     drop_grace_blocks: u64,
     /// Batches at the front of `proposed` this block has yet to examine.
     unexamined: usize,
+    /// Outstanding proposals have disjoint payments. After the last
+    /// match, the remaining batches only need an expiration check.
+    matched: usize,
     /// Examined batches still outstanding, in proposal order.
     retained: VecDeque<ProposedBatch<D>>,
     /// Submitted batches whose digests gained outcomes.
     affected: AHashSet<Arc<str>>,
-    /// Affected batches to check for a terminal status once every proposed
-    /// batch is examined, and how many of them are checked.
+    /// Batches still to check once every proposed batch has been examined.
     unsettled: Vec<Arc<str>>,
-    settled: usize,
 }
 
 impl<D> ReportResolution<D>
@@ -554,10 +634,10 @@ where
             height,
             drop_grace_blocks,
             unexamined,
+            matched: 0,
             retained: VecDeque::new(),
             affected: AHashSet::new(),
             unsettled: Vec::new(),
-            settled: 0,
         }
     }
 
@@ -568,9 +648,7 @@ where
         proposed: &mut VecDeque<ProposedBatch<D>>,
         finalized: &AHashSet<D>,
         budget: usize,
-        known_digests: &mut AHashSet<D>,
-        digest_outcomes: &mut AHashMap<D, DigestOutcome>,
-        digest_watchers: &AHashMap<D, Vec<Arc<str>>>,
+        payments: &mut Payments<D>,
     ) -> bool {
         let mut spent = 0usize;
         while self.unexamined > 0 && spent < budget {
@@ -581,32 +659,41 @@ where
             spent = spent.saturating_add(batch.digests.len().max(1));
 
             let expired = self.height >= batch.height + self.drop_grace_blocks;
-            let any_finalized = batch
-                .digests
-                .iter()
-                .any(|digest| finalized.contains(digest));
+            let any_finalized = self.matched < finalized.len()
+                && batch
+                    .digests
+                    .iter()
+                    .any(|digest| finalized.contains(digest));
             if !any_finalized && !expired {
                 self.retained.push_back(batch);
                 continue;
             }
 
-            self.affected
-                .extend(watched_batches_for(&batch.digests, digest_watchers));
             let mut outstanding = Vec::new();
             for digest in &batch.digests {
+                let payment = payments
+                    .get_mut(digest)
+                    .expect("proposed payment is tracked");
+                for id in &payment.batches {
+                    if !self.affected.contains(id) {
+                        self.affected.insert(id.clone());
+                    }
+                }
                 if finalized.contains(digest) {
-                    digest_outcomes.insert(
-                        *digest,
-                        DigestOutcome::Finalized {
-                            height: self.height,
-                        },
-                    );
-                    known_digests.remove(digest);
+                    self.matched += 1;
+                    payment.outcome = Some(DigestOutcome::Finalized {
+                        height: self.height,
+                    });
                 } else if expired {
-                    digest_outcomes.insert(*digest, DigestOutcome::Dropped);
-                    known_digests.remove(digest);
+                    // Expiring a retry cannot undo an earlier finalization.
+                    payment.outcome.get_or_insert(DigestOutcome::Dropped);
                 } else {
                     outstanding.push(*digest);
+                    continue;
+                }
+                payment.in_flight = false;
+                if payment.batches.is_empty() {
+                    payments.remove(digest);
                 }
             }
             if !outstanding.is_empty() {
@@ -631,39 +718,34 @@ where
     /// Resolves terminal statuses for affected batches until `budget` digests
     /// are spent, returning whether every affected batch is checked. Call
     /// only after [`Self::examine`] has returned `true`.
-    #[allow(clippy::too_many_arguments)]
     fn settle(
         &mut self,
         budget: usize,
         statuses: &mut AHashMap<Arc<str>, StoredBatchStatus<D>>,
-        status_order: &mut VecDeque<Arc<str>>,
         batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-        digest_watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-        digest_outcomes: &mut AHashMap<D, DigestOutcome>,
+        payments: &mut Payments<D>,
         pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
     ) -> bool {
         let mut spent = 0usize;
         while spent < budget {
-            let Some(batch_id) = self.unsettled.get(self.settled) else {
+            let Some(batch_id) = self.unsettled.pop() else {
                 return true;
             };
-            self.settled += 1;
-            spent = spent.saturating_add(
-                batch_digests
-                    .get(batch_id.as_ref())
-                    .map_or(1, |digests| digests.len().max(1)),
-            );
-            resolve_batch_if_terminal(
-                batch_id,
-                statuses,
-                status_order,
-                batch_digests,
-                digest_watchers,
-                digest_outcomes,
-                pending_waiters,
-            );
+            let digests = batch_digests
+                .get(batch_id.as_ref())
+                .expect("batch is still subscribed");
+            spent = spent.saturating_add(digests.len().max(1));
+            let Some(status) = batch_status_from_outcomes(digests, payments) else {
+                continue;
+            };
+            let stored = statuses
+                .get_mut(batch_id.as_ref())
+                .expect("active batch has a status");
+            *stored = status;
+            send_pending_waiters(pending_waiters, &batch_id, stored);
+            forget_batch(&batch_id, batch_digests, payments, pending_waiters);
         }
-        self.settled == self.unsettled.len()
+        self.unsettled.is_empty()
     }
 }
 
@@ -716,49 +798,11 @@ fn serve_queued_proposals<C, P, H>(
     }
 }
 
-fn resolve_batch_if_terminal<D>(
-    batch_id: &Arc<str>,
-    statuses: &mut AHashMap<Arc<str>, StoredBatchStatus<D>>,
-    status_order: &mut VecDeque<Arc<str>>,
-    batch_digests: &mut AHashMap<Arc<str>, Vec<D>>,
-    digest_watchers: &mut AHashMap<D, Vec<Arc<str>>>,
-    digest_outcomes: &mut AHashMap<D, DigestOutcome>,
-    pending_waiters: &mut AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
-) where
-    D: Copy + Eq + Hash,
-{
-    let Some(digests) = batch_digests.get(batch_id.as_ref()) else {
-        return;
-    };
-    let Some(status) = batch_status_from_outcomes(digests, digest_outcomes) else {
-        return;
-    };
-
-    let expired = remember_status(statuses, status_order, Arc::clone(batch_id), status);
-    if let Some(status) = statuses.get(batch_id.as_ref()) {
-        send_pending_waiters(pending_waiters, batch_id.as_ref(), status);
-    }
-    forget_batch(
-        batch_id.as_ref(),
-        batch_digests,
-        digest_watchers,
-        digest_outcomes,
-        pending_waiters,
-    );
-    forget_expired_batches(
-        expired,
-        batch_digests,
-        digest_watchers,
-        digest_outcomes,
-        pending_waiters,
-    );
-}
-
 /// Builds the pool entry of a submission's transactions not already known, recording their
 /// digests as known.
 fn new_entry<H>(
     transactions: Vec<VerifiedTransaction<H>>,
-    known_digests: &mut AHashSet<H::Digest>,
+    payments: &mut Payments<H::Digest>,
 ) -> PoolEntry<H>
 where
     H: Hasher,
@@ -768,27 +812,33 @@ where
         transactions: Vec::with_capacity(transactions.len()),
         digests: Vec::with_capacity(transactions.len()),
         total_bytes: 0,
+        block_bytes: 0,
     };
     for transaction in transactions {
         let digest = *transaction.message_digest();
-        if !known_digests.insert(digest) {
+        let payment = payments.entry(digest).or_default();
+        if payment.in_flight {
             continue;
         }
+        payment.in_flight = true;
         entry.total_bytes += transaction.encode_size();
         entry.digests.push(digest);
         entry
             .transactions
             .push(LazySignedTransaction::new(transaction));
     }
+    entry.block_bytes = entry.total_bytes;
     entry
 }
 
-fn remove_known_digests<D>(digests: &[D], known_digests: &mut AHashSet<D>)
-where
-    D: Eq + Hash,
-{
+/// Undo only the reservations made by the refused submission.
+fn rollback<D: Eq + Hash>(digests: &[D], payments: &mut Payments<D>) {
     for digest in digests {
-        known_digests.remove(digest);
+        let payment = payments.get_mut(digest).expect("payment was reserved");
+        payment.in_flight = false;
+        if payment.batches.is_empty() {
+            payments.remove(digest);
+        }
     }
 }
 
@@ -845,7 +895,6 @@ where
     namespace: &'static [u8],
     drop_grace_blocks: u64,
     strategy: St,
-    public_key_cache: PublicKeyCache,
     account_reader: AccountReaderCell,
 }
 
@@ -887,7 +936,6 @@ where
             namespace: config.namespace,
             drop_grace_blocks: config.drop_grace_blocks,
             strategy: config.strategy,
-            public_key_cache: config.public_key_cache,
             account_reader,
         }
     }
@@ -910,7 +958,6 @@ where
             namespace,
             drop_grace_blocks,
             strategy,
-            public_key_cache,
             account_reader,
         } = self;
 
@@ -923,8 +970,8 @@ where
             background_capacity,
             background_bytes: background_bytes.clone(),
             strategy: strategy.clone(),
-            public_key_cache,
             account_reader,
+            background_waiter: tokio::sync::Mutex::new(()),
             ingress_permits: Arc::new(Semaphore::new(
                 http::INGRESS_PERMITS.load(Ordering::Relaxed),
             )),
@@ -938,11 +985,9 @@ where
         let mut statuses: AHashMap<Arc<str>, StoredBatchStatus<H::Digest>> = AHashMap::new();
         let mut status_order = VecDeque::new();
         let mut batch_digests: AHashMap<Arc<str>, Vec<H::Digest>> = AHashMap::new();
-        let mut digest_watchers: AHashMap<H::Digest, Vec<Arc<str>>> = AHashMap::new();
-        let mut digest_outcomes: AHashMap<H::Digest, DigestOutcome> = AHashMap::new();
+        let mut payments = Payments::new();
         let mut pending_waiters: AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>> =
             AHashMap::new();
-        let mut known_digests: AHashSet<H::Digest> = AHashSet::new();
 
         // With proposal priority on, everything already queued is taken first and a proposal
         // request among it is served before the rest, and block reports pause between bounded
@@ -1000,7 +1045,7 @@ where
                         continue;
                     }
 
-                    let mut entry = new_entry(transactions, &mut known_digests);
+                    let (mut entry, needs_pack) = transactions.reserve(&mut payments);
                     if !entry.transactions.is_empty()
                         && !can_admit_submission(
                             lane,
@@ -1011,7 +1056,7 @@ where
                             max_propose_bytes,
                         )
                     {
-                        remove_known_digests(&entry.digests, &mut known_digests);
+                        rollback(&entry.digests, &mut payments);
 
                         // A background batch that would fit the empty pool is refused only for
                         // lack of room right now. Its waiter is closed without an answer, which
@@ -1041,15 +1086,16 @@ where
                         Arc::clone(&batch_id),
                         StoredBatchStatus::Accepted,
                     );
-                    watch_batch(&batch_id, &digests, &mut digest_watchers);
+                    watch_batch(&batch_id, &digests, &mut payments);
                     batch_digests.insert(Arc::clone(&batch_id), digests);
-                    forget_expired_batches(
-                        expired,
-                        &mut batch_digests,
-                        &mut digest_watchers,
-                        &mut digest_outcomes,
-                        &mut pending_waiters,
-                    );
+                    for expired_id in expired {
+                        forget_batch(
+                            &expired_id,
+                            &mut batch_digests,
+                            &mut payments,
+                            &mut pending_waiters,
+                        );
+                    }
                     if let Some(result) = result {
                         pending_waiters
                             .entry(Arc::clone(&batch_id))
@@ -1060,9 +1106,9 @@ where
                         let _ = ingest_result.send(IngestStatus::Accepted);
                     }
                     if !entry.transactions.is_empty() {
-                        // The batch is queued with its encoding in one buffer, so a block that
-                        // takes it encodes it by copying that buffer.
-                        LazySignedTransaction::pack(&mut entry.transactions);
+                        if needs_pack {
+                            entry.pack();
+                        }
                         let pool = match lane {
                             SubmissionLane::Foreground => &mut foreground_pool,
                             SubmissionLane::Background => &mut background_pool,
@@ -1153,9 +1199,7 @@ where
                         &mut proposed,
                         &finalized,
                         report_slice,
-                        &mut known_digests,
-                        &mut digest_outcomes,
-                        &digest_watchers,
+                        &mut payments,
                     ) {
                         serve_queued_proposals(
                             &mut backlog,
@@ -1169,10 +1213,8 @@ where
                     while !resolution.settle(
                         report_slice,
                         &mut statuses,
-                        &mut status_order,
                         &mut batch_digests,
-                        &mut digest_watchers,
-                        &mut digest_outcomes,
+                        &mut payments,
                         &mut pending_waiters,
                     ) {
                         serve_queued_proposals(
@@ -1197,23 +1239,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, PoolEntry,
-        PoolLane, ProposedBatch, ReportResolution, StoredBatchStatus, SubmissionLane, TxStatus,
-        batch_status_from_outcomes, can_admit_submission, ingest_status_from_batch, new_entry,
-        pop_lane_proposal, pop_proposal, remember_status, resolve_proposed_batches,
-        serve_queued_proposals, status_for_finalized_block, watch_batch,
+        Actor, ActorReceiver, Config, DigestOutcome, IngestStatus, Mailbox, Message, Payment,
+        Payments, PoolEntry, PoolLane, ProposedBatch, ReportResolution, StoredBatchStatus,
+        SubmissionLane, TxStatus, batch_status_from_outcomes, can_admit_submission, forget_batch,
+        ingest_status_from_batch, new_entry, pop_lane_proposal, pop_proposal, remember_status,
+        resolve_proposed_batches, rollback, serve_queued_proposals, status_for_finalized_block,
+        watch_batch,
     };
     use ahash::{AHashMap, AHashSet};
     use commonware_codec::{Encode as _, EncodeSize as _};
-    use commonware_cryptography::{Signer, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_cryptography::blake3;
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, Supervisor as _};
-    use commonware_utils::NZUsize;
+    use commonware_runtime::Runner as _;
     use constantinople_primitives::{
-        LazySignedTransaction, PublicKeyCache, TRANSACTION_NAMESPACE, Transaction,
-        TransactionPublicKey, VerifiedTransaction,
+        LazySignedTransaction, TRANSACTION_NAMESPACE, Transaction, VerifiedTransaction,
+        epoch::Identity,
     };
     use core::num::NonZeroU64;
     use rand::{SeedableRng, rngs::StdRng};
@@ -1227,18 +1269,13 @@ mod tests {
     #[should_panic(expected = "pool must leave capacity for background submissions")]
     fn background_requires_capacity_beyond_foreground_reserve() {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
-            let (mailbox, receiver) =
-                Mailbox::<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>::channel(1);
+            let (mailbox, receiver) = Mailbox::<blake3::Digest, Identity, Blake3>::channel(1);
             let config = Config {
                 max_pool_bytes: 1_000,
                 max_propose_bytes: 1_000,
                 namespace: TRANSACTION_NAMESPACE,
                 drop_grace_blocks: 2,
                 strategy: Sequential,
-                public_key_cache: PublicKeyCache::new(
-                    context.child("public_key_cache"),
-                    NZUsize!(16),
-                ),
             };
 
             let _actor = Actor::new(
@@ -1254,23 +1291,23 @@ mod tests {
     #[test]
     fn terminal_batch_statuses_preserve_ingest_truth() {
         assert_eq!(
-            ingest_status_from_batch::<sha256::Digest>(&StoredBatchStatus::Accepted),
+            ingest_status_from_batch::<blake3::Digest>(&StoredBatchStatus::Accepted),
             IngestStatus::Accepted,
         );
         assert_eq!(
-            ingest_status_from_batch::<sha256::Digest>(&StoredBatchStatus::Finalized { height: 7 }),
+            ingest_status_from_batch::<blake3::Digest>(&StoredBatchStatus::Finalized { height: 7 }),
             IngestStatus::Accepted,
         );
         assert_eq!(
             ingest_status_from_batch(&StoredBatchStatus::PartiallyFinalized {
                 height: 7,
-                included: vec![sha256::Digest::from([1; 32])],
-                filtered: vec![sha256::Digest::from([2; 32])],
+                included: vec![blake3::Digest::from([1; 32])],
+                filtered: vec![blake3::Digest::from([2; 32])],
             }),
             IngestStatus::Dropped,
         );
         assert_eq!(
-            ingest_status_from_batch::<sha256::Digest>(&StoredBatchStatus::Dropped),
+            ingest_status_from_batch::<blake3::Digest>(&StoredBatchStatus::Dropped),
             IngestStatus::Dropped,
         );
     }
@@ -1278,9 +1315,9 @@ mod tests {
     #[test]
     fn partial_finalization_reports_filtered_digests() {
         let mut rng = StdRng::from_seed([7; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
-        let third = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
+        let third = blake3::Digest::random(&mut rng);
         let digests = vec![first, second, third];
         let finalized = [first, third].into_iter().collect::<AHashSet<_>>();
 
@@ -1299,8 +1336,8 @@ mod tests {
     #[test]
     fn finalized_status_requires_full_inclusion() {
         let mut rng = StdRng::from_seed([9; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
         let finalized = [first, second].into_iter().collect::<AHashSet<_>>();
 
@@ -1310,22 +1347,67 @@ mod tests {
     }
 
     #[test]
-    fn new_transactions_filters_duplicate_digests() {
-        let signer = ed25519::SigningKey::from_seed(1);
-        let recipient = ed25519::SigningKey::from_seed(2).public_key();
-        let transaction = Transaction::new(
-            TransactionPublicKey::ed25519(signer.public_key()),
-            TransactionPublicKey::ed25519(recipient),
-            NonZeroU64::new(1).expect("non-zero"),
-            0,
-        )
-        .seal_and_sign(
-            &signer,
-            TRANSACTION_NAMESPACE,
-            &mut sha256::Sha256::default(),
+    fn prepared_submissions_charge_only_fresh_payments_and_preserve_all_receipts() {
+        // Admit a middle payment, then repeat it and another payment in one submission.
+        let txs = signed_transactions(1, 4);
+        let submitted = vec![
+            txs[0].clone(),
+            txs[1].clone(),
+            txs[0].clone(),
+            txs[2].clone(),
+            txs[3].clone(),
+        ];
+        let mut payments = Payments::new();
+        let (first, _) = super::Submitted::verified(vec![txs[1].clone()]);
+        let (_, repack) = first.reserve(&mut payments);
+        assert!(!repack);
+        let (prepared, receipts) = super::Submitted::verified(submitted.clone());
+        assert_eq!(receipts, digests_of(&submitted));
+
+        // Check which bytes survive and what capacity they consume.
+        let (mut entry, repack) = prepared.reserve(&mut payments);
+        assert!(repack);
+        entry.pack();
+        let expected = vec![txs[0].clone(), txs[2].clone(), txs[3].clone()];
+        assert_eq!(entry.digests, digests_of(&expected));
+        assert_eq!(
+            entry.total_bytes,
+            entry
+                .transactions
+                .iter()
+                .map(|tx| tx.encode_size())
+                .sum::<usize>()
         );
+        assert_eq!(
+            entry.block_bytes,
+            LazySignedTransaction::block_bytes(&entry.transactions)
+        );
+        for (actual, original) in entry.transactions.iter().zip(&expected) {
+            assert_eq!(actual.encoded_signed_transaction(), original.encode());
+        }
+
+        // Refusal releases only this admission. The earlier reservation survives.
+        rollback(&entry.digests, &mut payments);
+        assert_eq!(payments.len(), 1);
+        assert!(payments[&receipts[1]].in_flight);
+        let (retry, _) = super::Submitted::verified(submitted);
+        let (retried, _) = retry.reserve(&mut payments);
+        assert_eq!(retried.digests, entry.digests);
+    }
+
+    #[test]
+    fn new_transactions_filters_duplicate_digests() {
+        let signer = constantinople_primitives::fixtures::wallet(1);
+        let recipient = constantinople_primitives::fixtures::wallet(2).public_key();
+        let transaction = Transaction::new(
+            signer.public_key(),
+            recipient,
+            NonZeroU64::new(1).expect("non-zero"),
+        )
+        .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+        .unwrap();
         let duplicate = transaction.clone();
-        let mut known: AHashSet<_> = AHashSet::new();
+        let mut known = Payments::new();
 
         let entry = new_entry(vec![transaction, duplicate], &mut known);
 
@@ -1334,15 +1416,111 @@ mod tests {
         assert_eq!(known.len(), 1);
     }
 
+    fn submitted<D: Copy + Eq + std::hash::Hash>(digests: &[D]) -> Payments<D> {
+        let mut payments = digests
+            .iter()
+            .map(|d| {
+                (
+                    *d,
+                    Payment {
+                        in_flight: true,
+                        ..Payment::default()
+                    },
+                )
+            })
+            .collect();
+        watch_batch(&Arc::from("original"), digests, &mut payments);
+        payments
+    }
+
+    #[test]
+    fn repeated_digests_keep_one_watcher_per_submission() {
+        let first: Arc<str> = "original".into();
+        let second: Arc<str> = "second".into();
+        let mut batches = AHashMap::new();
+
+        // Repeated positions belong to the same submission, even across other digests.
+        let mut payments = submitted(&[1, 2, 1]);
+        watch_batch(&second, &[1, 1], &mut payments);
+        assert_eq!(
+            payments[&1].batches.as_slice(),
+            &[first.clone(), second.clone()]
+        );
+        batches.insert(first.clone(), vec![1, 2, 1]);
+        batches.insert(second.clone(), vec![1, 1]);
+
+        // A shared outcome survives until the last interested batch leaves.
+        for p in payments.values_mut() {
+            p.in_flight = false;
+            p.outcome = Some(DigestOutcome::Dropped);
+        }
+        let mut waiters = AHashMap::new();
+        forget_batch(&first, &mut batches, &mut payments, &mut waiters);
+        assert_eq!(payments[&1].batches.as_slice(), &[second.clone()]);
+        assert_eq!(payments[&1].outcome, Some(DigestOutcome::Dropped));
+        assert!(!payments.contains_key(&2));
+        forget_batch(&second, &mut batches, &mut payments, &mut waiters);
+        assert!(payments.is_empty());
+    }
+
+    #[test]
+    fn evicting_a_receipt_keeps_the_proposal_until_it_resolves() {
+        let mut payments = submitted(&[1]);
+        let mut batches = [(Arc::from("original"), vec![1])].into_iter().collect();
+        let mut waiters = AHashMap::new();
+
+        // The receipt cache can evict a batch while its proposal is still pending.
+        forget_batch("original", &mut batches, &mut payments, &mut waiters);
+        assert!(payments[&1].in_flight);
+        assert!(payments[&1].batches.is_empty());
+
+        // The block releases the in-flight entry even without any remaining clients.
+        let mut proposed = VecDeque::from([ProposedBatch {
+            height: 2,
+            digests: vec![1],
+        }]);
+        resolve_proposed_batches(
+            &mut proposed,
+            &[1].into_iter().collect(),
+            2,
+            3,
+            &mut payments,
+        );
+        assert!(payments.is_empty());
+    }
+
+    #[test]
+    fn refused_retry_preserves_the_original_batch() {
+        let mut state = submitted(&[1, 2]);
+        let completed = DigestOutcome::Finalized { height: 5 };
+        state.get_mut(&1).unwrap().outcome = Some(completed);
+
+        // The retry reserved the first payment and a fresh third payment.
+        state.insert(
+            3,
+            Payment {
+                in_flight: true,
+                ..Payment::default()
+            },
+        );
+        rollback(&[1, 3], &mut state);
+
+        // A refusal releases both reservations and leaves the older receipt intact.
+        assert!(!state[&1].in_flight);
+        assert_eq!(state[&1].outcome, Some(completed));
+        assert_eq!(state[&1].batches.len(), 1);
+        assert!(state[&2].in_flight);
+        assert!(!state.contains_key(&3));
+    }
+
     #[test]
     fn batch_status_waits_for_duplicate_digest_outcomes() {
         let mut rng = StdRng::from_seed([11; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
-        let outcomes = [(first, DigestOutcome::Finalized { height: 7 })]
-            .into_iter()
-            .collect::<AHashMap<_, _>>();
+        let mut outcomes = submitted(&digests);
+        outcomes.get_mut(&first).unwrap().outcome = Some(DigestOutcome::Finalized { height: 7 });
 
         let status = batch_status_from_outcomes(&digests, &outcomes);
 
@@ -1352,15 +1530,12 @@ mod tests {
     #[test]
     fn batch_status_reports_partially_finalized_duplicate_batch() {
         let mut rng = StdRng::from_seed([13; 32]);
-        let first = sha256::Digest::random(&mut rng);
-        let second = sha256::Digest::random(&mut rng);
+        let first = blake3::Digest::random(&mut rng);
+        let second = blake3::Digest::random(&mut rng);
         let digests = vec![first, second];
-        let outcomes = [
-            (first, DigestOutcome::Finalized { height: 7 }),
-            (second, DigestOutcome::Dropped),
-        ]
-        .into_iter()
-        .collect::<AHashMap<_, _>>();
+        let mut outcomes = submitted(&digests);
+        outcomes.get_mut(&first).unwrap().outcome = Some(DigestOutcome::Finalized { height: 7 });
+        outcomes.get_mut(&second).unwrap().outcome = Some(DigestOutcome::Dropped);
 
         let status = batch_status_from_outcomes(&digests, &outcomes);
 
@@ -1380,50 +1555,32 @@ mod tests {
     #[test]
     fn split_selection_finalizes_across_two_blocks() {
         let mut rng = StdRng::from_seed([17; 32]);
-        let filtered = sha256::Digest::random(&mut rng);
-        let reused = sha256::Digest::random(&mut rng);
+        let filtered = blake3::Digest::random(&mut rng);
+        let reused = blake3::Digest::random(&mut rng);
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![filtered, reused],
         }]);
-        let mut known: AHashSet<_> = [filtered, reused].into_iter().collect();
-        let mut outcomes = AHashMap::new();
-        let watchers = AHashMap::new();
+        let mut known = submitted(&[filtered, reused]);
 
         // The parent block (containing the filtered digest) finalizes first.
         let parent_body: AHashSet<_> = [filtered].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &parent_body,
-            2,
-            10,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &parent_body, 2, 10, &mut known);
         assert_eq!(proposed.len(), 1, "remainder must stay outstanding");
         assert_eq!(proposed[0].digests, vec![reused]);
         assert_eq!(
-            batch_status_from_outcomes(&[filtered, reused], &outcomes),
+            batch_status_from_outcomes(&[filtered, reused], &known),
             None,
             "batch must not resolve until the remainder settles"
         );
 
         // The reuse block (containing the remainder) finalizes next.
         let reuse_body: AHashSet<_> = [reused].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &reuse_body,
-            3,
-            10,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &reuse_body, 3, 10, &mut known);
         assert!(proposed.is_empty());
-        assert!(known.is_empty());
+        assert!(known.values().all(|payment| !payment.in_flight));
         assert_eq!(
-            batch_status_from_outcomes(&[filtered, reused], &outcomes),
+            batch_status_from_outcomes(&[filtered, reused], &known),
             Some(StoredBatchStatus::Finalized { height: 3 }),
             "both digests finalized, split across blocks"
         );
@@ -1433,42 +1590,24 @@ mod tests {
     #[test]
     fn split_selection_remainder_drops_after_grace() {
         let mut rng = StdRng::from_seed([19; 32]);
-        let included = sha256::Digest::random(&mut rng);
-        let dead = sha256::Digest::random(&mut rng);
+        let included = blake3::Digest::random(&mut rng);
+        let dead = blake3::Digest::random(&mut rng);
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![included, dead],
         }]);
-        let mut known: AHashSet<_> = [included, dead].into_iter().collect();
-        let mut outcomes = AHashMap::new();
-        let watchers = AHashMap::new();
+        let mut known = submitted(&[included, dead]);
 
         let first_body: AHashSet<_> = [included].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &first_body,
-            2,
-            3,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &first_body, 2, 3, &mut known);
         assert_eq!(proposed.len(), 1);
 
         // Nothing includes the remainder; grace (height 2 + 3) expires it.
         let empty_body = AHashSet::new();
-        resolve_proposed_batches(
-            &mut proposed,
-            &empty_body,
-            5,
-            3,
-            &mut known,
-            &mut outcomes,
-            &watchers,
-        );
+        resolve_proposed_batches(&mut proposed, &empty_body, 5, 3, &mut known);
         assert!(proposed.is_empty());
         assert_eq!(
-            batch_status_from_outcomes(&[included, dead], &outcomes),
+            batch_status_from_outcomes(&[included, dead], &known),
             Some(StoredBatchStatus::PartiallyFinalized {
                 height: 2,
                 included: vec![included],
@@ -1483,94 +1622,64 @@ mod tests {
     #[test]
     fn whole_selection_finalizes_in_one_block_or_drops_after_grace() {
         let mut rng = StdRng::from_seed([23; 32]);
-        let a = sha256::Digest::random(&mut rng);
-        let b = sha256::Digest::random(&mut rng);
+        let a = blake3::Digest::random(&mut rng);
+        let b = blake3::Digest::random(&mut rng);
 
         // Full inclusion resolves immediately.
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![a, b],
         }]);
-        let mut known: AHashSet<_> = [a, b].into_iter().collect();
-        let mut outcomes = AHashMap::new();
+        let mut known = submitted(&[a, b]);
         let body: AHashSet<_> = [a, b].into_iter().collect();
-        resolve_proposed_batches(
-            &mut proposed,
-            &body,
-            2,
-            10,
-            &mut known,
-            &mut outcomes,
-            &AHashMap::new(),
-        );
+        resolve_proposed_batches(&mut proposed, &body, 2, 10, &mut known);
         assert!(proposed.is_empty());
         assert_eq!(
-            batch_status_from_outcomes(&[a, b], &outcomes),
+            batch_status_from_outcomes(&[a, b], &known),
             Some(StoredBatchStatus::Finalized { height: 2 }),
         );
 
         // No inclusion within grace keeps the batch pending, then drops it.
-        let c = sha256::Digest::random(&mut rng);
+        let c = blake3::Digest::random(&mut rng);
         let mut proposed = VecDeque::from([ProposedBatch {
             height: 2,
             digests: vec![c],
         }]);
-        let mut known: AHashSet<_> = [c].into_iter().collect();
-        let mut outcomes = AHashMap::new();
-        resolve_proposed_batches(
-            &mut proposed,
-            &AHashSet::new(),
-            3,
-            3,
-            &mut known,
-            &mut outcomes,
-            &AHashMap::new(),
-        );
+        let mut known = submitted(&[c]);
+        resolve_proposed_batches(&mut proposed, &AHashSet::new(), 3, 3, &mut known);
         assert_eq!(proposed.len(), 1, "still within grace");
-        resolve_proposed_batches(
-            &mut proposed,
-            &AHashSet::new(),
-            5,
-            3,
-            &mut known,
-            &mut outcomes,
-            &AHashMap::new(),
-        );
+        resolve_proposed_batches(&mut proposed, &AHashSet::new(), 5, 3, &mut known);
         assert!(proposed.is_empty());
         assert_eq!(
-            batch_status_from_outcomes(&[c], &outcomes),
+            batch_status_from_outcomes(&[c], &known),
             Some(StoredBatchStatus::Dropped),
         );
     }
 
-    fn total_bytes_for(transactions: &[VerifiedTransaction<sha256::Sha256>]) -> usize {
+    fn total_bytes_for(transactions: &[VerifiedTransaction<Blake3>]) -> usize {
         transactions
             .iter()
             .map(|transaction| transaction.encode_size())
             .sum()
     }
 
-    fn signed_transactions(seed: u64, txs: usize) -> Vec<VerifiedTransaction<sha256::Sha256>> {
-        let signer = ed25519::SigningKey::from_seed(seed);
-        let recipient = ed25519::SigningKey::from_seed(seed + 100).public_key();
+    fn signed_transactions(seed: u64, txs: usize) -> Vec<VerifiedTransaction<Blake3>> {
+        let signer = constantinople_primitives::fixtures::wallet(seed);
+        let recipient = constantinople_primitives::fixtures::wallet(seed + 100).public_key();
         (0..txs as u64)
-            .map(|nonce| {
+            .map(|_| {
                 Transaction::new(
-                    TransactionPublicKey::ed25519(signer.public_key()),
-                    TransactionPublicKey::ed25519(recipient.clone()),
+                    signer.public_key(),
+                    recipient,
                     NonZeroU64::new(1).expect("non-zero"),
-                    nonce,
                 )
-                .seal_and_sign(
-                    &signer,
-                    TRANSACTION_NAMESPACE,
-                    &mut sha256::Sha256::default(),
-                )
+                .seal_and_sign(&signer, TRANSACTION_NAMESPACE, &mut Blake3::default())
+                .unwrap()
             })
             .collect()
     }
 
-    fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<sha256::Sha256> {
+    fn pool_entry(seed: u64, txs: usize, total_bytes: usize) -> PoolEntry<Blake3> {
         let transactions = signed_transactions(seed, txs);
         PoolEntry {
             digests: transactions.iter().map(|tx| *tx.message_digest()).collect(),
@@ -1579,14 +1688,167 @@ mod tests {
                 .map(LazySignedTransaction::new)
                 .collect(),
             total_bytes,
+            block_bytes: total_bytes,
         }
     }
 
-    fn digest_of(transaction: &LazySignedTransaction<sha256::Sha256>) -> sha256::Digest {
+    fn digest_of(transaction: &LazySignedTransaction<Blake3>) -> blake3::Digest {
         *transaction
             .get()
             .expect("pooled transactions are decoded")
             .message_digest()
+    }
+
+    #[test]
+    fn packed_proposal_accounts_for_the_detached_tail() {
+        use commonware_codec::Decode;
+        use constantinople_primitives::{BlockBody, Wallet};
+
+        // Measure the entry before splitting it across proposals.
+        let payer = Wallet::new([97; 32]);
+        let payee = Wallet::new([101; 32]).public_key();
+        let signed = (0..5)
+            .map(|i| payer.sign_reserved(i, payee, NonZeroU64::MIN).unwrap())
+            .collect();
+        let mut entry = new_entry(signed, &mut Payments::new());
+        entry.pack();
+        let digests = entry.digests.clone();
+        let total = entry.total_bytes;
+        let encoded = entry.block_bytes;
+        let budget = LazySignedTransaction::block_bytes(&entry.transactions[..3]);
+        let last = LazySignedTransaction::block_bytes(&entry.transactions[3..]);
+        assert!(budget + last > encoded);
+        assert!(entry.take_prefix(1).is_none());
+
+        // Cut after three transfers. Both portions must encode independently.
+        let first = entry.take_prefix(budget).unwrap();
+        assert_eq!(first.block_bytes, budget);
+        assert_eq!(entry.block_bytes, last);
+        assert_eq!(first.total_bytes + entry.total_bytes, total);
+        assert_eq!(first.digests, digests[..3]);
+        assert_eq!(entry.digests, digests[3..]);
+
+        // Both sides must round-trip with an empty reference table.
+        for portion in [first, entry] {
+            let body = BlockBody::from(portion.transactions);
+            let bytes = body.encode();
+            assert_eq!(bytes.len(), portion.block_bytes + body.len().encode_size());
+            let decoded = BlockBody::<Blake3>::decode_cfg(bytes, &(..=5).into()).unwrap();
+            assert_eq!(decoded, body);
+        }
+    }
+
+    #[test]
+    fn proposal_splits_a_batch_without_settling_the_tail() {
+        // A refill has room for the first two payments, one byte short of the third.
+        let mut known = Payments::new();
+        let mut entry = new_entry(signed_transactions(1, 3), &mut known);
+        entry.pack();
+        let original = entry.transactions[0].encoded_signed_transaction();
+        let digests = entry.digests.clone();
+        let budget = entry.block_bytes;
+        let head_size = LazySignedTransaction::block_bytes(&entry.transactions[..2]);
+        let tail = entry.transactions[2].encode_size();
+        let mut pool = PoolLane {
+            bytes: entry.total_bytes,
+            entries: VecDeque::from([entry]),
+        };
+        let mut proposed = VecDeque::new();
+        let (head, used) = pop_lane_proposal(&mut pool, &mut proposed, 5, 1, budget);
+        assert_eq!(head.iter().map(digest_of).collect::<Vec<_>>(), digests[..2]);
+        assert_eq!(used, head_size);
+        assert_eq!(pool.bytes, tail);
+        assert_eq!(pool.entries[0].digests, digests[2..]);
+        assert_eq!(proposed[0].digests, digests[..2]);
+        assert!(
+            original.is_unique(),
+            "neither half should retain the whole buffer"
+        );
+
+        // The prefix can finalize before the rest has even been proposed.
+        watch_batch(&Arc::from("original"), &digests, &mut known);
+        let mut report = |proposed: &mut VecDeque<_>, height, body: &[LazySignedTransaction<_>]| {
+            resolve_proposed_batches(
+                proposed,
+                &body.iter().map(digest_of).collect(),
+                height,
+                3,
+                &mut known,
+            );
+            batch_status_from_outcomes(&digests, &known)
+        };
+        assert_eq!(report(&mut proposed, 5, &head), None);
+        assert!(proposed.is_empty());
+
+        // The suffix has its own proposal height and completes the original submission.
+        let (rest, used) = pop_lane_proposal(&mut pool, &mut proposed, 6, budget - tail, budget);
+        assert_eq!(used, tail);
+        assert_eq!(rest.iter().map(digest_of).collect::<Vec<_>>(), digests[2..]);
+        assert_eq!(proposed[0].height, 6);
+        assert_eq!(
+            report(&mut proposed, 6, &rest),
+            Some(StoredBatchStatus::Finalized { height: 6 })
+        );
+        assert!(proposed.is_empty());
+        assert!(known.values().all(|payment| !payment.in_flight));
+        assert!(pool.entries.is_empty());
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn expiring_a_retry_cannot_undo_a_finalized_prefix() {
+        // The first payment fits now. Its outcome stays live until the second settles.
+        let payments = signed_transactions(1, 2);
+        let digests = digests_of(&payments);
+        let mut known = Payments::new();
+        let mut entry = new_entry(payments.clone(), &mut known);
+        entry.pack();
+        let budget = entry.total_bytes;
+        let filled = budget - entry.block_bytes + 1;
+        let mut background = PoolLane {
+            entries: VecDeque::from([entry]),
+            bytes: budget,
+        };
+        let mut proposed = VecDeque::new();
+        let (prefix, _) = pop_lane_proposal(&mut background, &mut proposed, 5, filled, budget);
+        assert_eq!(prefix.len(), 1);
+        watch_batch(&Arc::from("original"), &digests, &mut known);
+        resolve_proposed_batches(
+            &mut proposed,
+            &[digests[0]].into_iter().collect(),
+            5,
+            3,
+            &mut known,
+        );
+        assert_eq!(batch_status_from_outcomes(&digests, &known), None);
+
+        // Another submission repeats the finalized payment. Its proposal also takes the tail.
+        let retry = new_entry(payments[..1].to_vec(), &mut known);
+        watch_batch(&Arc::from("retry"), &retry.digests, &mut known);
+        let mut foreground = PoolLane {
+            bytes: retry.total_bytes,
+            entries: VecDeque::from([retry]),
+        };
+        let body = pop_proposal(
+            &mut foreground,
+            &mut background,
+            &mut proposed,
+            6,
+            0,
+            budget,
+        );
+        assert_eq!(body.iter().map(digest_of).collect::<Vec<_>>(), digests);
+
+        // That proposal loses. Only the second payment can expire at height nine.
+        resolve_proposed_batches(&mut proposed, &AHashSet::new(), 9, 3, &mut known);
+        assert_eq!(
+            batch_status_from_outcomes(&digests, &known),
+            Some(StoredBatchStatus::PartiallyFinalized {
+                height: 5,
+                included: vec![digests[0]],
+                filtered: vec![digests[1]],
+            })
+        );
     }
 
     #[test]
@@ -1597,8 +1859,9 @@ mod tests {
         };
         let mut proposed = VecDeque::new();
 
-        // Insufficient headroom preserves the FIFO entry for a later proposal.
-        let (txs, selected_bytes) = pop_lane_proposal(&mut pool, &mut proposed, 5, 500, 1_000);
+        // Even if a later entry fits, a short budget cannot skip the first payment.
+        let first = pool.entries[0].transactions[0].encode_size();
+        let (txs, selected_bytes) = pop_lane_proposal(&mut pool, &mut proposed, 5, 1, first);
         assert!(txs.is_empty());
         assert_eq!(selected_bytes, 0);
         assert_eq!(pool.entries.len(), 2);
@@ -1641,8 +1904,9 @@ mod tests {
             };
             let mut proposed = VecDeque::new();
 
+            let first = pool.entries[0].transactions[0].encode_size();
             let (txs, selected_bytes) =
-                pop_lane_proposal(&mut pool, &mut proposed, 5, filled, filled + 599);
+                pop_lane_proposal(&mut pool, &mut proposed, 5, filled, filled + first - 1);
             assert!(txs.is_empty());
             assert_eq!(selected_bytes, 0);
             assert_eq!(pool.bytes, 900);
@@ -1658,8 +1922,8 @@ mod tests {
         }
     }
 
-    type TestMailbox = Mailbox<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
-    type ActorMessage = Message<sha256::Digest, ed25519::VerifyingKey, sha256::Sha256>;
+    type TestMailbox = Mailbox<blake3::Digest, Identity, Blake3>;
+    type ActorMessage = Message<blake3::Digest, Identity, Blake3>;
 
     /// Starts an actor with the given pool and proposal budgets.
     async fn start_test_actor(
@@ -1669,7 +1933,6 @@ mod tests {
     ) -> (TestMailbox, mpsc::Sender<ActorMessage>, super::Handle<()>) {
         let (sender, rx) = mpsc::channel(8);
         let mailbox = Mailbox::new(sender.clone());
-        let public_key_cache = PublicKeyCache::new(context.child("cache"), NZUsize!(16));
         let actor = Actor::new(
             context,
             Config {
@@ -1678,7 +1941,6 @@ mod tests {
                 namespace: TRANSACTION_NAMESPACE,
                 drop_grace_blocks: 3,
                 strategy: Sequential,
-                public_key_cache,
             },
             mailbox.clone(),
             ActorReceiver { rx },
@@ -1691,7 +1953,7 @@ mod tests {
     async fn propose(
         sender: &mpsc::Sender<ActorMessage>,
         height: u64,
-    ) -> Vec<LazySignedTransaction<sha256::Sha256>> {
+    ) -> Vec<LazySignedTransaction<Blake3>> {
         let (response, result) = oneshot::channel();
         sender
             .send(Message::Propose {
@@ -1792,7 +2054,7 @@ mod tests {
         });
     }
 
-    fn digests_of(transactions: &[VerifiedTransaction<sha256::Sha256>]) -> Vec<sha256::Digest> {
+    fn digests_of(transactions: &[VerifiedTransaction<Blake3>]) -> Vec<blake3::Digest> {
         transactions
             .iter()
             .map(|transaction| *transaction.message_digest())
@@ -1803,7 +2065,7 @@ mod tests {
         mailbox: &TestMailbox,
         lane: SubmissionLane,
         batch_id: &str,
-        transactions: &[VerifiedTransaction<sha256::Sha256>],
+        transactions: &[VerifiedTransaction<Blake3>],
     ) -> oneshot::Receiver<TxStatus> {
         mailbox
             .try_submit_in_lane(
@@ -1835,7 +2097,7 @@ mod tests {
             );
 
             // A proposal frees room, and the identical batch is then admitted whole.
-            let proposed = |proposal: Vec<LazySignedTransaction<sha256::Sha256>>| {
+            let proposed = |proposal: Vec<LazySignedTransaction<Blake3>>| {
                 proposal.iter().map(digest_of).collect::<Vec<_>>()
             };
             assert_eq!(proposed(propose(&sender, 1).await), digests_of(&batches[0]));
@@ -1928,14 +2190,17 @@ mod tests {
 
     #[test]
     fn proposal_lanes_share_remaining_headroom() {
+        // The prefix check reads the encoded payment even when an entry holds only one.
+        let bytes =
+            LazySignedTransaction::new(signed_transactions(8, 1).pop().unwrap()).encode_size();
         for filled in [0, 100] {
             let mut foreground_pool = PoolLane {
-                entries: VecDeque::from([pool_entry(8, 1, 600)]),
-                bytes: 600,
+                entries: VecDeque::from([pool_entry(8, 1, bytes)]),
+                bytes,
             };
             let mut background_pool = PoolLane {
-                entries: VecDeque::from([pool_entry(9, 1, 400)]),
-                bytes: 400,
+                entries: VecDeque::from([pool_entry(9, 1, bytes)]),
+                bytes,
             };
             let mut proposed = VecDeque::new();
 
@@ -1945,11 +2210,11 @@ mod tests {
                 &mut proposed,
                 5,
                 filled,
-                filled + 999,
+                filled + 2 * bytes - 1,
             );
             assert_eq!(transactions.len(), 1);
             assert_eq!(foreground_pool.bytes, 0);
-            assert_eq!(background_pool.bytes, 400);
+            assert_eq!(background_pool.bytes, bytes);
             assert_eq!(background_pool.entries.len(), 1);
             assert_eq!(proposed.len(), 1);
 
@@ -1958,8 +2223,8 @@ mod tests {
                 &mut background_pool,
                 &mut proposed,
                 5,
-                filled + 600,
-                filled + 1_000,
+                filled + bytes,
+                filled + 2 * bytes,
             );
             assert_eq!(transactions.len(), 1);
             assert_eq!(background_pool.bytes, 0);
@@ -2004,21 +2269,19 @@ mod tests {
         ));
     }
 
-    type TestDigest = sha256::Digest;
+    type TestDigest = blake3::Digest;
 
     /// Actor bookkeeping just before a block report: six submitted batches, four of them
     /// proposed and two still pooled, with a waiter on each.
     struct ReportFixture {
-        foreground: PoolLane<sha256::Sha256>,
-        background: PoolLane<sha256::Sha256>,
+        foreground: PoolLane<Blake3>,
+        background: PoolLane<Blake3>,
         proposed: VecDeque<ProposedBatch<TestDigest>>,
         finalized: AHashSet<TestDigest>,
-        known: AHashSet<TestDigest>,
-        outcomes: AHashMap<TestDigest, DigestOutcome>,
+        payments: Payments<TestDigest>,
         statuses: AHashMap<Arc<str>, StoredBatchStatus<TestDigest>>,
         status_order: VecDeque<Arc<str>>,
         batch_digests: AHashMap<Arc<str>, Vec<TestDigest>>,
-        watchers: AHashMap<TestDigest, Vec<Arc<str>>>,
         waiters: AHashMap<Arc<str>, Vec<oneshot::Sender<TxStatus>>>,
         receivers: Vec<(Arc<str>, oneshot::Receiver<TxStatus>)>,
     }
@@ -2074,12 +2337,10 @@ mod tests {
             background: PoolLane::new(),
             proposed,
             finalized,
-            known: AHashSet::new(),
-            outcomes: AHashMap::new(),
+            payments: Payments::new(),
             statuses: AHashMap::new(),
             status_order: VecDeque::new(),
             batch_digests: AHashMap::new(),
-            watchers: AHashMap::new(),
             waiters: AHashMap::new(),
             receivers: Vec::new(),
         };
@@ -2092,8 +2353,10 @@ mod tests {
                 Arc::clone(&batch_id),
                 StoredBatchStatus::Accepted,
             );
-            watch_batch(&batch_id, &digests, &mut fixture.watchers);
-            fixture.known.extend(digests.iter().copied());
+            for d in &digests {
+                fixture.payments.entry(*d).or_default().in_flight = true;
+            }
+            watch_batch(&batch_id, &digests, &mut fixture.payments);
             fixture.batch_digests.insert(Arc::clone(&batch_id), digests);
             let (waiter, receiver) = oneshot::channel();
             fixture
@@ -2131,7 +2394,7 @@ mod tests {
 
     fn observe(
         mut fixture: ReportFixture,
-        served: &[LazySignedTransaction<sha256::Sha256>],
+        served: &[LazySignedTransaction<Blake3>],
     ) -> ReportOutcome {
         fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
             items.sort();
@@ -2150,9 +2413,19 @@ mod tests {
                 .map(|entry| entry.digests.clone())
                 .collect(),
             pool_bytes: fixture.foreground.bytes,
-            known: sorted(fixture.known.iter().copied().collect()),
+            known: sorted(
+                fixture
+                    .payments
+                    .iter()
+                    .filter_map(|(d, p)| p.in_flight.then_some(*d))
+                    .collect(),
+            ),
             outcomes: {
-                let mut outcomes: Vec<_> = fixture.outcomes.iter().map(|(d, o)| (*d, *o)).collect();
+                let mut outcomes: Vec<_> = fixture
+                    .payments
+                    .iter()
+                    .filter_map(|(d, p)| p.outcome.map(|o| (*d, o)))
+                    .collect();
                 outcomes.sort_by_key(|(digest, _)| *digest);
                 outcomes
             },
@@ -2181,9 +2454,11 @@ mod tests {
             ),
             watchers: sorted(
                 fixture
-                    .watchers
+                    .payments
                     .iter()
-                    .map(|(digest, ids)| (*digest, ids.iter().map(|id| id.to_string()).collect()))
+                    .map(|(digest, p)| {
+                        (*digest, p.batches.iter().map(|id| id.to_string()).collect())
+                    })
                     .collect(),
             ),
             waiting: sorted(fixture.waiters.keys().map(|id| id.to_string()).collect()),
@@ -2207,24 +2482,85 @@ mod tests {
             &mut fixture.proposed,
             &fixture.finalized,
             budget,
-            &mut fixture.known,
-            &mut fixture.outcomes,
-            &fixture.watchers,
+            &mut fixture.payments,
         ) {
             return false;
         }
         resolution.settle(
             budget,
             &mut fixture.statuses,
-            &mut fixture.status_order,
             &mut fixture.batch_digests,
-            &mut fixture.watchers,
-            &mut fixture.outcomes,
+            &mut fixture.payments,
             &mut fixture.waiters,
         )
     }
 
-    fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<sha256::Sha256>> {
+    #[test]
+    fn two_submissions_wait_on_the_same_payment() {
+        for lands in [true, false] {
+            let mut f = report_fixture();
+
+            // Another client repeats a payment from each of the first two submissions.
+            let a = f.proposed[0].digests[0];
+            let d = f.proposed[1].digests[1];
+            let id: Arc<str> = "overlap".into();
+            let digests = vec![a, d, a];
+            let (reply, mut pending) = oneshot::channel();
+            remember_status(
+                &mut f.statuses,
+                &mut f.status_order,
+                id.clone(),
+                StoredBatchStatus::Accepted,
+            );
+            watch_batch(&id, &digests, &mut f.payments);
+            f.batch_digests.insert(id.clone(), digests);
+            f.waiters.insert(id.clone(), vec![reply]);
+
+            // Height four includes a. Its first submitter gets a reply while this one waits.
+            let mut report = ReportResolution::new(REPORT_HEIGHT, REPORT_GRACE, f.proposed.len());
+            assert!(report_slice(&mut f, &mut report, usize::MAX));
+            assert_eq!(
+                f.statuses["finalized"],
+                StoredBatchStatus::Finalized { height: 4 }
+            );
+            assert_eq!(f.statuses[&id], StoredBatchStatus::Accepted);
+            assert_eq!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+            // Height five either includes d or expires it. Count both positions of a.
+            f.finalized.clear();
+            if lands {
+                f.finalized.insert(d);
+            }
+            let mut report =
+                ReportResolution::new(REPORT_HEIGHT + 1, REPORT_GRACE, f.proposed.len());
+            assert!(report_slice(&mut f, &mut report, usize::MAX));
+            if lands {
+                assert_eq!(pending.try_recv(), Ok(TxStatus::Finalized { height: 5 }));
+                assert_eq!(f.statuses[&id], StoredBatchStatus::Finalized { height: 5 });
+            } else {
+                assert_eq!(
+                    pending.try_recv(),
+                    Ok(TxStatus::PartiallyFinalized {
+                        height: 4,
+                        included: 2,
+                        filtered: 1
+                    })
+                );
+                assert_eq!(
+                    f.statuses[&id],
+                    StoredBatchStatus::PartiallyFinalized {
+                        height: 4,
+                        included: vec![a, a],
+                        filtered: vec![d]
+                    }
+                );
+            }
+            assert!(!f.batch_digests.contains_key(&id));
+            assert!(!f.waiters.contains_key(&id));
+        }
+    }
+
+    fn serve_proposal(fixture: &mut ReportFixture) -> Vec<LazySignedTransaction<Blake3>> {
         pop_proposal(
             &mut fixture.foreground,
             &mut fixture.background,
@@ -2307,7 +2643,7 @@ mod tests {
     /// in arrival order, and leaves the other messages queued in arrival order.
     #[test]
     fn queued_proposals_are_served_ahead_of_other_messages() {
-        type TestMessage = Message<TestDigest, ed25519::VerifyingKey, sha256::Sha256>;
+        type TestMessage = Message<TestDigest, Identity, Blake3>;
         let query = |batch_id: &str| -> TestMessage {
             let (response, _) = oneshot::channel();
             TestMessage::QueryStatus {
@@ -2356,7 +2692,7 @@ mod tests {
             &mut fixture.proposed,
             300,
         );
-        let digests = |served: Vec<LazySignedTransaction<sha256::Sha256>>| -> Vec<TestDigest> {
+        let digests = |served: Vec<LazySignedTransaction<Blake3>>| -> Vec<TestDigest> {
             served.iter().map(digest_of).collect()
         };
         assert_eq!(

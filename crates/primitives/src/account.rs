@@ -1,67 +1,39 @@
 //! Account model for the Constantinople chain.
 
 use crate::{
-    TransactionPublicKey,
-    auth::{ED25519_SCHEME, SECP256R1_SCHEME},
+    KeyUse, SLOT_COUNT,
+    auth::{Keys, Update},
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography::{Hasher, sha256};
-use commonware_cryptography_curve25519::signing as ed25519;
 use commonware_formatting::hex;
-use commonware_utils::{Array, Span};
+use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::ops::Deref;
 use derive_more::{Debug, Display};
 
 /// Default starting balance for accounts that have not been written yet.
 pub const DEFAULT_ACCOUNT_BALANCE: u64 = 100;
 
-/// Number of future nonce uses tracked on each account.
-pub const NONCE_BITMAP_CAPACITY: u64 = u64::BITS as u64;
+const ACCOUNT_KEY_SIZE: usize = 32;
 
-// Account keys keep the legacy Ed25519 public-key width. Secp256r1 accounts
-// are hashed into this same fixed-width state key.
-const ACCOUNT_KEY_SIZE: usize = ed25519::VerifyingKey::SIZE;
-
-/// Fixed-width account identifier derived from a transaction public key.
-///
-/// An Ed25519 account is keyed by its 32-byte public-key encoding, and a
-/// secp256r1 account by the SHA-256 digest of its transaction public-key
-/// encoding, scheme byte included. Decoding copies bytes without
-/// interpreting them as a curve point, so state-database replay, indexing,
-/// and lookup stay on byte comparisons.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, FixedArray)]
+/// The initial wallet commitment stays the payment address across rotations.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, FixedArray)]
 #[fixed_array(infallible)]
 pub struct AccountKey {
     bytes: [u8; ACCOUNT_KEY_SIZE],
 }
 
-impl AccountKey {
-    /// Creates an account key from a decoded public key.
-    pub fn from_public_key(public_key: &TransactionPublicKey) -> Self {
-        match public_key {
-            TransactionPublicKey::Ed25519 { encoded } => {
-                Self::try_from(&encoded[1..1 + Self::SIZE])
-                    .expect("ed25519 account-key slice has account-key length")
-            }
-            TransactionPublicKey::Secp256r1 { encoded } => {
-                Self::try_from(sha256::Sha256::hash(&[encoded]).as_ref())
-                    .expect("sha256 digest has account-key length")
-            }
-        }
+impl Ord for AccountKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        FixedBytes::new(self.bytes).cmp(&FixedBytes::new(other.bytes))
     }
+}
 
-    /// Creates an account key from encoded transaction public-key bytes.
-    pub fn from_public_key_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != TransactionPublicKey::SIZE {
-            return None;
-        }
-
-        match bytes[0] {
-            ED25519_SCHEME => Self::try_from(&bytes[1..1 + Self::SIZE]).ok(),
-            SECP256R1_SCHEME => Self::try_from(sha256::Sha256::hash(&[bytes]).as_ref()).ok(),
-            _ => None,
-        }
+impl PartialOrd for AccountKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -118,101 +90,172 @@ impl core::fmt::Display for AccountKey {
 impl Span for AccountKey {}
 impl Array for AccountKey {}
 
-/// Account nonce state.
-#[derive(Debug, Display, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The next one-time key for one payment slot. The maximum step is exhausted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
-#[display("Nonce {{ base: {}, bitmap: {} }}", base, bitmap)]
-pub struct Nonce {
-    /// The next nonce that has not been consumed by this account.
-    pub base: u64,
-    /// Used future nonces relative to [`Self::base`].
-    ///
-    /// Bit 0 records `base + 1`, and bit 63 records `base + 64`.
-    pub bitmap: u64,
+pub struct SlotHead {
+    pub step: u32,
+    pub public_key: [u8; 16],
 }
 
-impl Nonce {
-    /// Creates account nonce state from raw parts.
-    pub const fn new(base: u64, bitmap: u64) -> Self {
-        Self { base, bitmap }
+/// Independent slots allow transfers to land out of order.
+///
+/// ```text
+/// slot 0    A0 --pay--> A1 --pay--> A2
+/// slot 1    B0 ----pay----> B1
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
+pub struct SigningState {
+    pub generation: u64,
+    pub label: [u8; 16],
+    pub recovery: [u8; 16],
+    pub slots: [SlotHead; SLOT_COUNT],
+}
+
+impl SigningState {
+    pub const INITIAL: Self = Self {
+        generation: 0,
+        recovery: [0; 16],
+        label: [0; 16],
+        slots: [SlotHead {
+            step: 0,
+            public_key: [0; 16],
+        }; SLOT_COUNT],
+    };
+
+    pub(crate) fn install(generation: u64, keys: &Keys) -> Self {
+        Self {
+            generation,
+            label: keys.label,
+            recovery: keys.recovery,
+            slots: keys.payments.map(|public_key| SlotHead {
+                step: 0,
+                public_key,
+            }),
+        }
     }
 
-    /// Records a transaction nonce if it has not already been consumed.
+    /// Apply a signature-checked key change. Only the first payment initializes its siblings.
     ///
-    /// Nonces below [`Self::base`] are stale. Nonces inside the run-ahead
-    /// window set a bitmap bit. Nonces beyond the window clear the bitmap and
-    /// advance [`Self::base`] beyond the consumed transaction.
-    pub fn consume(&mut self, nonce: u64) -> bool {
-        let Some(next) = next_nonce_state(self.base, self.bitmap, nonce) else {
+    /// ```text
+    /// pay 3, pay 0   -> [P8, P1, P2, P11, P4, P5, P6, P7]
+    /// pay 0, pay 3   -> [P8, P1, P2, P11, P4, P5, P6, P7]
+    /// ```
+    pub fn apply(&mut self, key: &KeyUse) -> bool {
+        if !key.valid() || key.generation != self.generation {
             return false;
-        };
+        }
 
-        *self = next;
+        // A reset always installs keys. Only generation zero can be uninitialized.
+        let uninitialized = self.generation == 0
+            && (key.step() == 0 || key.is_reset())
+            && self.slots.iter().all(|slot| slot.step == 0);
+        if !uninitialized && self.label != key.label {
+            return false;
+        }
+        match &key.update {
+            Update::Reset(reset) => {
+                if !uninitialized && self.recovery != key.current {
+                    return false;
+                }
+                *self = Self::install(self.generation + 1, &reset.keys);
+            }
+            Update::Payment { next, .. } => {
+                let head = self.slots[key.slot()];
+                if key.step() != u64::from(head.step) {
+                    return false;
+                }
+                if uninitialized {
+                    let Some(keys) = key.opening() else {
+                        return false;
+                    };
+                    *self = Self::install(0, &keys);
+                } else if head.public_key != key.current {
+                    return false;
+                }
+
+                // The signed position excludes the exhausted step.
+                self.slots[key.slot()] = SlotHead {
+                    step: head.step + 1,
+                    public_key: *next,
+                };
+            }
+        }
         true
     }
 }
 
-impl FixedSize for Nonce {
-    const SIZE: usize = u64::SIZE + u64::SIZE;
+impl FixedSize for SigningState {
+    const SIZE: usize = u64::SIZE + 2 * 16 + SLOT_COUNT * (u32::SIZE + 16);
 }
 
-impl Write for Nonce {
+impl Write for SigningState {
     fn write(&self, buf: &mut impl BufMut) {
-        self.base.write(buf);
-        self.bitmap.write(buf);
+        self.generation.write(buf);
+        self.label.write(buf);
+        self.recovery.write(buf);
+        for head in &self.slots {
+            head.step.write(buf);
+            head.public_key.write(buf);
+        }
     }
 }
 
-impl Read for Nonce {
+impl Read for SigningState {
     type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
-        Ok(Self {
-            base: u64::read(buf)?,
-            bitmap: u64::read(buf)?,
-        })
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let mut state = Self {
+            generation: u64::read(buf)?,
+            label: <[u8; 16]>::read(buf)?,
+            recovery: <[u8; 16]>::read(buf)?,
+            ..Self::INITIAL
+        };
+        for head in &mut state.slots {
+            head.step = u32::read(buf)?;
+            head.public_key = <[u8; 16]>::read(buf)?;
+        }
+        Ok(state)
     }
 }
 
 /// An account, as represented in the state of the chain.
 #[derive(Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(any(feature = "arbitrary", test), derive(arbitrary::Arbitrary))]
-#[display(
-    "Account {{ balance: {}, nonce: {}, tx_count: {} }}",
-    balance,
-    nonce,
-    tx_count
-)]
+#[display("Account {{ balance: {}, tx_count: {} }}", balance, tx_count)]
 pub struct Account {
     /// The balance of the account, which is the amount of tokens that the
     /// account holds.
     pub balance: u64,
-    /// Consumed and run-ahead transaction nonce state.
-    pub nonce: Nonce,
+
     /// Number of accepted transactions involving this account in either role.
     /// A transaction sent to the same account counts once.
     pub tx_count: u64,
+    /// Next WOTS+C commitment for each independent slot.
+    pub signing: SigningState,
 }
 
 impl Default for Account {
     fn default() -> Self {
         Self {
             balance: DEFAULT_ACCOUNT_BALANCE,
-            nonce: Nonce::default(),
+
             tx_count: 0,
+            signing: SigningState::INITIAL,
         }
     }
 }
 
 impl FixedSize for Account {
-    const SIZE: usize = u64::SIZE + Nonce::SIZE + u64::SIZE;
+    const SIZE: usize = u64::SIZE + u64::SIZE + SigningState::SIZE;
 }
 
 impl Write for Account {
     fn write(&self, buf: &mut impl BufMut) {
         self.balance.write(buf);
-        self.nonce.write(buf);
+
         self.tx_count.write(buf);
+        self.signing.write(buf);
     }
 }
 
@@ -222,61 +265,34 @@ impl Read for Account {
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
             balance: u64::read(buf)?,
-            nonce: Nonce::read(buf)?,
+
             tx_count: u64::read(buf)?,
+            signing: SigningState::read(buf)?,
         })
     }
-}
-
-fn next_nonce_state(base: u64, bitmap: u64, nonce: u64) -> Option<Nonce> {
-    let next_used_nonce = nonce.checked_add(1)?;
-
-    if nonce < base {
-        return None;
-    }
-
-    let delta = nonce - base;
-    if delta == 0 {
-        return consume_current_nonce(base, bitmap);
-    }
-
-    if delta > NONCE_BITMAP_CAPACITY {
-        return Some(Nonce::new(next_used_nonce, 0));
-    }
-
-    let bit = 1u64 << (delta - 1);
-    if bitmap & bit != 0 {
-        return None;
-    }
-
-    Some(Nonce::new(base, bitmap | bit))
-}
-
-fn consume_current_nonce(base: u64, bitmap: u64) -> Option<Nonce> {
-    let mut advance = 1;
-    while advance <= NONCE_BITMAP_CAPACITY {
-        let bit = 1u64 << (advance - 1);
-        if bitmap & bit == 0 {
-            break;
-        }
-        advance += 1;
-    }
-
-    let nonce = base.checked_add(advance)?;
-    let bitmap = if advance >= NONCE_BITMAP_CAPACITY {
-        0
-    } else {
-        bitmap >> advance
-    };
-    Some(Nonce::new(nonce, bitmap))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{Copying, DecodeExt, FixedSize};
-    use commonware_cryptography::{Hasher, Signer, secp256r1::standard as secp256r1, sha256};
-    use commonware_cryptography_curve25519::signing as ed25519;
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
+
+    #[test]
+    fn account_key_order_uses_the_first_differing_byte() {
+        for i in 0..ACCOUNT_KEY_SIZE {
+            let mut lower = [0xff; ACCOUNT_KEY_SIZE];
+            let mut higher = lower;
+            lower[i] = 0x7f;
+            higher[i] = 0x80;
+            higher[i + 1..].fill(0);
+
+            let a = AccountKey::from(lower);
+            let b = AccountKey::from(higher);
+            assert_eq!(a.cmp(&b), lower.cmp(&higher));
+            assert_eq!(b.partial_cmp(&a), higher.partial_cmp(&lower));
+            assert_eq!(a.cmp(&a), core::cmp::Ordering::Equal);
+        }
+    }
 
     #[test]
     fn account_key_roundtrip_does_not_validate_public_key() {
@@ -289,41 +305,31 @@ mod tests {
     }
 
     #[test]
-    fn account_key_from_ed25519_public_key_uses_legacy_key_bytes() {
-        let private_key = ed25519::SigningKey::from_seed(1);
-        let public_key = TransactionPublicKey::ed25519(private_key.public_key());
-
-        let key = AccountKey::from_public_key(&public_key);
-
-        assert_eq!(key.as_ref(), &public_key.as_ref()[1..1 + AccountKey::SIZE]);
-    }
-
-    #[test]
-    fn account_key_from_secp256r1_public_key_uses_hash() {
-        let private_key = secp256r1::PrivateKey::from_seed(1);
-        let public_key = TransactionPublicKey::secp256r1(private_key.public_key());
-
-        let key = AccountKey::from_public_key(&public_key);
-
-        assert_eq!(
-            key.as_ref(),
-            sha256::Sha256::hash(&[public_key.as_ref()]).as_ref()
-        );
+    fn wallet_addresses_use_all_32_bytes() {
+        let address = crate::Wallet::new([6; 32]).public_key();
+        let encoded = address.encode();
+        assert_eq!(encoded.len(), 32);
+        assert_eq!(AccountKey::decode(encoded.clone()).unwrap(), address);
+        assert!(AccountKey::decode(encoded.slice(1..)).is_err());
+        let mut tagged = vec![3];
+        tagged.extend_from_slice(&encoded);
+        assert!(AccountKey::decode(tagged).is_err());
     }
 
     #[test]
     fn account_codec_roundtrip() {
         let account = Account {
             balance: 42,
-            nonce: Nonce::new(7, 3),
+
             tx_count: 11,
+            signing: SigningState::INITIAL,
         };
 
         let mut buf = Vec::with_capacity(Account::SIZE);
         account.write(&mut buf);
         assert_eq!(buf.len(), Account::SIZE);
-        assert_eq!(Account::SIZE, 32);
-        assert_eq!(&buf[24..], &11u64.to_be_bytes());
+        assert_eq!(Account::SIZE, 216);
+        assert_eq!(&buf[8..16], &11u64.to_be_bytes());
 
         let decoded = Account::decode(buf).expect("decoding should succeed");
         assert_eq!(decoded, account);
@@ -335,56 +341,10 @@ mod tests {
             Account::default(),
             Account {
                 balance: DEFAULT_ACCOUNT_BALANCE,
-                nonce: Nonce::default(),
+
                 tx_count: 0,
+                signing: SigningState::INITIAL,
             }
         );
-    }
-
-    #[test]
-    fn nonce_records_run_ahead_value() {
-        let mut nonce = Nonce::default();
-
-        assert!(nonce.consume(2));
-        assert_eq!(nonce, Nonce::new(0, 0b10));
-    }
-
-    #[test]
-    fn nonce_compacts_contiguous_run_ahead() {
-        let mut nonce = Nonce::default();
-
-        assert!(nonce.consume(2));
-        assert!(nonce.consume(0));
-        assert_eq!(nonce, Nonce::new(1, 0b1));
-
-        assert!(nonce.consume(1));
-        assert_eq!(nonce, Nonce::new(3, 0));
-    }
-
-    #[test]
-    fn nonce_rejects_duplicate_run_ahead() {
-        let mut nonce = Nonce::default();
-
-        assert!(nonce.consume(2));
-        assert!(!nonce.consume(2));
-        assert_eq!(nonce, Nonce::new(0, 0b10));
-    }
-
-    #[test]
-    fn nonce_rejects_run_ahead_value_that_cannot_advance() {
-        let mut nonce = Nonce::new(u64::MAX - 1, 0);
-
-        assert!(!nonce.consume(u64::MAX));
-        assert_eq!(nonce, Nonce::new(u64::MAX - 1, 0));
-    }
-
-    #[test]
-    fn nonce_clears_bitmap_after_far_jump() {
-        let mut nonce = Nonce::default();
-
-        assert!(nonce.consume(2));
-        assert!(nonce.consume(NONCE_BITMAP_CAPACITY + 1));
-        assert_eq!(nonce, Nonce::new(NONCE_BITMAP_CAPACITY + 2, 0));
-        assert!(!nonce.consume(NONCE_BITMAP_CAPACITY + 1));
     }
 }

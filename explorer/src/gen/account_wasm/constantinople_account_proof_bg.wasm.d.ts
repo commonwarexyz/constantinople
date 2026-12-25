@@ -1,7 +1,21 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_signingwallet_free: (a: number, b: number) => void;
+export const authenticated_header: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const blake3: (a: number, b: number) => [number, number];
+export const certificate_epoch: (a: number, b: number) => [bigint, number, number];
+export const checkpoint_epoch: (a: number, b: number) => [bigint, number, number];
+export const signingwallet_commitment: (a: number, b: bigint) => [number, number, number, number];
+export const signingwallet_label: (a: number) => [number, number];
+export const signingwallet_new: (a: number, b: number, c: bigint) => [number, number, number];
+export const signingwallet_public_key: (a: number) => [number, number];
+export const signingwallet_recovery_key: (a: number) => [number, number];
+export const signingwallet_reset: (a: number) => [number, number, number, number];
+export const signingwallet_sign: (a: number, b: bigint, c: number, d: number, e: bigint) => [number, number, number, number];
 export const verify_current_account_lookup: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number, i: number) => [number, number, number];
+export const verify_finalization: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const verify_transaction: (a: number, b: number) => [number, number, number];
 export const rust_zstd_wasm_shim_calloc: (a: number, b: number) => number;
 export const rust_zstd_wasm_shim_free: (a: number) => void;
 export const rust_zstd_wasm_shim_malloc: (a: number) => number;
@@ -15,4 +29,5 @@ export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __externref_table_dealloc: (a: number) => void;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_start: () => void;

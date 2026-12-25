@@ -8,7 +8,7 @@
 //!
 //! - stateful QMDB management
 //! - erasure-coded marshal
-//! - fixed-epoch threshold simplex consensus
+//! - Simplex consensus with rotating WOTS+C votes
 //!
 //! The public API stays narrow. [`Engine`] owns the assembled actors and
 //! [`Config`] describes the validator-specific inputs needed to initialize
@@ -20,14 +20,14 @@ pub mod types;
 mod application;
 mod block;
 mod engine;
+mod epochs;
 mod shard_filter;
 
 #[doc(inline)]
 pub use engine::{
     CERTIFICATE_CHANNEL, CHANNELS, Channels, Config, Engine, MARSHAL_CHANNEL,
     MARSHAL_RESOLVER_CHANNEL, MAX_PENDING_ACKS, PROBE_CHANNEL, RESOLVER_CHANNEL,
-    STATE_RESOLVER_CHANNEL, StartupMode, TRANSACTION_RESOLVER_CHANNEL, ThresholdScheme,
-    VOTE_CHANNEL,
+    STATE_RESOLVER_CHANNEL, StartupMode, TRANSACTION_RESOLVER_CHANNEL, VOTE_CHANNEL,
 };
 
 #[cfg(all(test, feature = "test-utils"))]

@@ -6,7 +6,8 @@ export interface AccountHistoryTransaction {
     readonly sender: string;
     readonly recipient: string;
     readonly value: bigint;
-    readonly nonce: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
     readonly location: bigint;
     readonly senderIndex: bigint;
     readonly recipientIndex: bigint;
@@ -55,7 +56,7 @@ export function accountHistoryPage(
         return {
             digest: transaction.digest, direction: sent ? 'sent' as const : 'received' as const,
             counterparty: sent ? transaction.recipient : transaction.sender,
-            value: transaction.value, nonce: transaction.nonce, location: transaction.location,
+            value: transaction.value, generation: transaction.generation, position: transaction.position, location: transaction.location,
             accountIndex, senderIndex: transaction.senderIndex, recipientIndex: transaction.recipientIndex,
         };
     });

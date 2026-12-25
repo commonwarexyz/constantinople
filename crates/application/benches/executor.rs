@@ -4,11 +4,12 @@
 
 use ahash::AHashMap;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
-use commonware_cryptography::{Hasher as _, Sha256};
+use commonware_cryptography::Hasher as _;
+use commonware_cryptography_blake3::Blake3;
 use commonware_glue::transfers::Plan;
-use commonware_parallel::{Rayon, Sequential, Strategy};
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use constantinople_application::executor::{PreparedTransfer, account_slots, starting_accounts};
-use constantinople_primitives::{Account, AccountKey, Nonce};
+use constantinople_primitives::{Account, AccountKey};
 use core::num::NonZeroUsize;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::{hint::black_box, time::Duration};
@@ -32,12 +33,14 @@ const SHARED_FANOUT: usize = 8;
 const WORKERS: usize = 8;
 
 fn key(index: u64) -> AccountKey {
-    AccountKey::try_from(Sha256::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
+    AccountKey::try_from(Blake3::hash(&[&index.to_le_bytes()]).as_ref()).expect("32-byte key")
 }
 
 fn executor(c: &mut Criterion) {
-    let pool = Rayon::new(NonZeroUsize::new(WORKERS).expect("WORKERS must be nonzero"))
-        .expect("rayon pool");
+    let pool = Rayon::new(ThreadPoolBuilder::new(
+        NonZeroUsize::new(WORKERS).expect("WORKERS must be nonzero"),
+    ))
+    .expect("rayon pool");
     let mut group = c.benchmark_group("executor");
     for &transaction_count in TRANSACTION_COUNTS {
         group.throughput(Throughput::Elements(transaction_count as u64));
@@ -98,17 +101,17 @@ fn unique_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
             state.insert(
                 sender,
                 Account {
+                    signing: Default::default(),
                     balance: 1,
-                    nonce: Nonce::default(),
                     tx_count: 0,
                 },
             );
             state.insert(recipient, Account::default());
             PreparedTransfer {
+                key: constantinople_primitives::fixtures::key_use(0),
                 sender,
                 recipient,
                 value: 1,
-                nonce: 0,
             }
         })
         .collect();
@@ -116,31 +119,31 @@ fn unique_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
 }
 
 /// `transaction_count` transfers among funded accounts that each send `SHARED_FANOUT` transfers,
-/// with sequential nonces, to recipients drawn from the same accounts.
+/// with sequential positions, to recipients drawn from the same accounts.
 fn shared_fixture(transaction_count: usize) -> (State, Vec<PreparedTransfer>) {
     let account_count = (transaction_count / SHARED_FANOUT).max(1);
     let state = (0..account_count as u64)
         .map(|index| {
             let account = Account {
+                signing: Default::default(),
                 balance: transaction_count as u64,
-                nonce: Nonce::default(),
                 tx_count: 0,
             };
             (key(index), account)
         })
         .collect();
-    let mut nonces = vec![0u64; account_count];
+    let mut positions = vec![0u64; account_count];
     let transfers = (0..transaction_count)
         .map(|index| {
             let sender = index % account_count;
             let recipient = (index * 7 + 3) % account_count;
-            let nonce = nonces[sender];
-            nonces[sender] += 1;
+            let position = positions[sender];
+            positions[sender] += 1;
             PreparedTransfer {
+                key: constantinople_primitives::fixtures::key_use(position),
                 sender: key(sender as u64),
                 recipient: key(recipient as u64),
                 value: 1,
-                nonce,
             }
         })
         .collect();

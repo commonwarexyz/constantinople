@@ -19,7 +19,9 @@ use std::time::Duration;
 
 // The proxy allows 4 MiB of transaction data plus a u32 vector-length varint.
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024 + 5;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+// The HTTP relayer encodes evidence in hex. The RPC can also carry
+// the decoded evidence alongside the original report.
+const MAX_RESPONSE_BYTES: usize = 3 * MAX_EVIDENCE_BYTES + 1024;
 const MAX_CONTENT_TYPE_BYTES: usize = 256;
 const SUBMISSION_TIMEOUT: Duration = Duration::from_secs(11);
 
@@ -85,17 +87,14 @@ impl Submission {
             .as_ref()
             .ok_or_else(|| ConnectError::unavailable("relayer is not configured"))?;
         let mut status = None;
-        Ok(
-            match tokio::time::timeout(SUBMISSION_TIMEOUT, forward(relayer, batch, &mut status))
-                .await
-            {
-                Ok(response) => response,
-                Err(_) => ambiguous(
-                    "submission timed out; transaction outcome is unknown",
-                    status,
-                ),
-            },
-        )
+        let forwarded =
+            tokio::time::timeout(SUBMISSION_TIMEOUT, forward(relayer, batch, &mut status)).await;
+        Ok(forwarded.unwrap_or_else(|_| {
+            ambiguous(
+                "submission timed out; transaction outcome is unknown",
+                status,
+            )
+        }))
     }
 }
 
@@ -498,7 +497,10 @@ mod tests {
                 .submit(Bytes::from_static(b"batch"))
                 .await
                 .unwrap();
-            assert!((response.encoded_len() as usize) < 65 * 1024, "{name}");
+            assert!(
+                (response.encoded_len() as usize) < MAX_RESPONSE_BYTES + 1024,
+                "{name}"
+            );
             let response = completed(response);
             assert_eq!(response.body.as_slice(), body.as_slice(), "{name}");
             let Some(SubmissionResult::Finalized(finalized)) = response.result else {
@@ -598,7 +600,7 @@ mod tests {
             .submit(Bytes::from_static(b"batch"))
             .await
             .unwrap();
-        assert!((response.encoded_len() as usize) < 65 * 1024);
+        assert!((response.encoded_len() as usize) < MAX_RESPONSE_BYTES + 1024);
         let response = completed(response);
         assert_eq!(response.content_type, content_type);
         assert_eq!(response.body, vec![b'x'; MAX_RESPONSE_BYTES]);

@@ -20,8 +20,7 @@ constantinople-mempool.workspace = true
 # Commonware
 commonware-allocator.workspace = true
 commonware-codec.workspace = true
-commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-curve25519.workspace = true
+commonware-cryptography-blake3.workspace = true
 commonware-deployer.workspace = true
 commonware-formatting.workspace = true
 commonware-parallel.workspace = true

@@ -6,6 +6,7 @@ service ExplorerService {
   rpc GetAccount(GetAccountRequest) returns (ProofBundle);
   rpc GetBlock(GetBlockRequest) returns (ProofBundle);
   rpc GetTransaction(GetTransactionRequest) returns (ProofBundle);
+  rpc GetEpochHandoffs(GetEpochHandoffsRequest) returns (GetEpochHandoffsResponse);
   rpc Search(SearchRequest) returns (SearchResponse);
   rpc WatchBlocks(WatchBlocksRequest) returns (stream WatchBlocksResponse);
   rpc SubmitTransaction(SubmitTransactionRequest) returns (SubmitTransactionResponse);
@@ -31,6 +32,18 @@ message GetBlockRequest {
 }
 
 message GetTransactionRequest { bytes digest = 1; }
+
+// Fetch up to seven consecutive boundaries, starting with the last block
+// signed by the committee at first_epoch.
+message GetEpochHandoffsRequest {
+  uint64 first_epoch = 1;
+  uint32 count = 2;
+}
+
+message GetEpochHandoffsResponse {
+  // Direct finalizations with their certified headers, in epoch order.
+  repeated bytes certificates = 1;
+}
 
 message ProofBundle {
   // Finalization certificate anchoring every proof in the bundle.

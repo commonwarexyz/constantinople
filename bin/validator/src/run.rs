@@ -11,11 +11,7 @@ use commonware_consensus::{
     simplex::elector::{Config as ElectorConfig, RoundRobin},
     types::{Epoch, TermLength, ViewDelta},
 };
-use commonware_cryptography::{
-    ChaCha20Poly1305, bls12381::primitives::variant::MinSig, certificate::ConstantProvider,
-    sha256::Sha256,
-};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::hex;
 use commonware_glue::stateful::{
     PruneConfig,
@@ -23,30 +19,28 @@ use commonware_glue::stateful::{
     probe::{Config as ProbeConfig, Probe},
 };
 use commonware_p2p::{
-    Ingress, Manager as _, TrackedPeers,
-    authenticated::{self, discovery},
+    AddressableManager as _, TrackedPeers,
+    authenticated::{self, lookup},
 };
 use commonware_parallel::Rayon;
 use commonware_runtime::{
-    Quota, Runner as _, Strategizer as _, Supervisor as _,
+    Quota, Runner as _, Spawner as _, Strategizer as _, Supervisor as _,
     tokio::{
         telemetry::{self, Logs},
         tracing::Config as TracesConfig,
     },
 };
-use commonware_stream::{
-    cups::{self, Cups},
-    sake::{self, Sake},
-};
-use commonware_utils::{NZDuration, NZU64, NZUsize, Probability, TryCollect, ordered::Set, union};
+use commonware_stream_wots_c::{Config as StreamConfig, WotsC};
+use commonware_utils::{NZDuration, NZU64, NZUsize, Probability, ordered::Set};
 use constantinople_engine::{
     CERTIFICATE_CHANNEL, Channels, Config as EngineConfig, Engine, MARSHAL_CHANNEL,
     MARSHAL_RESOLVER_CHANNEL, PROBE_CHANNEL, RESOLVER_CHANNEL, STATE_RESOLVER_CHANNEL, StartupMode,
-    TRANSACTION_RESOLVER_CHANNEL, ThresholdScheme, VOTE_CHANNEL, types::EngineCommitment,
+    TRANSACTION_RESOLVER_CHANNEL, VOTE_CHANNEL, types::EngineCommitment,
 };
 use constantinople_mempool::webserver::{self, AccountReader, Mailbox};
 use constantinople_primitives::{
-    PublicKeyCache,
+    WotsProfile,
+    epoch::{Identity, PrivateKey, VoteTree},
     proposal::{MAXIMUM_MESSAGE_SIZE, max_transaction_bytes},
 };
 use std::{
@@ -67,7 +61,7 @@ static LEADER_TERMS: OnceLock<(NonZeroU32, u64)> = OnceLock::new();
 
 /// A round-robin elector whose term structure comes from the validator config.
 #[derive(Clone)]
-struct TermedRoundRobin(RoundRobin<Sha256>);
+struct TermedRoundRobin(RoundRobin<Blake3>);
 
 impl Default for TermedRoundRobin {
     fn default() -> Self {
@@ -80,16 +74,16 @@ impl Default for TermedRoundRobin {
         }
         Self(RoundRobin::default().with_term(
             TermLength::new(length),
-            Duration::from_secs(12),
+            NZDuration!(Duration::from_secs(12)),
             ViewDelta::new(optimistic_views),
         ))
     }
 }
 
 impl<S: commonware_cryptography::certificate::Scheme> ElectorConfig<S> for TermedRoundRobin {
-    type Elector = <RoundRobin<Sha256> as ElectorConfig<S>>::Elector;
+    type Elector = <RoundRobin<Blake3> as ElectorConfig<S>>::Elector;
 
-    fn build(self, participants: &Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector {
         self.0.build(participants)
     }
 }
@@ -123,18 +117,13 @@ fn default_mempool_drop_grace_blocks(num_validators: usize) -> u64 {
         .expect("mempool drop grace block count overflowed")
 }
 
-// Preserve the transport used by existing validators.
-const fn network_upgrader(
-    signer: ed25519::SigningKey,
-) -> Cups<Sake<ed25519::SigningKey>, ChaCha20Poly1305> {
-    Cups::new(
-        Sake {
-            signer,
+// SLH-DSA authenticates the handshake. Each cleartext frame uses a fresh WOTS+C key.
+const fn network_upgrader(signer: PrivateKey) -> WotsC<PrivateKey, WotsProfile> {
+    WotsC::new(
+        signer,
+        StreamConfig {
             synchrony_bound: Duration::from_secs(5),
-            max_handshake_age: Duration::from_secs(10),
-            version: sake::Version::V0,
         },
-        cups::Version::V0,
     )
 }
 
@@ -142,15 +131,10 @@ const fn network_upgrader(
 ///
 /// Registration multiplies the burst by the retained-peer bound, so the budget
 /// is divided across peers.
-fn channel_quota(
-    max_peers_per_set: NonZeroUsize,
-    tracked_peer_sets: NonZeroUsize,
-    bootstrappers: usize,
-) -> Quota {
+fn channel_quota(max_peers_per_set: NonZeroUsize, tracked_peer_sets: NonZeroUsize) -> Quota {
     let retained_peer_bound = max_peers_per_set
         .get()
         .checked_mul(tracked_peer_sets.get())
-        .and_then(|count| count.checked_add(bootstrappers))
         .expect("retained peer bound overflow");
     let channel_burst =
         u32::try_from((NETWORK_CHANNEL_MAILBOX_BUDGET / retained_peer_bound).max(1))
@@ -182,6 +166,8 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         max_propose_bytes,
         leader_term_length,
         leader_optimistic_views,
+        shard_window,
+        backfill,
         ingress_rayon_threads,
         ingress_permits,
         mempool_propose_priority,
@@ -189,7 +175,6 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         max_pool_bytes,
         state_page_cache_bytes,
         history_page_cache_bytes,
-        public_key_cache_size,
         otel,
         json_logs,
         deployer_managed,
@@ -213,7 +198,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
     let storage_dir = config_dir.join(&decoded.partition_prefix);
     let runtime_cfg = commonware_runtime::tokio::Config::new()
         .with_storage_directory(storage_dir)
-        .with_worker_threads(worker_threads);
+        .with_worker_threads(NZUsize!(worker_threads));
     let runner = commonware_runtime::tokio::Runner::new(runtime_cfg);
 
     runner.start(|context| async move {
@@ -251,70 +236,57 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         info!(
             leader_term_length,
             leader_optimistic_views,
+            shard_window,
             ingress_rayon_threads,
             ingress_permits,
             mempool_propose_priority,
             propose_skip_final_refill,
             "experiment knobs"
         );
-        let public_key_cache = PublicKeyCache::new(
-            context.child("public_key_cache"),
-            NonZeroUsize::new(public_key_cache_size)
-                .expect("public_key_cache_size must be non-zero"),
-        );
 
         let max_peers_per_set = authenticated::peer_set_limit(
             decoded
                 .primary_participants
                 .iter()
-                .chain(&decoded.secondary_participants),
+                .chain(decoded.secondary_participants.iter()),
             &decoded.public_key,
         );
         let p2p_config = if deployer_managed {
-            discovery::Config::recommended(
+            let mut config = lookup::Config::recommended(
                 network_upgrader(decoded.signer.clone()),
                 b"constantinople",
                 decoded.listen_bind,
-                Ingress::Socket(decoded.listen_advertise),
-                decoded.bootstrappers,
                 max_peers_per_set,
                 MAXIMUM_MESSAGE_SIZE,
                 NETWORK_MAILBOX_SIZE,
-            )
+            );
+
+            // Space out initial dials. On retry, allow five seconds for the
+            // listener's per-IP quota to refill and three for network delays.
+            config.dial_frequency = NZDuration!(Duration::from_millis(100));
+            config.peer_connection_cooldown = Duration::from_secs(8);
+            config
         } else {
-            discovery::Config::local(
+            lookup::Config::local(
                 network_upgrader(decoded.signer.clone()),
                 b"constantinople",
                 decoded.listen_bind,
-                Ingress::Socket(decoded.listen_advertise),
-                decoded.bootstrappers,
                 max_peers_per_set,
                 MAXIMUM_MESSAGE_SIZE,
                 NETWORK_MAILBOX_SIZE,
             )
         };
 
-        let quota = channel_quota(
-            max_peers_per_set,
-            p2p_config.tracked_peer_sets,
-            p2p_config.bootstrappers.len(),
-        );
+        let quota = channel_quota(max_peers_per_set, p2p_config.tracked_peer_sets);
 
-        let (mut network, mut oracle) = discovery::Network::new(context.child("p2p"), p2p_config);
+        let (mut network, mut oracle) = lookup::Network::new(context.child("p2p"), p2p_config);
 
         let mempool_drop_grace_blocks =
             default_mempool_drop_grace_blocks(decoded.primary_participants.len());
-        let primary: Set<ed25519::VerifyingKey> = decoded
-            .primary_participants
-            .into_iter()
-            .try_collect()
-            .unwrap();
-        let secondary: Set<ed25519::VerifyingKey> = decoded
-            .secondary_participants
-            .into_iter()
-            .try_collect()
-            .unwrap();
-        oracle.track(0, TrackedPeers::new(primary, secondary));
+        oracle.track(
+            0,
+            TrackedPeers::new(decoded.primary_participants, decoded.secondary_participants),
+        );
 
         let channels = Channels {
             votes: network.register(VOTE_CHANNEL, quota),
@@ -326,12 +298,7 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             transaction_resolver: network.register(TRANSACTION_RESOLVER_CHANNEL, quota),
         };
         let probe_network = network.register(PROBE_CHANNEL, quota);
-        let provider =
-            ConstantProvider::new(ThresholdScheme::<ed25519::VerifyingKey, MinSig>::verifier(
-                &union(b"constantinople", b"_CONSENSUS"),
-                decoded.dkg_output.players().clone(),
-                decoded.dkg_output.public().clone(),
-            ));
+        let provider = decoded.schedule.clone();
         let (probe, probe_mailbox) = Probe::new(ProbeConfig {
             context: context.child("probe"),
             provider,
@@ -347,31 +314,35 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         });
         let network_handle = network.start();
 
-        let relayer_view = relayer
+        let (relayer_observer, relayer_view_clock) = relayer
             .as_ref()
-            .map(|_| crate::relayer::Observer::new(TermLength::new(leader_term_length)));
-        let relayer_view_clock = relayer_view
-            .as_ref()
-            .map(|(_, view_clock)| view_clock.clone());
-        let relayer_observer = relayer_view.map(|(observer, _)| observer);
+            .map(|_| crate::relayer::Observer::new(TermLength::new(leader_term_length)))
+            .unzip();
 
         let (mempool_mailbox, mempool_receiver) = Mailbox::channel(MEMPOOL_MAILBOX_SIZE);
         let account_reader: Arc<OnceLock<Arc<dyn AccountReader>>> = Arc::new(OnceLock::new());
+
+        // A busy mempool keeps draining its queue after waking the proposer.
+        // A separate thread lets the proposer resume while that work continues.
+        let mempool = context.child("mempool");
         let mempool_actor = webserver::Actor::new(
-            context.child("mempool"),
+            if mempool_propose_priority {
+                mempool.dedicated()
+            } else {
+                mempool
+            },
             webserver::Config {
                 max_pool_bytes,
                 max_propose_bytes: transaction_budget,
                 namespace: constantinople_primitives::TRANSACTION_NAMESPACE,
                 drop_grace_blocks: mempool_drop_grace_blocks,
-                strategy: ingress_strategy,
-                public_key_cache: public_key_cache.clone(),
+                strategy: ingress_strategy.clone(),
             },
             mempool_mailbox.clone(),
             mempool_receiver,
             account_reader.clone(),
         );
-        let is_primary = decoded.share.is_some();
+        let is_primary = decoded.is_primary;
 
         // Only a relayer that does not vote records finalized blocks for inclusion evidence.
         let evidence =
@@ -386,7 +357,12 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 let _ = handle.await;
             })
         } else if let Some(relayer_config) = relayer.clone() {
-            let view_clock = relayer_view_clock.expect("relayer view clock exists");
+            let view_clock = relayer_view_clock
+                .expect("relayer view clock exists")
+                .with_schedule(
+                    leader_optimistic_views,
+                    decoded.schedule.checkpoints().len(),
+                );
             drop(mempool_actor);
             info!(%http_listen, "relayer webserver listening");
             Box::pin(crate::relayer::serve(crate::relayer::ServerConfig {
@@ -433,30 +409,27 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
             .map(|indexer| indexer.finalized_hook.clone());
 
         info!("initializing engine");
-        let engine = Engine::<
+        let mut engine = Engine::<
             _,
             _,
             _,
             _,
-            Sha256,
-            MinSig,
+            Blake3,
+            VoteTree,
             TermedRoundRobin,
             Rayon,
             _,
             crate::relayer::Observer,
-        >::new(
+        >::with_pipeline(
             context.child("engine"),
             EngineConfig {
                 signer: decoded.signer,
                 manager: oracle.clone(),
                 blocker: oracle,
-                namespace: b"constantinople".to_vec(),
-                output: decoded.dkg_output,
-                share: decoded.share,
+                schedule: decoded.schedule,
                 input: mempool_mailbox.clone(),
                 partition_prefix: decoded.partition_prefix,
                 strategy,
-                public_key_cache,
                 startup,
                 allow_state_sync: indexer_handle.is_none(),
                 sync_config: production_sync_config(),
@@ -472,8 +445,17 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
                 finalized_hook,
                 finalized_transactions_hook: evidence.as_ref().map(Evidence::hook),
             },
+            ingress_strategy,
+            shard_window,
         )
         .await;
+
+        if let Some(timing) = backfill {
+            engine.set_backfill_timing(
+                NZDuration!(Duration::from_millis(timing.timeout_ms.get().into())),
+                Duration::from_millis(timing.retry_delay_ms.into()),
+            );
+        }
 
         if let Some(indexer) = &indexer_handle {
             indexer.validate_startup(engine.startup_processed_height());
@@ -505,13 +487,12 @@ fn run_with_config(config: LoadedConfig, config_path: PathBuf) {
         info!("starting engine");
         // Primaries report to the local mempool. Secondaries upload index data
         // from the finalized hook and do not need marshal updates here.
-        let reporter: Option<
-            Mailbox<EngineCommitment<Sha256, ed25519::VerifyingKey>, ed25519::VerifyingKey, Sha256>,
-        > = if is_primary {
-            Some(mempool_mailbox.clone())
-        } else {
-            None
-        };
+        let reporter: Option<Mailbox<EngineCommitment<Blake3, Identity>, Identity, Blake3>> =
+            if is_primary {
+                Some(mempool_mailbox.clone())
+            } else {
+                None
+            };
         let engine_handle = engine.start(channels, reporter);
 
         wait_for_critical_task_exit(
@@ -560,8 +541,8 @@ mod tests {
     use super::{channel_quota, default_mempool_drop_grace_blocks, wait_for_critical_task_exit};
     use crate::indexer::indexer_critical_task;
     use commonware_cryptography::Signer as _;
-    use commonware_cryptography_curve25519::signing::SigningKey;
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _};
+    use constantinople_primitives::epoch::PrivateKey as SigningKey;
     use std::{future::pending, time::Duration};
 
     #[test]
@@ -583,27 +564,20 @@ mod tests {
                 &signer.public_key(),
             );
             let listen = "127.0.0.1:0".parse().expect("listen address");
-            let config = commonware_p2p::authenticated::discovery::Config::local(
+            let config = commonware_p2p::authenticated::lookup::Config::local(
                 super::network_upgrader(signer),
                 b"constantinople",
                 listen,
-                commonware_p2p::Ingress::Socket(listen),
-                Vec::new(),
                 max_peers,
                 super::MAXIMUM_MESSAGE_SIZE,
                 super::NETWORK_MAILBOX_SIZE,
             );
-            let quota = channel_quota(
-                max_peers,
-                config.tracked_peer_sets,
-                config.bootstrappers.len(),
-            );
-            let retained_peers =
-                max_peers.get() * config.tracked_peer_sets.get() + config.bootstrappers.len();
+            let quota = channel_quota(max_peers, config.tracked_peer_sets);
+            let retained_peers = max_peers.get() * config.tracked_peer_sets.get();
             let capacity = retained_peers * usize::try_from(quota.burst_size().get()).unwrap();
             assert!(capacity <= super::NETWORK_CHANNEL_MAILBOX_BUDGET);
             let (mut network, _) =
-                commonware_p2p::authenticated::discovery::Network::new(context, config);
+                commonware_p2p::authenticated::lookup::Network::new(context, config);
             for channel in constantinople_engine::CHANNELS {
                 let _ = network.register(channel, quota);
             }

@@ -9,7 +9,13 @@ pub mod explorer;
 pub mod namespaces;
 pub mod publisher;
 /// Generated explorer application protocol.
-#[allow(missing_docs, elided_lifetimes_in_paths, clippy::all)]
+#[allow(
+    missing_docs,
+    elided_lifetimes_in_paths,
+    clippy::all,
+    clippy::missing_const_for_fn,
+    clippy::use_self
+)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/constantinople.explorer.v1.rs"));
 }

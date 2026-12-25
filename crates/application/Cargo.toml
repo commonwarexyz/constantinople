@@ -32,8 +32,10 @@ rand.workspace = true
 bytes.workspace = true
 futures = { workspace = true, features = ["executor"] }
 tracing.workspace = true
+ahash.workspace = true
 
 [dev-dependencies]
+constantinople-primitives = { workspace = true, features = ["test-utils"] }
 # Workspace
 constantinople-mempool = { workspace = true, features = ["mocks"] }
 
@@ -44,7 +46,7 @@ commonware-math.workspace = true
 commonware-runtime.workspace = true
 commonware-parallel.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-curve25519.workspace = true
+commonware-cryptography-blake3.workspace = true
 
 # Other
 rand.workspace = true

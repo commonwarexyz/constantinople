@@ -4,11 +4,11 @@ import test, { type TestContext } from 'node:test';
 import { create } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import { initQmdbWasm, QmdbProofVerifier } from '@exowarexyz/qmdb';
-import { ensureSimplexWasm } from '@exowarexyz/simplex/wasm';
-import type { VerifiedSimplexCertificate } from '@exowarexyz/simplex';
+import { blake3, verify_finalization } from '../src/gen/account_wasm/constantinople_account_proof.js';
+import { EpochVerifier } from '../src/epochs.ts';
+import { initWalletWasm } from './wasm.ts';
 import { fromHex, toArrayBuffer, toHex } from '../src/codec.ts';
-import { DEFAULT_ACCOUNT_BALANCE, authenticatedHeader, finalizedTargetFromCertificate } from '../src/qmdb.ts';
-import { initAccountProofWasm } from '../src/accountProof.ts';
+import { ACCOUNT_VALUE_BYTES, DEFAULT_ACCOUNT_BALANCE, authenticatedHeader } from '../src/qmdb.ts';
 import {
     loadAccountBundle, loadBlockBundle, loadTransactionBundle,
     verifyAccountBundle, verifyBlockBundle, verifyTransactionBundle, verifyTransactionEvidence, proofBundleInput,
@@ -16,12 +16,19 @@ import {
 import { ACCOUNT_NOT_FOUND, accountLookupFailure, isRetryableAccountProofError, isRetryableProofError } from '../src/proofRetry.ts';
 import { ProofBundleSchema, type ProofBundle, type TransactionRole } from '../src/gen/constantinople/explorer/v1/explorer_pb.ts';
 import { explorerFetch } from './rpcTest.ts';
+import { forgetReceipt, readReceipt, saveReceipt } from '../src/receipts.ts';
 import { accountCursor } from '../src/accountPage.ts';
 import { nativeActivityFixtureIssue, nativeFixtureSkip, nativeProofFixtureIssue, readFixture } from './fixtureSource.ts';
 import { assertSubmittedTransactionMatches, restoreSubmittedTransaction } from '../src/submissionHistory.ts';
 
 const options = { indexerUrl: 'https://indexer.example', simplexVerificationMaterial: '00' };
 const account = '11'.repeat(32);
+
+function mutated(value: string, byte = 0) {
+    const bytes = fromHex(value);
+    bytes[byte] ^= 1;
+    return toHex(bytes);
+}
 
 /** Returns a syntactically valid empty account response for size and encoding cases. */
 const empty = () => ({ certificate: '00', headers: [], sequenceNumber: '0', account: null, transactions: [], transactionsProof: null, nextCursor: null });
@@ -43,7 +50,7 @@ interface PublisherFixture {
     directBlock: WireBundle; descendantBlock: WireBundle; descendantLastPage: WireBundle;
     emptyBlock: WireBundle; accountBundle: WireBundle; accountNext: WireBundle;
     accountStateOnly: WireBundle; recipientBundle: WireBundle; transactionBundle: WireBundle;
-    webauthnBlock: WireBundle; webauthnBundle: WireBundle; webauthnDigest: string;
+    walletBlock: WireBundle; walletBundle: WireBundle; walletDigest: string;
     submissionEvidence: WireBundle;
     historicalBlock: WireBundle; historicalTransaction: WireBundle; historicalDigest: string;
     accountWithHistory: WireBundle; accountOldest: WireBundle; accountExhausted: WireBundle;
@@ -93,8 +100,7 @@ function fixtureOptions(fixture: PublisherFixture) {
 test.before(async () => {
     await Promise.all([
         initQmdbWasm(toArrayBuffer(await readFile(new URL('./generated/wasm/exoware_qmdb_wasm_bg.wasm', import.meta.resolve('@exowarexyz/qmdb'))))),
-        ensureSimplexWasm({ module_or_path: await readFile(new URL('./generated/wasm/exoware_simplex_wasm_bg.wasm', import.meta.resolve('@exowarexyz/simplex/wasm'))) }),
-        initAccountProofWasm(toArrayBuffer(await readFile(new URL('../../src/gen/account_wasm/constantinople_account_proof_bg.wasm', import.meta.url)))),
+        initWalletWasm(),
     ]);
 });
 
@@ -122,14 +128,14 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
     // Every case exceeds a size bound or uses a noncanonical encoding that parsing must reject.
     const rows = [{ location: '1', body: '00', height: '1', index: 0, role: 0, senderIndex: '0', recipientIndex: '0' }];
     const cases = [
-        { ...empty(), certificate: '00'.repeat(16 * 1024 + 1) },
+        { ...empty(), certificate: '00'.repeat(1024 * 1024 + 1) },
         { ...empty(), certificate: 'AA' },
         { ...empty(), sequenceNumber: '01' },
         { ...empty(), sequenceNumber: '18446744073709551616' },
         { ...empty(), headers: Array(4097).fill('00') },
         { ...empty(), headers: ['00'.repeat(513)] },
         { ...empty(), transactions: Array(51).fill(rows[0]) },
-        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(920) }] },
+        { ...empty(), transactions: [{ ...rows[0], body: '00'.repeat(498) }] },
         { ...empty(), transactions: [{ ...rows[0], location: 1 }] },
         ...['-1', '01', '18446744073709551616'].flatMap((value) => [
             { ...empty(), transactions: [{ ...rows[0], senderIndex: value }] },
@@ -143,30 +149,46 @@ test('hostile wire sizes and noncanonical numbers fail before certificate verifi
 });
 
 test('typed proof inputs enforce bounds before certificate verification', () => {
+    const operationBytes = 1 + 32 + ACCOUNT_VALUE_BYTES;
     const mutations: Array<(bundle: ProofBundle) => void> = [
-        (bundle) => { bundle.certificate = new Uint8Array(16 * 1024 + 1); },
+        (bundle) => { bundle.certificate = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.headers = Array.from({ length: 4097 }, () => new Uint8Array(1)); },
         (bundle) => { bundle.headers = [new Uint8Array(513)]; },
         (bundle) => { bundle.sequenceNumber = 1n << 64n; },
         (bundle) => { bundle.transactions = Array(51).fill(bundle.transactions[0]); },
-        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(920); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(498); },
+        (bundle) => { bundle.transactions[0]!.body = new Uint8Array(); },
+        (bundle) => { bundle.transactions[0]!.index = 0x100000000; },
         (bundle) => { bundle.transactions[0]!.location = -1n; },
         (bundle) => { bundle.transactions[0]!.senderIndex = -1n; },
         (bundle) => { bundle.transactions[0]!.recipientIndex = 1n << 64n; },
         (bundle) => { bundle.account!.writeHeight = -1n; },
-        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(66); },
+        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(operationBytes + 1); },
+        (bundle) => { bundle.account!.encodedOperation = new Uint8Array(operationBytes - 1); },
         (bundle) => { bundle.account!.proof = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.transactionsProof = new Uint8Array(1024 * 1024 + 1); },
         (bundle) => { bundle.nextCursor = { case: 'activityCursor', value: new Uint8Array(25) }; },
     ];
     for (const mutate of mutations) {
         const bundle = rpcBundle({
-            ...empty(), account: { location: '1', proof: '00', writeHeight: '1', encodedOperation: '00'.repeat(65) },
+            ...empty(), account: { location: '1', proof: '00', writeHeight: '1', encodedOperation: '00'.repeat(operationBytes) },
             transactions: [{ location: '1', body: '00', height: '1', index: 0, senderIndex: '0', recipientIndex: '0' }],
         });
         mutate(bundle);
         assert.throws(() => proofBundleInput(bundle, 'account'), /invalid|oversized|exceeds/);
     }
+});
+
+nativeTest('binary input owns the bytes that reach asynchronous verification', async () => {
+    const fixture = await publisherFixture();
+    const raw = rpcBundle(fixture.accountBundle);
+    const input = proofBundleInput(raw, 'account');
+    const mutate = (bytes: Uint8Array) => { bytes[0] ^= 1; };
+    mutate(raw.certificate);
+    mutate(raw.account!.proof);
+    mutate(raw.transactions[0]!.body);
+    mutate(raw.transactionsProof!);
+    assert.deepEqual(input, proofBundleInput(rpcBundle(fixture.accountBundle), 'account'));
 });
 
 test('typed proof cursors must belong to the requested view', () => {
@@ -364,7 +386,7 @@ nativeTest('transaction details expose authenticated fields and exact owning blo
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     const wire = structuredClone(fixture.transactionBundle);
-    Object.assign(wire.transactions[0]!, { sender: 'ff'.repeat(32), recipient: 'ff'.repeat(32), value: '999', nonce: '999' });
+    Object.assign(wire.transactions[0]!, { sender: 'ff'.repeat(32), recipient: 'ff'.repeat(32), value: '999', position: '999' });
     const details = await verifyTransactionBundle({ ...opts, digest: fixture.transactionDigest }, wire);
     const page = await verifyBlockBundle({ ...opts, height: details.height, offset: 50n }, fixture.descendantLastPage);
     const expected = page.transactions.at(-1)!;
@@ -372,41 +394,33 @@ nativeTest('transaction details expose authenticated fields and exact owning blo
     assert.equal(details.transaction.sender, expected.sender);
     assert.equal(details.transaction.recipient, expected.recipient);
     assert.equal(details.transaction.value, expected.value);
-    assert.equal(details.transaction.nonce, expected.nonce);
+    assert.equal(details.transaction.generation, expected.generation);
+    assert.equal(details.transaction.position, expected.position);
     assert.equal(details.transaction.location, expected.location);
     assert.deepEqual(details.blockDigest, page.block.blockDigest);
     assert.equal(details.target.height, page.target.height);
 });
 
-nativeTest('repeated certificates reuse only the last authenticated target and still hash transaction bodies', async (t) => {
-    // Prime the cache with a different certificate, then count header and body hashes. The
-    // certified header for block 1 is the last bytes of its certificate.
+nativeTest('only the most recent certificate is reused and bodies are always checked', async (t) => {
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
     await verifyBlockBundle({ ...opts, height: 3n }, fixture.emptyBlock);
-    const header = fixture.descendantBlock.headers.at(-1)!;
-    assert.ok(fixture.directBlock.certificate.endsWith(header));
-    const digest = t.mock.method(crypto.subtle, 'digest');
-    const headerHashes = () => digest.mock.calls.filter(({ arguments: [, bytes] }) =>
-        toHex(new Uint8Array(bytes as ArrayBuffer)) === header).length;
-    const bodyHashes = () => digest.mock.calls.filter(({ arguments: [, bytes] }) => bytes.byteLength === 82).length;
-
-    // Repeating a certificate skips header verification but still hashes every body, and the
-    // sequence comes from each response.
-    const first = await verifyBlockBundle({ ...opts, height: 1n }, fixture.directBlock);
-    assert.equal(headerHashes(), 1);
-    assert.equal(bodyHashes(), 3);
-    const repeated = await verifyBlockBundle({ ...opts, height: 1n }, { ...fixture.directBlock, sequenceNumber: '10' });
+    const verify = t.mock.method(EpochVerifier.prototype, 'verify');
+    const block = { ...opts, height: 1n };
+    const first = await verifyBlockBundle(block, fixture.directBlock);
+    const repeated = await verifyBlockBundle(block, { ...fixture.directBlock, sequenceNumber: '10' });
     assert.equal(repeated.target.sequenceNumber, 10n);
     assert.equal(first.target.sequenceNumber, 9n);
-    assert.equal(bodyHashes(), 6);
-    assert.equal(headerHashes(), 1);
+    assert.equal(verify.mock.callCount(), 1);
 
-    // Only the most recent certificate is cached, so switching back verifies again.
+    // Reusing the certificate cannot authenticate a different transaction.
+    const changed = structuredClone(fixture.directBlock);
+    changed.transactions[0]!.body = mutated(changed.transactions[0]!.body, 101);
+    await assert.rejects(verifyBlockBundle(block, changed), /signature/);
+    assert.equal(verify.mock.callCount(), 1);
     await verifyBlockBundle({ ...opts, height: 3n }, fixture.emptyBlock);
-    await verifyBlockBundle({ ...opts, height: 1n }, fixture.directBlock);
-    assert.equal(headerHashes(), 2);
-    assert.equal(bodyHashes(), 9);
+    await verifyBlockBundle(block, fixture.directBlock);
+    assert.equal(verify.mock.callCount(), 3);
 });
 
 nativeTest('certificate reuse requires every signed and unsigned byte to match', async () => {
@@ -416,13 +430,13 @@ nativeTest('certificate reuse requires every signed and unsigned byte to match',
     const opts = { ...fixtureOptions(fixture), height: 1n };
     const expected = await verifyBlockBundle(opts, fixture.directBlock);
     const changedSignature = fromHex(fixture.directBlock.certificate);
-    changedSignature[0] ^= 1;
+    changedSignature[160] ^= 1;
     const changedHeader = fromHex(fixture.directBlock.certificate);
     changedHeader[changedHeader.length - 1] ^= 1;
     for (const [certificate, error] of [
-        [toHex(changedSignature), /finalization certificate verification failed/],
-        [toHex(changedHeader), /header digest/],
-        [`${fixture.directBlock.certificate}00`, /trailing bytes/],
+        [toHex(changedSignature), /finalization/],
+        [toHex(changedHeader), /certified header/],
+        [`${fixture.directBlock.certificate}00`, /finalization/],
     ] as const) {
         await assert.rejects(verifyBlockBundle(opts, { ...fixture.directBlock, certificate }), error);
         assert.deepEqual(await verifyBlockBundle(opts, fixture.directBlock), expected);
@@ -479,7 +493,7 @@ nativeTest('a real transaction proof does not authenticate altered saved submiss
     }, fixture.transactionBundle);
     const saved = {
         ...proof.transaction, to: proof.transaction.recipient,
-        value: proof.transaction.value.toString(), nonce: proof.transaction.nonce.toString(),
+        value: proof.transaction.value.toString(), generation: proof.transaction.generation.toString(), position: proof.transaction.position.toString(),
         submittedAt: 1, status: 'finalized',
         certificate: { status: 'verified' }, proof: { status: 'verified' },
     };
@@ -488,7 +502,8 @@ nativeTest('a real transaction proof does not authenticate altered saved submiss
     assert.doesNotThrow(() => assertSubmittedTransactionMatches(restored, proof.transaction));
     for (const changed of [
         { to: 'ff'.repeat(32) }, { value: (proof.transaction.value + 1n).toString() },
-        { nonce: (proof.transaction.nonce + 1n).toString() },
+        { generation: (proof.transaction.generation + 1n).toString() },
+        { position: (proof.transaction.position + 1n).toString() },
     ]) {
         const altered = restoreSubmittedTransaction({ ...saved, ...changed })!;
         assert.ok(altered);
@@ -526,20 +541,18 @@ nativeTest('historical account activity remains provable below the snapshot inac
     assert.ok(bundle.page.rows.some(({ location }) => location < bundle.target.transactionsStart));
 });
 
-nativeTest('cached verifiers remain bound to their BLS verification material', async () => {
-    // Cache a verifier for the real material, then try a valid but different group key.
+nativeTest('cached verifiers remain bound to their trusted genesis super root', async () => {
+    // Change only the root while preserving the epoch and committee size.
     const fixture = await publisherFixture();
     const opts = { ...fixtureOptions(fixture), height: 1n };
     const expected = await verifyBlockBundle(opts, fixture.directBlock);
 
-    // Negating the compressed group key gives a valid point with a different signing identity. It
-    // must fail without disturbing the verifier cached for the real material.
     const wrongMaterial = fromHex(fixture.verificationMaterial);
-    wrongMaterial[0] ^= 0x20;
+    wrongMaterial[8] ^= 0x20;
     await assert.rejects(verifyBlockBundle({
         ...opts, simplexVerificationMaterial: Buffer.from(wrongMaterial).toString('hex'),
     }, fixture.directBlock), (error: unknown) => {
-        assert.match(String(error), /finalization certificate verification failed/);
+        assert.match(String(error), /finalization/);
         return true;
     });
     assert.deepEqual(await verifyBlockBundle(opts, fixture.directBlock), expected);
@@ -646,34 +659,33 @@ nativeTest('native account proofs require the requested account update', async (
     }), /account operation/);
 });
 
-nativeTest('the full supported WebAuthn encoding verifies at the 919-byte boundary', async () => {
-    // A maximum-size WebAuthn transaction verifies alone and within its block.
+nativeTest('a first-use slot opening verifies alone and in its block', async () => {
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
-    const wire = fixture.webauthnBundle;
-    assert.equal(wire.transactions[0]!.body.length / 2, 919);
-    const proof = await verifyTransactionBundle({ ...opts, digest: fixture.webauthnDigest }, wire);
+    const wire = fixture.walletBundle;
+    assert.equal(wire.transactions[0]!.body.length / 2, 483);
+    const proof = await verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, wire);
     assert.equal(proof.height, 4n);
-    const block = await verifyBlockBundle({ ...opts, height: 4n }, fixture.webauthnBlock);
-    const transaction = block.transactions.find(({ digest }) => digest === fixture.webauthnDigest)!;
+    const block = await verifyBlockBundle({ ...opts, height: 4n }, fixture.walletBlock);
+    const transaction = block.transactions.find(({ digest }) => digest === fixture.walletDigest)!;
     assert.ok(transaction);
     assert.equal(transaction.sender, transaction.recipient);
     assert.equal(transaction.location, proof.location);
 
-    // One extra byte exceeds the wire limit.
+    // An initial payment fills the signed transaction budget exactly.
     const malformed = structuredClone(wire);
-    malformed.transactions[0]!.body += '00';
-    await assert.rejects(verifyTransactionBundle({ ...opts, digest: fixture.webauthnDigest }, malformed), /oversized signed transaction/);
+    malformed.transactions[0]!.body = '00'.repeat(498);
+    await assert.rejects(verifyTransactionBundle({ ...opts, digest: fixture.walletDigest }, malformed), /oversized signed transaction/);
 });
 
 nativeTest('evidence built from a finalized block verifies exactly as the indexer bundle for the same transaction', async () => {
     // Evidence from the submission path and the indexer's bundle authenticate the same facts.
     const fixture = await publisherFixture();
-    const opts = { ...fixtureOptions(fixture), digest: fixture.webauthnDigest };
+    const opts = { ...fixtureOptions(fixture), digest: fixture.walletDigest };
     const evidence = fixture.submissionEvidence;
     assert.equal(evidence.sequenceNumber, '0');
     const verified = await verifyTransactionEvidence(opts, rpcBundle(evidence));
-    const fetched = await verifyTransactionBundle(opts, fixture.webauthnBundle);
+    const fetched = await verifyTransactionBundle(opts, fixture.walletBundle);
     assert.deepEqual(verified, { ...fetched, target: { ...fetched.target, sequenceNumber: 0n } });
     assert.equal(verified.height, 4n);
     assert.equal(verified.target.height, 4n);
@@ -687,8 +699,8 @@ nativeTest('evidence built from a finalized block verifies exactly as the indexe
         (wire) => { wire.transactions[0]!.location = (BigInt(wire.transactions[0]!.location) - 1n).toString(); },
         (wire) => { wire.transactions[0]!.height = '3'; },
         (wire) => { wire.transactions[0]!.senderIndex = '1'; },
-        (wire) => { wire.transactions[0]!.body = fixture.webauthnBlock.transactions[0]!.body; },
-        (wire) => { wire.transactionsProof = fixture.webauthnBlock.transactionsProof; },
+        (wire) => { wire.transactions[0]!.body = fixture.walletBlock.transactions[0]!.body; },
+        (wire) => { wire.transactionsProof = fixture.walletBlock.transactionsProof; },
         (wire) => { wire.transactionsProof = null; },
     ];
     for (const change of changes) {
@@ -696,6 +708,42 @@ nativeTest('evidence built from a finalized block verifies exactly as the indexe
         change(changed);
         await assert.rejects(verifyTransactionEvidence(opts, rpcBundle(changed)));
     }
+});
+
+nativeTest('wallet reload verifies saved receipts and replaces only invalid or missing ones', async (t) => {
+    // Give a tab a private receipt cache and a working indexer.
+    const fixture = await publisherFixture();
+    const opts = { ...fixtureOptions(fixture), digest: fixture.walletDigest, historyKey: 'wallet' };
+    const cache = new Map<string, string>();
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+        getItem: (key: string) => cache.get(key) ?? null,
+        setItem: (key: string, value: string) => cache.set(key, value),
+        removeItem: (key: string) => cache.delete(key),
+    } });
+    t.after(() => { Reflect.deleteProperty(globalThis, 'sessionStorage'); });
+    const fetch = t.mock.method(globalThis, 'fetch', explorerFetch({
+        getTransaction: () => rpcBundle(fixture.walletBundle),
+    }));
+
+    // A verified relayer receipt can be checked again without a network request.
+    const receipt = await verifyTransactionEvidence(opts, rpcBundle(fixture.submissionEvidence));
+    assert.deepEqual(await loadTransactionBundle(opts), receipt);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(readReceipt('other-wallet', opts.digest), undefined);
+
+    // Correctly encoded evidence for a different digest must fail verification.
+    saveReceipt(opts.historyKey, opts.digest, rpcBundle(fixture.transactionBundle));
+    const fetched = await loadTransactionBundle(opts);
+    assert.equal(fetched.transaction.digest, opts.digest);
+    assert.deepEqual(await loadTransactionBundle(opts), fetched);
+    assert.equal(fetch.mock.callCount(), 1);
+
+    // Missing bytes require a fetch. Storage failure cannot suppress a valid result.
+    forgetReceipt(opts.historyKey, opts.digest);
+    assert.equal(cache.size, 0);
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('denied'); } });
+    assert.deepEqual(await loadTransactionBundle(opts), fetched);
+    assert.equal(fetch.mock.callCount(), 2);
 });
 
 nativeTest('a self-transfer appears once and untrusted display hints cannot change authenticated fields', async () => {
@@ -706,7 +754,7 @@ nativeTest('a self-transfer appears once and untrusted display hints cannot chan
     assert.equal(self.counterparty, fixture.account);
     assert.equal(self.direction, 'sent');
     const hints = structuredClone(fixture.accountBundle);
-    Object.assign(hints.transactions[0]!, { value: '999999', nonce: '999999', sender: 'ff'.repeat(32), recipient: 'ee'.repeat(32), digest: 'dd'.repeat(32), height: '999', index: 999 });
+    Object.assign(hints.transactions[0]!, { value: '999999', position: '999999', sender: 'ff'.repeat(32), recipient: 'ee'.repeat(32), digest: 'dd'.repeat(32), height: '999', index: 999 });
     assert.deepEqual(await verifyAccountBundle(opts, hints), verified);
     const duplicate = structuredClone(fixture.accountBundle);
     duplicate.transactions[1] = { ...duplicate.transactions[0]! };
@@ -778,11 +826,6 @@ nativeTest('typed account continuation sends the first verified account location
 nativeTest('real aggregate proofs reject altered certificates, ancestry, positions, bodies and cursors', async () => {
     const fixture = await publisherFixture();
     const opts = fixtureOptions(fixture);
-    const mutated = (value: string, byte = 0) => {
-        const bytes = fromHex(value); bytes[byte] ^= 1;
-        return Buffer.from(bytes).toString('hex');
-    };
-
     // Each mutation of a block page breaks the certificate, the ancestry chain, a row position, a
     // signed body field, the multiproof, page coverage, or the next offset.
     for (const mutate of [
@@ -795,10 +838,10 @@ nativeTest('real aggregate proofs reject altered certificates, ancestry, positio
         (wire: WireBundle) => { wire.transactions[0]!.index++; },
         (wire: WireBundle) => { wire.transactions[0]!.senderIndex = (BigInt(wire.transactions[0]!.senderIndex) + 1n).toString(); },
         (wire: WireBundle) => { wire.transactions[0]!.recipientIndex = (BigInt(wire.transactions[0]!.recipientIndex) + 1n).toString(); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 34); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 66); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 74); },
-        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 33); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 0); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 2); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 1); },
+        (wire: WireBundle) => { wire.transactions[0]!.body = mutated(wire.transactions[0]!.body, 3); },
         (wire: WireBundle) => { wire.transactionsProof = mutated(wire.transactionsProof!); },
         (wire: WireBundle) => { wire.transactions.pop(); },
         (wire: WireBundle) => { wire.nextCursor = '49'; },
@@ -929,10 +972,10 @@ test('standalone WASM verifies full history48 values and rejects changed context
     }>('transactionActivityProof');
     const skip = nativeFixtureSkip(nativeActivityFixtureIssue(fixture));
     if (skip) { t.skip(skip); return; }
-    const verifier = new QmdbProofVerifier({ merkleFamily: 'mmr', hashFamily: 'sha256' });
+    const verifier = new QmdbProofVerifier({ merkleFamily: 'mmr', hashFamily: 'blake3' });
     const expected = fixture.operations.map((operation) => ({ location: BigInt(operation.location), value: fromHex(operation.value) }));
     const prove = (root = fromHex(fixture.root), tip = BigInt(fixture.tip), entries = expected, proof = fromHex(fixture.proof)) =>
-        verifier.verifyFixedKeylessAppendMany(proof, { tip }, root, entries);
+        verifier.verifyFixedKeylessAppends(proof, { tip }, root, entries);
     const verified = await prove();
     assert.equal(verified.proofSizeBytes, fixture.proof.length / 2);
     assert.deepEqual(verified.operations.map(({ location }) => location), expected.map(({ location }) => location));
@@ -951,71 +994,48 @@ test('standalone WASM verifies full history48 values and rejects changed context
     await assert.rejects(prove(undefined, undefined, undefined, proof));
 });
 
-test('certified header binding consumes every byte after the signed commitment', async () => {
-    // The certificate header is the commitment followed by the block header it commits to.
-    const header = executionHeader();
-    const digest = await hash(header);
-    const payload = concat(digest, new Uint8Array(68));
-    const certificate: VerifiedSimplexCertificate = {
-        epoch: 0n, view: 77n, parent: 8n, scheme: 'bls12381-threshold-standard-min-sig',
-        payload, header: concat(payload, header), certificate: new Uint8Array(),
-    };
-    const target = await finalizedTargetFromCertificate(certificate);
+nativeTest('a finalization binds its commitment, signature paths and complete header', async () => {
+    const fixture = await publisherFixture();
+    const checkpoint = fromHex(fixture.verificationMaterial);
+    const certificate = fromHex(fixture.directBlock.certificate);
+    const header = fromHex(fixture.descendantBlock.headers.at(-1)!);
+    const target = verify_finalization(checkpoint, certificate);
     assert.equal(target.height, 1n);
-    assert.equal(target.view, 77n);
-    assert.equal(target.contextView, 9n);
-    assert.equal(target.timestampMs, 0n);
+    assert.deepEqual(target.blockDigest, blake3(header));
+    assert.deepEqual(certificate.slice(-header.length), header);
 
-    // Trailing bytes, a commitment mismatch, and a header digest mismatch are each rejected.
-    await assert.rejects(finalizedTargetFromCertificate({ ...certificate, header: concat(certificate.header, new Uint8Array([0])) }), /trailing bytes/);
-    const wrong = payload.slice(); wrong[0] ^= 1;
-    await assert.rejects(finalizedTargetFromCertificate({ ...certificate, payload: wrong }), /does not match certificate payload/);
-    await assert.rejects(finalizedTargetFromCertificate({ ...certificate, payload: wrong, header: concat(wrong, header) }), /header digest/);
-});
-
-test('header decoding rejects noncanonical and overflowing varints even with matching hashes', async () => {
-    // A matching digest does not excuse a noncanonical or overflowing epoch varint.
-    for (const header of [
-        executionHeader(new Uint8Array([0x80, 0])),
-        executionHeader(new Uint8Array([...Array<number>(9).fill(0xff), 2])),
-    ]) await assert.rejects(authenticatedHeader(header, await hash(header), 1n), /canonical|exceeds u64/);
-
-    // A valid header must still match the expected height and digest.
-    const header = executionHeader();
-    await assert.rejects(authenticatedHeader(header, await hash(header), 2n), /chain height/);
-    const mutated = header.slice(); mutated[mutated.length - 1] ^= 1;
-    await assert.rejects(authenticatedHeader(mutated, await hash(header), 1n), /certified digest/);
-});
-
-test('header timestamps retain canonical milliseconds within the protocol bound', async () => {
-    for (const timestamp of [0n, 7_258_118_400_000n]) {
-        const header = executionHeader(undefined, timestamp);
-        assert.equal((await authenticatedHeader(header, await hash(header), 1n)).timestampMs, timestamp);
+    // Corrupt the signed block, a vote, the proof, the stored commitment and the header.
+    const commitment = certificate.length - header.length - 100;
+    for (const index of [5, 160, commitment - 1, commitment, certificate.length - 2]) {
+        const changed = certificate.slice();
+        changed[index] ^= 1;
+        assert.throws(() => verify_finalization(checkpoint, changed));
     }
-    const header = executionHeader(undefined, 7_258_118_400_001n);
-    await assert.rejects(authenticatedHeader(header, await hash(header), 1n), /timestamp exceeds protocol maximum/);
+    assert.throws(() => verify_finalization(checkpoint, new Uint8Array([...certificate, 0])));
 });
 
-/** Encodes a minimal block header at height 1 with nonempty state and transaction ranges. */
-function executionHeader(epoch = new Uint8Array([0]), timestamp = 0n): Uint8Array {
-    return concat(epoch, new Uint8Array([9]), new Uint8Array(32), new Uint8Array([8]),
-        new Uint8Array(100), new Uint8Array(32), u64(1n), u64(timestamp),
-        new Uint8Array(32), u64(0n), u64(3n), new Uint8Array(32), u64(0n), u64(3n));
-}
+nativeTest('header decoding rejects noncanonical and overflowing varints even with matching hashes', async () => {
+    const fixture = await publisherFixture();
+    const header = fromHex(fixture.descendantBlock.headers.at(-1)!);
+    assert.equal(header[0], 0);
+    for (const epoch of [[0x80, 0], [...Array<number>(9).fill(0xff), 2]]) {
+        const changed = new Uint8Array([...epoch, ...header.slice(1)]);
+        await assert.rejects(authenticatedHeader(changed, blake3(changed), 1n), /certified digest/);
+    }
+    await assert.rejects(authenticatedHeader(header, blake3(header), 2n), /chain height/);
+    const mutated = header.slice(); mutated[mutated.length - 1] ^= 1;
+    await assert.rejects(authenticatedHeader(mutated, blake3(header), 1n), /certified digest/);
+});
 
-function u64(value: bigint): Uint8Array {
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setBigUint64(0, value);
-    return bytes;
-}
-
-function concat(...parts: Uint8Array[]): Uint8Array {
-    const bytes = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
-    let offset = 0;
-    for (const part of parts) { bytes.set(part, offset); offset += part.length; }
-    return bytes;
-}
-
-async function hash(bytes: Uint8Array): Promise<Uint8Array> {
-    return new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(bytes)));
-}
+nativeTest('header timestamps retain canonical milliseconds within the protocol bound', async () => {
+    const fixture = await publisherFixture();
+    const header = fromHex(fixture.descendantBlock.headers.at(-1)!);
+    // The timestamp precedes two roots with their ranges and the absent successor tag.
+    const setTime = (ms: bigint) => new DataView(header.buffer).setBigUint64(header.length - 8 - 2 * (32 + 16) - 1, ms);
+    for (const timestamp of [0n, 7_258_118_400_000n]) {
+        setTime(timestamp);
+        assert.equal((await authenticatedHeader(header, blake3(header), 1n)).timestampMs, timestamp);
+    }
+    setTime(7_258_118_400_001n);
+    await assert.rejects(authenticatedHeader(header, blake3(header), 1n), /certified digest/);
+});

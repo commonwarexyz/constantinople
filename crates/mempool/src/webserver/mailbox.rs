@@ -1,9 +1,9 @@
 //! Mailbox for the mempool webserver actor.
 
-use super::actor::{IngestStatus, StoredBatchStatus, TxStatus};
+use super::actor::{IngestStatus, StoredBatchStatus, Submitted, TxStatus};
 use crate::TransactionSource;
 use commonware_actor::Feedback;
-use commonware_consensus::{Reporter, marshal::Update, types::Round};
+use commonware_consensus::{Reporter, simplex::marshal::Update, types::Round};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_utils::channel::fallible::AsyncFallibleExt;
 use constantinople_primitives::{Header, LazySignedTransaction, SealedBlock, VerifiedTransaction};
@@ -40,7 +40,7 @@ where
         lane: SubmissionLane,
         batch_id: String,
         digests: Vec<H::Digest>,
-        transactions: Vec<VerifiedTransaction<H>>,
+        transactions: Submitted<H>,
         /// Receives the batch outcome. A background batch refused for lack of
         /// room gets no answer and its sender is dropped.
         result: Option<oneshot::Sender<TxStatus>>,
@@ -108,8 +108,8 @@ where
 
     /// Non-blocking batch submission for HTTP handlers.
     ///
-    /// On success, returns a receiver that resolves with the batch outcome
-    /// once its block is fully finalized, partially finalized, or dropped.
+    /// On success, the receiver resolves once every payment has an outcome,
+    /// even if the batch spans multiple blocks.
     /// Returns `None` if the channel is full.
     pub fn try_submit(
         &self,
@@ -125,7 +125,7 @@ where
         lane: SubmissionLane,
         batch_id: String,
         digests: Vec<H::Digest>,
-        transactions: Vec<VerifiedTransaction<H>>,
+        transactions: impl Into<Submitted<H>>,
     ) -> Option<oneshot::Receiver<TxStatus>> {
         let (result_tx, result_rx) = oneshot::channel();
         self.sender
@@ -133,7 +133,7 @@ where
                 lane,
                 batch_id,
                 digests,
-                transactions,
+                transactions: transactions.into(),
                 result: Some(result_tx),
                 ingest_result: None,
             })
@@ -149,7 +149,7 @@ where
         &self,
         batch_id: String,
         digests: Vec<H::Digest>,
-        transactions: Vec<VerifiedTransaction<H>>,
+        transactions: impl Into<Submitted<H>>,
     ) -> Option<oneshot::Receiver<IngestStatus>> {
         let (result_tx, result_rx) = oneshot::channel();
         self.sender
@@ -157,7 +157,7 @@ where
                 lane: SubmissionLane::Foreground,
                 batch_id,
                 digests,
-                transactions,
+                transactions: transactions.into(),
                 result: None,
                 ingest_result: Some(result_tx),
             })

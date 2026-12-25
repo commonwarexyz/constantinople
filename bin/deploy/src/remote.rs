@@ -6,10 +6,10 @@ use crate::{
     ExplorerIndexerConfig, GenerateArgs, INDEXER_UPLOAD_BUDGET_BYTES, INDEXER_UPLOAD_MAX_IN_FLIGHT,
     IndexerConfig, RelayerConfig, RelayerLeaderConfig, RemoteArgs, SPAMMER_BINARY_FILE,
     SPAMMER_CONFIG_FILE, SPAMMER_HOST, STORAGE_CLASS, SecondaryRole, SpammerConfig,
-    VALIDATOR_BINARY_FILE, ValidatorConfig, absolute_path, default_bootstrappers,
-    ensure_output_dir_missing, generate_deployer_tag, generate_remote_cluster_material,
-    indexer_enabled, ports::Ports, secondary_roles, secondary_runtime_threads, total_secondaries,
-    validate_generate_args, write_simplex_verification_material, write_yaml_config,
+    VALIDATOR_BINARY_FILE, ValidatorConfig, absolute_path, ensure_output_dir_missing,
+    generate_cluster_material, generate_deployer_tag, indexer_enabled, ports::Ports,
+    secondary_roles, secondary_runtime_threads, total_secondaries, validate_generate_args,
+    write_simplex_verification_material, write_yaml_config,
 };
 use clap::ValueEnum as _;
 use commonware_codec::Encode;
@@ -44,7 +44,7 @@ pub(super) fn generate(args: &GenerateArgs, remote: &RemoteArgs) -> Result<(), S
     ensure_output_dir_missing(&output_dir);
 
     let dashboard = absolute_path(&remote.dashboard);
-    let material = generate_remote_cluster_material(args.validators, total_secondaries(args));
+    let material = generate_cluster_material(args.validators, total_secondaries(args), args.epochs);
     let validators = build_validators(args, remote, &output_dir, &material);
     let secondaries = build_secondaries(args, remote, &output_dir, &material);
 
@@ -147,7 +147,6 @@ fn build_validators(
     material: &ClusterMaterial,
 ) -> Vec<GeneratedValidator> {
     let mut validators = Vec::with_capacity(args.validators as usize);
-    let bootstrappers = default_bootstrappers(&material.public_keys);
     let primary_validators = material.primary_hex();
     let secondary_validators = material.secondary_hex();
 
@@ -155,15 +154,15 @@ fn build_validators(
         let validator_index = index as usize;
         let public_key = &material.public_keys[validator_index];
         let public_key_hex = hex(&public_key.encode());
-        let share = material
-            .shares
+        let seed = material
+            .vote_seeds
             .get(public_key)
-            .expect("missing share for validator");
+            .expect("missing voting seed for validator");
 
         let config = ValidatorConfig {
             private_key: hex(&material.signers[validator_index].encode()),
-            dkg_output: hex(&material.dkg_output.encode()),
-            dkg_share: hex(&share.encode()),
+            vote_schedule: material.vote_schedule.clone(),
+            vote_seed: seed.expose(|seed| hex(seed)),
             startup: args.startup,
             listen_port: remote.listen_port,
             genesis_leader: material.genesis_leader.clone(),
@@ -184,9 +183,7 @@ fn build_validators(
             max_pool_bytes: args.max_pool_bytes,
             state_page_cache_bytes: args.state_page_cache_bytes,
             history_page_cache_bytes: args.history_page_cache_bytes,
-            public_key_cache_size: args.public_key_cache_size,
             traces: remote.traces,
-            bootstrappers: bootstrappers.clone(),
             indexer: None,
             relayer: None,
         };
@@ -212,7 +209,6 @@ fn build_secondaries(
 ) -> Vec<GeneratedValidator> {
     let roles = secondary_roles(args);
     let mut secondaries = Vec::with_capacity(roles.len());
-    let bootstrappers = default_bootstrappers(&material.public_keys);
     let primary_validators = material.primary_hex();
     let secondary_validators = material.secondary_hex();
     for (secondary_index, role) in roles.into_iter().enumerate() {
@@ -223,8 +219,8 @@ fn build_secondaries(
         let (worker_threads, rayon_threads) = secondary_runtime_threads(args, role);
         let config = ValidatorConfig {
             private_key: hex(&material.secondary_signers[secondary_index].encode()),
-            dkg_output: hex(&material.dkg_output.encode()),
-            dkg_share: String::new(),
+            vote_schedule: material.vote_schedule.clone(),
+            vote_seed: String::new(),
             startup: args.startup,
             listen_port: remote.listen_port,
             genesis_leader: material.genesis_leader.clone(),
@@ -245,9 +241,7 @@ fn build_secondaries(
             max_pool_bytes: args.max_pool_bytes,
             state_page_cache_bytes: args.state_page_cache_bytes,
             history_page_cache_bytes: args.history_page_cache_bytes,
-            public_key_cache_size: args.public_key_cache_size,
             traces: remote.traces,
-            bootstrappers: bootstrappers.clone(),
             indexer: matches!(role, SecondaryRole::Indexer)
                 .then(|| remote_indexer_config(args, remote)),
             relayer: matches!(role, SecondaryRole::Relayer)
@@ -327,6 +321,7 @@ fn remote_spammer_config(
 ) -> SpammerConfig {
     SpammerConfig {
         accounts: args.spammer_accounts,
+        batch_size: args.spammer_batch_size,
         value: args.spammer_value,
         seed_offset: args.spammer_seed_offset,
         rayon_threads: args.spammer_rayon_threads,
@@ -366,6 +361,7 @@ fn explorer_indexer_config(
         metrics_port: Some(METRICS_PORT),
         port: remote.explorer_indexer_port,
         store_url: store_url(remote),
+        batch_page_reads: local_chain_indexer(args, remote),
         api_key: remote.adapter_store_api_key.clone(),
         relayer_url: Some(admission_url(args, remote, material)),
     })
@@ -394,6 +390,7 @@ fn build_deployer_config(
             storage_class: STORAGE_CLASS.to_string(),
             storage_iops: remote.storage_iops,
             storage_throughput: remote.storage_throughput,
+            bandwidth_weighting: aws::BandwidthWeighting::default(),
             binary: validator_binary.to_string(),
             config: validator.config_name.clone(),
             profiling: remote.profiling,
@@ -423,6 +420,7 @@ fn build_deployer_config(
             storage_class: STORAGE_CLASS.to_string(),
             storage_iops: remote.storage_iops,
             storage_throughput: remote.storage_throughput,
+            bandwidth_weighting: aws::BandwidthWeighting::default(),
             binary: validator_binary.to_string(),
             config: secondary.config_name.clone(),
             profiling: remote.profiling,
@@ -439,6 +437,7 @@ fn build_deployer_config(
             storage_class: CHAIN_INDEXER_STORAGE_CLASS.to_string(),
             storage_iops: Some(remote.chain_indexer_storage_iops),
             storage_throughput: None,
+            bandwidth_weighting: aws::BandwidthWeighting::default(),
             binary: CHAIN_INDEXER_BINARY_FILE.to_string(),
             config: CHAIN_INDEXER_CONFIG_FILE.to_string(),
             profiling: false,
@@ -455,6 +454,7 @@ fn build_deployer_config(
             storage_class: STORAGE_CLASS.to_string(),
             storage_iops: None,
             storage_throughput: None,
+            bandwidth_weighting: aws::BandwidthWeighting::default(),
             binary: EXPLORER_INDEXER_BINARY_FILE.to_string(),
             config: EXPLORER_INDEXER_CONFIG_FILE.to_string(),
             profiling: false,
@@ -474,6 +474,7 @@ fn build_deployer_config(
             storage_class: STORAGE_CLASS.to_string(),
             storage_iops: None,
             storage_throughput: None,
+            bandwidth_weighting: aws::BandwidthWeighting::default(),
             binary: SPAMMER_BINARY_FILE.to_string(),
             config: SPAMMER_CONFIG_FILE.to_string(),
             profiling: false,
@@ -488,6 +489,7 @@ fn build_deployer_config(
             storage_class: STORAGE_CLASS.to_string(),
             storage_iops: None,
             storage_throughput: None,
+            bandwidth_weighting: aws::BandwidthWeighting::default(),
             dashboard: dashboard.to_string(),
         },
         instances,
@@ -588,16 +590,19 @@ mod tests {
         EXPLORER_INDEXER_BINARY_FILE, GenerateArgs, GenerateTarget, LocalArgs, RemoteArgs,
         SPAMMER_HOST, STORAGE_CLASS, StartupModeConfig, VALIDATOR_BINARY_FILE, ValidatorConfig,
         default_history_page_cache_bytes, default_max_pool_bytes, default_max_propose_bytes,
-        default_public_key_cache_size, default_publisher_rayon_threads,
-        default_state_page_cache_bytes, generate_local_cluster_material, total_secondaries,
-        validate_generate_args,
+        default_publisher_rayon_threads, default_state_page_cache_bytes,
+        generate_local_cluster_material, total_secondaries, validate_generate_args,
     };
     use commonware_codec::Encode;
     use commonware_formatting::hex;
-    use std::path::{Path, PathBuf};
+    use std::{
+        num::NonZeroU32,
+        path::{Path, PathBuf},
+    };
 
     fn generate_args() -> GenerateArgs {
         GenerateArgs {
+            epochs: 1,
             validators: 3,
             indexer: false,
             relayer: false,
@@ -608,7 +613,6 @@ mod tests {
             indexer_worker_threads: None,
             indexer_rayon_threads: None,
             indexer_publisher_rayon_threads: default_publisher_rayon_threads(),
-            public_key_cache_size: default_public_key_cache_size(),
             max_propose_bytes: default_max_propose_bytes(),
             max_pool_bytes: default_max_pool_bytes(),
             state_page_cache_bytes: default_state_page_cache_bytes(),
@@ -620,6 +624,7 @@ mod tests {
             propose_skip_final_refill: false,
             spammer: false,
             spammer_accounts: 10,
+            spammer_batch_size: None,
             spammer_value: 1,
             spammer_seed_offset: None,
             spammer_rayon_threads: crate::DEFAULT_SPAMMER_RAYON_THREADS,
@@ -760,8 +765,8 @@ mod tests {
             config_file: PathBuf::from(format!("/tmp/validator-{index}.yaml")),
             config: ValidatorConfig {
                 private_key: "private".to_string(),
-                dkg_output: "output".to_string(),
-                dkg_share: "share".to_string(),
+                vote_schedule: "output".to_string(),
+                vote_seed: "share".to_string(),
                 startup: StartupModeConfig::MarshalSync,
                 listen_port: 9000,
                 genesis_leader: "leader".to_string(),
@@ -782,9 +787,7 @@ mod tests {
                 max_pool_bytes: default_max_pool_bytes(),
                 state_page_cache_bytes: default_state_page_cache_bytes(),
                 history_page_cache_bytes: default_history_page_cache_bytes(),
-                public_key_cache_size: default_public_key_cache_size(),
                 traces: 0.0,
-                bootstrappers: Vec::new(),
                 indexer: None,
                 relayer: None,
             },
@@ -890,6 +893,7 @@ mod tests {
         args.spammer = true;
         args.relayer = true;
         let remote = remote_args();
+        args.spammer_batch_size = NonZeroU32::new(20);
         let relayed_material =
             generate_local_cluster_material(args.validators, total_secondaries(&args));
         let relayed = remote_spammer_config(&args, &remote, &relayed_material);
@@ -898,6 +902,7 @@ mod tests {
         assert_eq!(relayed.relayer_url, format!("http://{relayer_key}:8080"));
         assert_eq!(relayed.relayer_submitters, args.validators as usize);
         assert!(relayed.seed_offset.is_none());
+        assert_eq!(relayed.batch_size, NonZeroU32::new(20));
         let yaml = serde_yaml::to_string(&relayed).expect("spammer config should serialize");
         assert!(!yaml.contains("seed_offset"));
         assert_eq!(relayed.rayon_threads, crate::DEFAULT_SPAMMER_RAYON_THREADS);
@@ -1236,6 +1241,7 @@ mod tests {
                 if let Some(config) = config {
                     assert_eq!(config.store_url, super::store_url(&remote));
                     assert_eq!(config.api_key, remote.adapter_store_api_key);
+                    assert_eq!(config.batch_page_reads, !external_store);
                     assert_eq!(config.metrics_port, Some(super::METRICS_PORT));
                     let admission_host = if relayer {
                         hex(&material.secondary_public_keys[1].encode())

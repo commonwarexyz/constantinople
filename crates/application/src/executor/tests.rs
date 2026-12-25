@@ -1,14 +1,15 @@
 //! Settlement rules exercised through `commonware_glue::transfers`, plus randomized comparisons
 //! against a direct model of the rules.
 
-use super::{PreparedTransfer, account_slots, starting_accounts};
+use super::{PreparedTransfer, Selection as Proposal, account_slots, starting_accounts};
 use commonware_codec::FixedSize as _;
 use commonware_glue::transfers::{Plan, Selection};
-use commonware_parallel::{Rayon, Sequential, Strategy};
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use commonware_storage::qmdb::any::batch::Slot;
 use commonware_utils::TestRng;
 use constantinople_primitives::{
-    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, NONCE_BITMAP_CAPACITY, Nonce,
+    Account, AccountKey, DEFAULT_ACCOUNT_BALANCE, SLOT_COUNT, SigningState, SlotHead,
+    fixtures::key_use,
 };
 use rand::RngExt as _;
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -23,25 +24,34 @@ fn key(index: u8) -> AccountKey {
     AccountKey::from([index; AccountKey::SIZE])
 }
 
-const fn account(balance: u64, base: u64, tx_count: u64) -> Account {
+fn account(balance: u64, used: u64, tx_count: u64) -> Account {
+    let mut signing = SigningState::INITIAL;
+    for (i, head) in signing.slots.iter_mut().enumerate() {
+        let step = used.saturating_sub(i as u64).div_ceil(SLOT_COUNT as u64);
+        let key = key_use(step * SLOT_COUNT as u64 + i as u64);
+        *head = SlotHead {
+            step: step.try_into().unwrap(),
+            public_key: key.current,
+        };
+    }
     Account {
+        signing,
         balance,
-        nonce: Nonce::new(base, 0),
         tx_count,
     }
 }
 
-const fn transfer(
+fn transfer(
     sender: AccountKey,
     recipient: AccountKey,
     value: u64,
-    nonce: u64,
+    position: u64,
 ) -> PreparedTransfer {
     PreparedTransfer {
+        key: key_use(position),
         sender,
         recipient,
         value,
-        nonce,
     }
 }
 
@@ -68,8 +78,7 @@ fn verify(
     Some(sorted(plan.keys(), account_slots(slots)))
 }
 
-/// Selects from `rounds` in order, as a proposer does, returning each round's accepted flags and
-/// the slot of every touched key.
+/// Selects with the generic transfer implementation as a reference for the proposer.
 fn select(state: &State, rounds: &[Vec<PreparedTransfer>], seed: u64) -> (Vec<Vec<bool>>, Settled) {
     let mut selection = Selection::with_seed(seed);
     let mut accepted = Vec::with_capacity(rounds.len());
@@ -88,7 +97,60 @@ fn select(state: &State, rounds: &[Vec<PreparedTransfer>], seed: u64) -> (Vec<Ve
     // Settle every touched key and sort by key to compare with other routes.
     let keys = selection.keys().to_vec();
     let slots = account_slots(selection.settle(&Sequential));
-    (accepted, sorted(&keys, slots))
+    let expected = (accepted, sorted(&keys, slots));
+    assert_eq!(proposal(state, rounds), expected);
+    expected
+}
+
+/// Track the next history index per account independently of the selection.
+fn proposal(state: &State, rounds: &[Vec<PreparedTransfer>]) -> (Vec<Vec<bool>>, Settled) {
+    let mut selection = Proposal::default();
+    let mut accepted = Vec::new();
+    let mut counts = BTreeMap::new();
+    for round in rounds {
+        // Read a key only on the first round that uses it.
+        let first = selection.keys().len();
+        let positions = round
+            .iter()
+            .map(|t| selection.touch(t.sender, t.recipient))
+            .collect::<Vec<_>>();
+        let reads = selection.keys()[first..]
+            .iter()
+            .map(|k| state.get(k).copied())
+            .collect();
+        selection.register(reads);
+
+        // Each distinct participant advances once, including a self-transfer.
+        let mut flags = Vec::new();
+        for (t, (from, to)) in round.iter().zip(positions) {
+            let decision = selection.apply((from, to), t.value, &t.key);
+            if let Some((sender, recipient)) = decision {
+                let mut next = |key| {
+                    let count = counts
+                        .entry(key)
+                        .or_insert_with(|| state.get(&key).map_or(0, |a| a.tx_count));
+                    let index = *count;
+                    *count += 1;
+                    index
+                };
+                assert_eq!(sender, next(t.sender));
+                assert_eq!(
+                    recipient,
+                    if from == to {
+                        sender
+                    } else {
+                        next(t.recipient)
+                    }
+                );
+            }
+            flags.push(decision.is_some());
+        }
+        accepted.push(flags);
+    }
+
+    // Compare the settled slots by key across different read orders.
+    let keys = selection.keys().to_vec();
+    (accepted, sorted(&keys, selection.slots()))
 }
 
 /// The transfers of `rounds` that `accepted` marks, in block order.
@@ -97,7 +159,8 @@ fn survivors(rounds: &[Vec<PreparedTransfer>], accepted: &[Vec<bool>]) -> Vec<Pr
         .iter()
         .flatten()
         .zip(accepted.iter().flatten())
-        .filter_map(|(transfer, accepted)| accepted.then_some(*transfer))
+        .filter(|(_, accepted)| **accepted)
+        .map(|(transfer, _)| transfer.clone())
         .collect()
 }
 
@@ -125,7 +188,7 @@ fn expected_slot(read: Option<Account>, settled: Account) -> Slot<Account> {
 #[derive(Clone, Copy)]
 struct Entry {
     start: Account,
-    nonce: Nonce,
+    signing: SigningState,
     tx_count: u64,
     debits: u64,
     credits: u64,
@@ -134,12 +197,12 @@ struct Entry {
 impl Entry {
     fn settled(&self) -> Option<Account> {
         Some(Account {
+            signing: self.signing,
             balance: self
                 .start
                 .balance
                 .checked_sub(self.debits)?
                 .checked_add(self.credits)?,
-            nonce: self.nonce,
             tx_count: self.tx_count,
         })
     }
@@ -164,7 +227,7 @@ impl<'a> Model<'a> {
             let start = self.state.get(key).copied().unwrap_or_default();
             Entry {
                 start,
-                nonce: start.nonce,
+                signing: start.signing,
                 tx_count: start.tx_count,
                 debits: 0,
                 credits: 0,
@@ -172,14 +235,18 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Applies `transfer`'s nonce and sums, returning the entries it leaves, or `None` if its
-    /// nonce is refused or a sum overflows.
+    /// The model advances only the selected slot and rejects stale or skipped steps.
     fn step(&self, transfer: &PreparedTransfer) -> Option<Vec<(AccountKey, Entry)>> {
-        // The sender consumes the nonce and takes the debit.
         let mut sender = self.entry(&transfer.sender);
-        if !sender.nonce.consume(transfer.nonce) {
+        let key = &transfer.key;
+        let head = &mut sender.signing.slots[key.position as usize % SLOT_COUNT];
+        if key.position / SLOT_COUNT as u64 != u64::from(head.step)
+            || head.public_key != key.current
+        {
             return None;
         }
+        head.step = head.step.checked_add(1)?;
+        head.public_key = key.successor()?;
         sender.tx_count = sender.tx_count.checked_add(1)?;
         sender.debits = sender.debits.checked_add(transfer.value)?;
 
@@ -254,11 +321,81 @@ impl<'a> Model<'a> {
 }
 
 #[test]
-fn executes_run_ahead_nonces() {
+fn slots_advance_independently_and_reset_retires_pending_payments() {
+    use constantinople_primitives::{TRANSACTION_NAMESPACE, Wallet};
+    use std::num::NonZeroU64;
+
+    // Proposers must refuse an early child and a repeated payment across refills.
+    let wallet = Wallet::new([3; 32]);
+    let sender = wallet.public_key();
+    let payment = |wallet: &Wallet, position| {
+        let tx = wallet
+            .sign_reserved(position, key(2), NonZeroU64::MIN)
+            .unwrap();
+        assert!(tx.verify_signature(TRANSACTION_NAMESPACE));
+        super::prepare_transfer(&tx)
+    };
+    let first = payment(&wallet, 0);
+    let independent = payment(&wallet, 1);
+    let next = payment(&wallet, 8);
+    let empty = State::new();
+    let rounds = [
+        vec![next.clone(), independent.clone(), first.clone()],
+        vec![first.clone(), next.clone()],
+    ];
+    let (accepted, settled) = select(&empty, &rounds, 42);
+    assert_eq!(accepted, [vec![false, true, true], vec![false, true]]);
+    assert_eq!(
+        Some(settled),
+        verify(&empty, &survivors(&rounds, &accepted), 42, &Sequential)
+    );
+    assert!(verify(&empty, &[first.clone(), first.clone()], 42, &Sequential).is_none());
+
+    // Both an advanced slot and a late opening must match the installed label and key.
+    for transfer in [&next, &independent] {
+        let mut relabeled = transfer.clone();
+        relabeled.key.label[0] ^= 1;
+        assert!(verify(&empty, &[first.clone(), relabeled], 42, &Sequential).is_none());
+        let mut wrong = transfer.clone();
+        wrong.key.current[0] ^= 1;
+        assert!(verify(&empty, &[first.clone(), wrong], 42, &Sequential).is_none());
+    }
+
+    // A payment before recovery still counts. The reset moves no funds and retires every slot.
+    let reset = super::prepare_transfer(&wallet.reset().unwrap());
+    assert_eq!(reset.sender, reset.recipient);
+    let settled = verify(&empty, &[first.clone(), reset.clone()], 42, &Sequential).unwrap();
+    let state = settled
+        .into_iter()
+        .filter_map(|(key, slot)| match slot {
+            Slot::Put(account) => Some((key, account)),
+            _ => None,
+        })
+        .collect::<State>();
+    let account = state[&sender];
+    assert_eq!((account.balance, account.tx_count), (99, 2));
+    assert_eq!(account.signing.generation, 1);
+    for rejected in [&independent, &first, &next, &reset] {
+        assert!(verify(&state, std::slice::from_ref(rejected), 42, &Sequential).is_none());
+    }
+
+    // The same address accepts the recovered wallet's first payment, even within the same block.
+    let restored = Wallet::restore([3; 32], 1);
+    let after = payment(&restored, 0);
+    let mut wrong = after.clone();
+    wrong.key.current[0] ^= 1;
+    assert!(verify(&state, &[wrong], 42, &Sequential).is_none());
+    assert!(verify(&state, std::slice::from_ref(&after), 42, &Sequential).is_some());
+    assert!(verify(&empty, std::slice::from_ref(&after), 42, &Sequential).is_none());
+    assert!(verify(&empty, &[first, reset, after], 42, &Sequential).is_some());
+}
+
+#[test]
+fn executes_out_of_order_slots() {
     let [sender, recipient] = [key(1), key(2)];
     let state = State::from([(sender, account(10, 0, 0))]);
 
-    // Nonces inside the run-ahead window apply in any order.
+    // Independent slots apply in any order.
     let body = [
         transfer(sender, recipient, 3, 2),
         transfer(sender, recipient, 4, 0),
@@ -266,7 +403,7 @@ fn executes_run_ahead_nonces() {
     ];
     let settled = verify(&state, &body, 0, &Sequential).expect("valid body must settle");
 
-    // The sender pays all three values and consumes nonces 0 through 2.
+    // The sender pays all three values and consumes positions 0 through 2.
     assert_eq!(
         settled,
         [
@@ -277,6 +414,37 @@ fn executes_run_ahead_nonces() {
             ),
         ]
     );
+}
+
+#[test]
+fn one_opening_can_wait_while_seven_slots_advance() {
+    let [sender, recipient] = [key(1), key(2)];
+    let stride = SLOT_COUNT as u64;
+    let rounds = 1024;
+    let count = (stride - 1) * rounds + 1;
+    let state = State::from([(sender, account(count, 0, 0))]);
+
+    // Hold slot zero while each sibling spends its own chain of keys.
+    let body: Vec<_> = (0..rounds)
+        .flat_map(|step| (1..stride).map(move |slot| step * stride + slot))
+        .chain([0])
+        .map(|position| transfer(sender, recipient, 1, position))
+        .collect();
+    let settled = verify(&state, &body, 0, &Sequential).unwrap();
+
+    // The late opening cannot restore any of its siblings' initial keys.
+    let Slot::Put(after) = settled[0].1 else {
+        panic!("missing sender update")
+    };
+    assert_eq!((after.balance, after.tx_count), (0, count));
+    for (slot, head) in after.signing.slots.iter().enumerate() {
+        let step = if slot == 0 { 1 } else { rounds };
+        assert_eq!(u64::from(head.step), step);
+        assert_eq!(
+            head.public_key,
+            key_use(step * stride + slot as u64).current
+        );
+    }
 }
 
 #[test]
@@ -329,26 +497,23 @@ fn self_transfer_consumes_the_last_count_once() {
 }
 
 #[test]
-fn rejects_refused_nonces() {
+fn rejects_replayed_and_skipped_positions() {
     let [sender, recipient] = [key(1), key(2)];
     let state = State::from([(sender, account(10, 1, 0))]);
 
-    // The sender has consumed nonce 0, and each body presents a nonce its account refuses.
-    let far = NONCE_BITMAP_CAPACITY + 5;
+    // The sender has consumed position 0, and each body presents a position its account refuses.
+    let far = 2 * SLOT_COUNT as u64;
     for body in [
-        // Stale: consumed before the block.
+        // Already consumed before the block.
         vec![transfer(sender, recipient, 1, 0)],
-        // Repeated in the run-ahead window.
+        // Same position twice.
         vec![
             transfer(sender, recipient, 1, 3),
             transfer(sender, recipient, 1, 3),
         ],
-        // Repeated beyond the window.
-        vec![
-            transfer(sender, recipient, 1, far),
-            transfer(sender, recipient, 1, far),
-        ],
-        // A self-transfer consumes its nonce too.
+        // Slot zero skipped its second payment.
+        vec![transfer(sender, recipient, 1, far)],
+        // A self-transfer consumes its position too.
         vec![
             transfer(sender, sender, 1, 1),
             transfer(sender, recipient, 1, 1),
@@ -388,7 +553,7 @@ fn self_transfers_debit_and_credit_their_sender() {
     let [sender, recipient] = [key(1), key(2)];
     let state = State::from([(sender, account(9, 3, 0))]);
 
-    // Spending the whole balance on a self-transfer leaves it unchanged and consumes the nonce.
+    // Spending the whole balance on a self-transfer leaves it unchanged and consumes the position.
     let body = [transfer(sender, sender, 9, 3)];
     assert_eq!(
         verify(&state, &body, 0, &Sequential).expect("self-transfer must settle"),
@@ -505,7 +670,7 @@ fn selection_drops_what_cannot_settle() {
     ]);
     let rounds = vec![
         vec![
-            // Stale nonce.
+            // Stale position.
             transfer(alice, carol, 10, 0),
             // Spends most of Alice's balance.
             transfer(alice, bob, 40, 1),
@@ -513,7 +678,7 @@ fn selection_drops_what_cannot_settle() {
             transfer(bob, carol, 40, 0),
             // Affordable from Bob's start.
             transfer(bob, carol, 30, 0),
-            // Repeats Bob's nonce.
+            // Repeats Bob's position.
             transfer(bob, carol, 1, 0),
         ],
         vec![
@@ -554,8 +719,8 @@ fn selection_drops_what_cannot_settle() {
     );
 }
 
-/// Draws a block-start state over `keys`. A `reachable` state holds only accounts settlement can
-/// write: one that has consumed no nonce holds at least the default balance.
+/// In a reachable generation-zero state, an account with no payments still
+/// holds at least its starting balance.
 fn random_state(rng: &mut TestRng, keys: &[AccountKey], reachable: bool) -> State {
     const BALANCES: [u64; 11] = [
         0,
@@ -570,7 +735,7 @@ fn random_state(rng: &mut TestRng, keys: &[AccountKey], reachable: bool) -> Stat
         u64::MAX - 5,
         u64::MAX,
     ];
-    const BASES: [u64; 6] = [0, 0, 1, 2, 1_000, u64::MAX - 1];
+    const BASES: [u64; 6] = [0, 0, 1, 2, 1_000, u32::MAX as u64 * SLOT_COUNT as u64 - 1];
     let mut state = State::new();
     for key in keys {
         // Leave about a quarter of the keys absent.
@@ -578,24 +743,18 @@ fn random_state(rng: &mut TestRng, keys: &[AccountKey], reachable: bool) -> Stat
             continue;
         }
 
-        // Draw a balance and a nonce, with about half the nonces showing run-ahead consumption.
-        let bitmap = if rng.random_bool(0.5) {
-            0
-        } else {
-            rng.random::<u64>() & rng.random::<u64>()
-        };
-        let mut account = Account {
-            balance: BALANCES[rng.random_range(0..BALANCES.len())],
-            nonce: Nonce::new(BASES[rng.random_range(0..BASES.len())], bitmap),
-            tx_count: if reachable {
-                rng.random_range(1..=100)
+        // Include states near exhaustion while keeping reachable counts consistent.
+        let used = BASES[rng.random_range(0..BASES.len())];
+        let mut account = account(
+            BALANCES[rng.random_range(0..BALANCES.len())],
+            used,
+            if reachable {
+                used + rng.random_range(1..=100)
             } else {
                 [0, 1, u64::MAX - 1, u64::MAX][rng.random_range(0..4)]
             },
-        };
-
-        // A reachable account that has consumed no nonce holds at least the default balance.
-        if reachable && account.nonce == Nonce::default() {
+        );
+        if reachable && used == 0 {
             account.balance = account.balance.max(DEFAULT_ACCOUNT_BALANCE);
         }
         state.insert(*key, account);
@@ -603,10 +762,8 @@ fn random_state(rng: &mut TestRng, keys: &[AccountKey], reachable: bool) -> Stat
     state
 }
 
-/// Draws a body from `senders` to `recipients`. Each transfer is adversarial with probability
-/// `noise`: its nonce is stale, run ahead, past the window, a repeat, or unusable, and its value
-/// may exhaust or overflow balances. The rest draw small values and each sender's next sequential
-/// nonce. A fifth of the transfers are self-transfers.
+/// Generate round-robin payments mixed with stale, skipped and repeated positions.
+/// A fifth of the transfers are self-transfers.
 fn random_body(
     rng: &mut TestRng,
     state: &State,
@@ -628,7 +785,7 @@ fn random_body(
         u64::MAX,
     ];
 
-    // Track each sender's next sequential nonce and every nonce drawn, for repeats.
+    // Track each sender's next sequential position and every position drawn, for repeats.
     let mut next: BTreeMap<AccountKey, u64> = BTreeMap::new();
     let mut used: Vec<(AccountKey, u64)> = Vec::new();
     (0..len)
@@ -640,32 +797,40 @@ fn random_body(
                 recipients[rng.random_range(0..recipients.len())]
             };
 
-            // Adversarial transfers draw extreme values and one of six nonce kinds, and the rest
-            // take small values and the sender's next sequential nonce.
-            let base = state.get(&sender).copied().unwrap_or_default().nonce.base;
+            // Adversarial transfers draw extreme values and one of six position kinds, and the rest
+            // take small values and the sender's next sequential position.
+            let base = state.get(&sender).map_or(0, |account| {
+                account
+                    .signing
+                    .slots
+                    .iter()
+                    .map(|head| u64::from(head.step))
+                    .sum::<u64>()
+            });
             let sequential = next.entry(sender).or_insert(base);
-            let (value, nonce) = if rng.random_bool(noise) {
+            let (value, position) = if rng.random_bool(noise) {
                 let value = VALUES[rng.random_range(0..VALUES.len())];
-                let nonce = match rng.random_range(0..6) {
+                let position = match rng.random_range(0..6) {
                     0 => base.saturating_sub(1),
-                    1 => base.saturating_add(rng.random_range(1..=NONCE_BITMAP_CAPACITY)),
-                    2 => base.saturating_add(NONCE_BITMAP_CAPACITY + rng.random_range(1..=3)),
+                    1 => base.saturating_add(rng.random_range(1..=SLOT_COUNT as u64)),
+                    2 => base.saturating_add(SLOT_COUNT as u64 + rng.random_range(1..=3)),
                     3 => used
                         .iter()
                         .rev()
                         .find(|(key, _)| *key == sender)
-                        .map_or(base, |(_, nonce)| *nonce),
+                        .map_or(base, |(_, position)| *position),
                     4 => u64::MAX,
                     _ => *sequential,
                 };
-                (value, nonce)
+                (value, position)
             } else {
-                let nonce = *sequential;
+                let position = *sequential;
                 *sequential = sequential.saturating_add(1);
-                (rng.random_range(1..=10), nonce)
+                (rng.random_range(1..=10), position)
             };
-            used.push((sender, nonce));
-            transfer(sender, recipient, value, nonce)
+            used.push((sender, position));
+
+            transfer(sender, recipient, value, position)
         })
         .collect()
 }
@@ -783,7 +948,7 @@ fn many_keys(count: u32) -> Vec<AccountKey> {
         .collect()
 }
 
-/// A funded state over `keys` whose accounts have consumed varied nonces.
+/// A funded state over `keys` whose accounts have consumed varied positions.
 fn funded_state(rng: &mut TestRng, keys: &[AccountKey]) -> State {
     keys.iter()
         .map(|key| (*key, account(1_000_000, rng.random_range(0..3), 0)))
@@ -792,7 +957,8 @@ fn funded_state(rng: &mut TestRng, keys: &[AccountKey]) -> State {
 
 #[test]
 fn parallel_settlement_matches_model() {
-    let strategy = Rayon::new(NonZeroUsize::new(4).unwrap()).expect("rayon pool");
+    let strategy =
+        Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(4).unwrap())).expect("rayon pool");
     let keys = many_keys(40_000);
     let mut rng = TestRng::new(9);
     for (case, noise) in [0.0, 0.0, 0.0001, 0.001].into_iter().enumerate() {

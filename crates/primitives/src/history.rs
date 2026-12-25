@@ -47,17 +47,17 @@ impl<D: Digest> Read for TransactionHistoryEntry<D> {
 mod tests {
     use super::*;
     use commonware_codec::{DecodeExt, Encode};
-    use commonware_cryptography::sha256;
+    use commonware_cryptography::blake3;
 
     #[test]
     fn fixed_encoding_binds_both_indices() {
         let entry = TransactionHistoryEntry {
-            digest: sha256::Digest::from([7; 32]),
+            digest: blake3::Digest::from([7; 32]),
             sender_index: 0x0102030405060708,
             recipient_index: u64::MAX,
         };
         let bytes = entry.encode();
-        assert_eq!(TransactionHistoryEntry::<sha256::Digest>::SIZE, 48);
+        assert_eq!(TransactionHistoryEntry::<blake3::Digest>::SIZE, 48);
         assert_eq!(&bytes[..32], &[7; 32]);
         assert_eq!(&bytes[32..40], &entry.sender_index.to_be_bytes());
         assert_eq!(&bytes[40..48], &entry.recipient_index.to_be_bytes());
@@ -67,7 +67,7 @@ mod tests {
         );
         for length in 0..bytes.len() {
             assert!(
-                TransactionHistoryEntry::<sha256::Digest>::decode(bytes.slice(..length)).is_err()
+                TransactionHistoryEntry::<blake3::Digest>::decode(bytes.slice(..length)).is_err()
             );
         }
     }

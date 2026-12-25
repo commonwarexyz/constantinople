@@ -1,14 +1,30 @@
-const PUBLIC_KEY_BYTES = 34;
+import { verify_transaction } from './gen/account_wasm/constantinople_account_proof.js';
+import { EXHAUSTED_STEP, SLOT_COUNT } from './qmdb.ts';
+import { initAccountProofWasm } from './wasm.ts';
+
 const ACCOUNT_KEY_BYTES = 32;
-const ED25519_SCHEME = 0;
-const U64_BYTES = 8;
 const MAX_U64 = (1n << 64n) - 1n;
 
 export interface TransactionDraft {
     readonly senderPublicKey: Uint8Array;
     readonly toAccountKey: Uint8Array;
     readonly value: bigint;
-    readonly nonce: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
+}
+
+interface VerifiedTransaction {
+    readonly senderPublicKey: Uint8Array;
+    readonly recipient: Uint8Array;
+    readonly value: bigint;
+    readonly generation: bigint;
+    readonly position: bigint;
+    readonly digest: Uint8Array;
+}
+
+/** The native decoder returns fields only after authenticating the exact message. */
+export function verifyTransaction(bytes: Uint8Array): VerifiedTransaction {
+    return verify_transaction(bytes);
 }
 
 export interface EncodedTransaction {
@@ -38,20 +54,27 @@ export function parseU64(value: string, field: string): bigint {
 
 export async function encodeSignedTransaction(
     draft: TransactionDraft,
-    sign: (message: Uint8Array) => Promise<Uint8Array>,
+    sign: (recipient: Uint8Array, amount: bigint) => Promise<Uint8Array>,
 ): Promise<EncodedTransaction> {
-    if (draft.value === 0n) {
-        throw new Error('value must be greater than zero');
+    // Check every field before signing. WASM integers wrap at 64 bits.
+    assertByteLength(draft.senderPublicKey, ACCOUNT_KEY_BYTES, 'sender account key');
+    assertByteLength(draft.toAccountKey, ACCOUNT_KEY_BYTES, 'recipient account key');
+    if (draft.value <= 0n || draft.value > MAX_U64) throw new Error('invalid payment amount');
+    if (draft.generation < 0n || draft.generation > MAX_U64) throw new Error('invalid wallet generation');
+    if (draft.position < 0n || draft.position >= EXHAUSTED_STEP * BigInt(SLOT_COUNT)) {
+        throw new Error('invalid payment position');
     }
 
-    const body = await encodeTransactionBody(draft);
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(body)));
-    const signature = await sign(digest);
-
-    return {
-        digestHex: toHex(digest),
-        bytes: bytesConcat(body, signature),
-    };
+    // A signer must return the payment authorized by this reservation.
+    await initAccountProofWasm();
+    const bytes = await sign(draft.toAccountKey, draft.value);
+    const tx = verifyTransaction(bytes);
+    if (!bytesEqual(tx.senderPublicKey, draft.senderPublicKey)
+        || !bytesEqual(tx.recipient, draft.toAccountKey) || tx.value !== draft.value
+        || tx.generation !== draft.generation || tx.position !== draft.position) {
+        throw new Error('signed payment does not match draft');
+    }
+    return { digestHex: toHex(tx.digest), bytes };
 }
 
 export function encodeTransactionBatch(transactions: Uint8Array[]): Uint8Array {
@@ -84,36 +107,6 @@ export function fromHex(value: string): Uint8Array {
     return bytes;
 }
 
-async function encodeTransactionBody(draft: TransactionDraft): Promise<Uint8Array> {
-    assertByteLength(draft.senderPublicKey, PUBLIC_KEY_BYTES, 'sender public key');
-    assertByteLength(draft.toAccountKey, ACCOUNT_KEY_BYTES, 'recipient account key');
-
-    return bytesConcat(
-        draft.senderPublicKey,
-        draft.toAccountKey,
-        encodeU64(draft.value),
-        encodeU64(draft.nonce),
-    );
-}
-
-export async function accountKeyFromPublicKey(publicKey: Uint8Array): Promise<Uint8Array> {
-    assertByteLength(publicKey, PUBLIC_KEY_BYTES, 'public key');
-    if (publicKey[0] === ED25519_SCHEME) {
-        return publicKey.slice(1, 1 + ACCOUNT_KEY_BYTES);
-    }
-    return new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(publicKey)));
-}
-
-function encodeU64(value: bigint): Uint8Array {
-    if (value < 0n || value > MAX_U64) {
-        throw new Error('u64 value out of range');
-    }
-
-    const bytes = new Uint8Array(U64_BYTES);
-    new DataView(bytes.buffer).setBigUint64(0, value, false);
-    return bytes;
-}
-
 function encodeUsize(value: number): Uint8Array {
     if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
         throw new Error('usize value out of range');
@@ -129,7 +122,7 @@ function encodeUsize(value: number): Uint8Array {
     return new Uint8Array(bytes);
 }
 
-function bytesConcat(...chunks: Uint8Array[]): Uint8Array {
+export function bytesConcat(...chunks: Uint8Array[]): Uint8Array {
     const len = chunks.reduce((total, chunk) => total + chunk.length, 0);
     const out = new Uint8Array(len);
     let offset = 0;

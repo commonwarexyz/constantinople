@@ -7,29 +7,37 @@ use crate::{
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE},
+    extract::{DefaultBodyLimit, State},
+    http::{
+        HeaderMap, HeaderValue, Method, StatusCode,
+        header::{CONTENT_TYPE, RETRY_AFTER},
+    },
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use commonware_actor::Feedback;
-use commonware_codec::{Decode, DecodeExt, EncodeSize, FixedSize, RangeCfg};
+use commonware_codec::{Decode, EncodeSize, RangeCfg};
 use commonware_consensus::{
-    Reporter, Viewable,
-    types::{TermLength, View},
+    Epochable, Reporter, Viewable,
+    types::{Epoch, Round, TermLength, View},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256};
-use commonware_cryptography_curve25519::signing as ed25519;
+use commonware_cryptography::{Hasher as _, blake3};
+use commonware_cryptography_blake3::Blake3;
 use commonware_formatting::{from_hex, hex};
 use commonware_parallel::Strategy;
+use commonware_utils::{NZUsize, cache::Cache};
 use constantinople_engine::types::EngineActivity;
-use constantinople_mempool::webserver::{AccountReader, TxStatus};
-use constantinople_primitives::{Account, Nonce, SignedTransaction, TransactionPublicKey};
+use constantinople_mempool::webserver::{AccountReader, BatchStatus, TxStatus, fetch_account};
+use constantinople_primitives::{
+    SignedTransaction,
+    epoch::{EPOCH_LENGTH, Identity, VoteTree},
+};
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 use std::{
     cmp::Reverse,
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -58,31 +66,73 @@ const LEADER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// release it while the job runs.
 const MAX_CONCURRENT_DECODES: usize = 1;
 
-type Activity = EngineActivity<ed25519::VerifyingKey, MinSig>;
+/// Only interrupted forwards need a record. Keep the leader indices for each
+/// batch, bounded even when a client never retries.
+type InterruptedBatches = Cache<blake3::Digest, Vec<usize>>;
+const MAX_INTERRUPTED_BATCHES: std::num::NonZeroUsize = NZUsize!(4096);
+
+fn record_interruption(history: &mut InterruptedBatches, id: blake3::Digest, leader: usize) {
+    // A handoff can interrupt more streams than fit in the probation queue.
+    // Admit the whole burst as expected retries in the main queue.
+    let entry = history.get_or_insert_mut_expected_with_prior_key(id, Vec::new);
+
+    // A reused slot still holds the previous batch's leaders.
+    if entry.prior != Some(id) {
+        entry.value.clear();
+    }
+    if !entry.value.contains(&leader) {
+        entry.value.push(leader);
+    }
+}
+
+type Activity = EngineActivity<Identity, VoteTree>;
 
 #[derive(Clone)]
 pub struct Observer {
-    current_view: watch::Sender<u64>,
+    current_round: watch::Sender<Round>,
     term_length: TermLength,
 }
 
 #[derive(Clone)]
 pub struct ViewClock {
-    current_view: watch::Sender<u64>,
+    current_round: watch::Sender<Round>,
     term_length: TermLength,
+    lookahead: u64,
+    last_voting_epoch: u64,
+}
+
+impl ViewClock {
+    pub(crate) fn with_schedule(mut self, lookahead: u64, checkpoints: usize) -> Self {
+        // The final checkpoint authenticates a handoff but has no voter.
+        self.last_voting_epoch = checkpoints.saturating_sub(2) as u64;
+        self.lookahead = lookahead;
+        self
+    }
+
+    /// During an uninterrupted first term each view adds a block. Genesis
+    /// already occupies the first height of epoch zero.
+    fn can_reach_boundary(&self, round: Round) -> bool {
+        let last = EPOCH_LENGTH - u64::from(round.epoch().get() == 0);
+        round.epoch().get() < self.last_voting_epoch
+            && self.term_length.get() >= last
+            && (1..last).contains(&self.lookahead)
+            && (last - self.lookahead..=last).contains(&round.view().get())
+    }
 }
 
 impl Observer {
     pub fn new(term_length: TermLength) -> (Self, ViewClock) {
-        let (current_view, _) = watch::channel(0);
+        let (current_round, _) = watch::channel(Round::new(Epoch::zero(), View::zero()));
         (
             Self {
-                current_view: current_view.clone(),
+                current_round: current_round.clone(),
                 term_length,
             },
             ViewClock {
-                current_view,
+                current_round,
                 term_length,
+                lookahead: 0,
+                last_voting_epoch: 0,
             },
         )
     }
@@ -92,8 +142,8 @@ impl Reporter for Observer {
     type Activity = Activity;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let view = activity_view(&activity, self.term_length);
-        self.current_view.send_if_modified(|current| {
+        let view = activity_round(&activity, self.term_length);
+        self.current_round.send_if_modified(|current| {
             if view <= *current {
                 return false;
             }
@@ -104,22 +154,15 @@ impl Reporter for Observer {
     }
 }
 
-/// Returns the view the activity reports. A nullification abandons the rest of
-/// its view's term, so it reports the last view of that term.
-fn activity_view(activity: &Activity, term_length: TermLength) -> u64 {
-    match activity {
-        Activity::Notarize(activity) => activity.view().get(),
-        Activity::Notarization(activity) | Activity::Certification(activity) => {
-            activity.view().get()
-        }
-        Activity::Nullify(activity) => activity.view().get(),
-        Activity::Nullification(activity) => activity.view().term_end(term_length).get(),
-        Activity::Finalize(activity) => activity.view().get(),
-        Activity::Finalization(activity) => activity.view().get(),
-        Activity::ConflictingNotarize(activity) => activity.view().get(),
-        Activity::ConflictingFinalize(activity) => activity.view().get(),
-        Activity::NullifyFinalize(activity) => activity.view().get(),
-    }
+/// A nullification abandons the rest of the term. The epoch keeps
+/// late activity from moving the relayer back to an old leader.
+fn activity_round(activity: &Activity, term_length: TermLength) -> Round {
+    let view = if matches!(activity, Activity::Nullification(_)) {
+        activity.view().term_end(term_length)
+    } else {
+        activity.view()
+    };
+    Round::new(activity.epoch(), view)
 }
 
 #[derive(Clone)]
@@ -139,6 +182,7 @@ pub struct ServerConfig<St: Strategy> {
 #[derive(Clone)]
 struct AppState<St: Strategy> {
     leaders: Arc<Vec<Leader>>,
+    interrupted: Arc<Mutex<InterruptedBatches>>,
     max_batch_bytes: usize,
     account_reader: Arc<OnceLock<Arc<dyn AccountReader>>>,
     inclusion_prover: Option<Arc<dyn InclusionProver>>,
@@ -176,11 +220,12 @@ struct EvidencedReport {
 }
 
 /// A transaction whose finalization report this node tries to prove.
-type Provable = (sha256::Digest, Arc<dyn InclusionProver>);
+type Provable = (blake3::Digest, Arc<dyn InclusionProver>);
 
 pub async fn serve<St: Strategy>(config: ServerConfig<St>) {
     let state = AppState {
         leaders: Arc::new(normalize_leaders(config.relayer.leaders)),
+        interrupted: Arc::new(Mutex::new(Cache::new(MAX_INTERRUPTED_BATCHES))),
         max_batch_bytes: config.max_batch_bytes,
         account_reader: config.account_reader,
         inclusion_prover: config.inclusion_prover,
@@ -211,8 +256,11 @@ fn router<St: Strategy>(state: AppState<St>) -> Router {
         .allow_headers([CONTENT_TYPE]);
 
     Router::new()
-        .route("/transactions", post(submit_transactions::<St>))
-        .route("/account/{public_key}", get(account::<St>))
+        .route("/transactions", post(handle_submission::<St>))
+        .route(
+            "/account/{public_key}",
+            get(fetch_account).with_state(state.account_reader.clone()),
+        )
         .route("/health", get(health))
         .route("/ready", get(ready::<St>))
         .layer(DefaultBodyLimit::max(max_request_bytes(
@@ -222,27 +270,26 @@ fn router<St: Strategy>(state: AppState<St>) -> Router {
         .with_state(state)
 }
 
-async fn submit_transactions<St: Strategy>(
+async fn handle_submission<St: Strategy>(
     State(state): State<AppState<St>>,
     headers: HeaderMap,
     body: Bytes,
-) -> (StatusCode, String) {
+) -> Response {
     if let Some(target) = requested_target_leader(&headers) {
         if body.len() > max_request_bytes(state.max_batch_bytes) {
-            return (StatusCode::PAYLOAD_TOO_LARGE, String::new());
+            return (StatusCode::PAYLOAD_TOO_LARGE, String::new()).into_response();
         }
         if requested_leader_fanout(&headers).is_some_and(|fanout| fanout != 1) {
-            return (StatusCode::BAD_REQUEST, String::new());
+            return (StatusCode::BAD_REQUEST, String::new()).into_response();
         }
         return submit_to_pinned_leader(&state, body, &target).await;
     }
 
     // Decoding seal-hashes every transaction, so it runs on the strategy's
     // pool with the owned permit riding in the job to bound concurrent
-    // decode CPU. Decoding stays single-threaded because the wire format has
-    // no per-transaction framing to split on.
+    // decode CPU. Each transaction starts where the preceding one ends.
     let Ok(permit) = state.decode_permits.clone().acquire_owned().await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+        return (StatusCode::INTERNAL_SERVER_ERROR, String::new()).into_response();
     };
     let max_batch_bytes = state.max_batch_bytes;
     let work_size = body.len();
@@ -255,7 +302,7 @@ async fn submit_transactions<St: Strategy>(
         .await;
     let (body, (transactions, only)) = match decoded {
         Ok(decoded) => decoded,
-        Err(status) => return (status, String::new()),
+        Err(status) => return (status, String::new()).into_response(),
     };
 
     let fanout = if transactions == 1 {
@@ -266,40 +313,188 @@ async fn submit_transactions<St: Strategy>(
 
     // Evidence covers one transaction, so only a batch of one is proven.
     let provable = only.zip(state.inclusion_prover.clone());
-    submit_to_public_leaders(&state, body, fanout, provable).await
+    submit_to_public_leaders(&state, body, fanout, provable)
+        .await
+        .into_response()
 }
 
 async fn submit_to_pinned_leader<St: Strategy>(
     state: &AppState<St>,
     body: Bytes,
     target: &str,
-) -> (StatusCode, String) {
+) -> Response {
     let Some(named) = leader_by_id(&state.leaders, target) else {
-        return (StatusCode::BAD_REQUEST, String::new());
+        return (StatusCode::BAD_REQUEST, String::new()).into_response();
     };
     let term_length = state.view_clock.term_length;
     if term_length == TermLength::ONE {
-        return submit_background_to_leader(&state.http, named, body).await;
+        return submit_background_to_leader(&state.http, named, body)
+            .await
+            .unwrap_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, String::new()))
+            .into_response();
     }
 
-    // A pinned batch waits on one validator until it resolves. Under a term
-    // longer than one view the named validator may not lead for a long time,
-    // so the batch goes to the leader of the term containing the next view,
-    // whatever validator the client named.
+    // The leader may already have proposed the boundary. Queue new batches
+    // at its successor without interrupting requests still at the first leader.
     //
-    // If consensus leaves that term before the batch resolves, that leader may
-    // never propose it. The relayer then stops waiting and answers 503, and
-    // the client's retry reaches the leader of the new term.
-    let mut current_view = state.view_clock.current_view.subscribe();
-    let view = *current_view.borrow_and_update();
+    //    epoch 1, lookahead 12          epoch 2
+    //    view 243       244 ... 256  |  1
+    //    send to A      send to B    |  keep waiting for B
+    let clock = &state.view_clock;
+    let mut current_round = clock.current_round.subscribe();
+    let view = *current_round.borrow_and_update();
     let term = next_term(view, term_length);
-    let leader = next_leaders(&state.leaders, view, term_length, 1).swap_remove(0);
-    tokio::select! {
-        response = submit_background_to_leader(&state.http, &leader, body) => response,
-        Ok(_) = current_view.wait_for(|view| next_term(*view, term_length) != term) => {
-            (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    let destination = if term.1 == 1 && clock.can_reach_boundary(view) {
+        (view.epoch().next(), 1)
+    } else {
+        term
+    };
+
+    // A term change that skips or ends the destination's turn interrupts
+    // the wait but cannot cancel an accepted batch.
+    //
+    //   client       relayer       leader A       leader B
+    //     |-- batch ---->|-- POST ---->|              |
+    //     |<-- 503 ------|  term ends  | finalizes    |
+    //     |-- retry ---->|----------- POST ---------->|
+    //     |              |<--------- dropped ---------|
+    //     |              |-- GET id -->|              |
+    //     |<- finalized -|<-- height --|              |
+    let index = first_leader(destination, state.leaders.len());
+    let leader = &state.leaders[index];
+    let (response, term_ended) = tokio::select! {
+        response = submit_background_to_leader(&state.http, leader, body.clone()) => (response, false),
+        Ok(_) = current_round.wait_for(|view| {
+            let live = next_term(*view, term_length);
+            live != term && live != destination
+        }) => (None, true),
+    };
+
+    // Use the status endpoint's identifier. A successful batch or an explicit
+    // refusal for lack of room needs neither a hash nor a history lookup.
+    let batch_id = async move {
+        state
+            .strategy
+            .spawn(body.len(), move |_: St| Blake3::hash(&[&body]))
+            .await
+    };
+    let Some(response) = response else {
+        let id = batch_id.await;
+        let mut history = state
+            .interrupted
+            .lock()
+            .expect("batch history lock poisoned");
+        record_interruption(&mut history, id, index);
+
+        // Only a term change supplies a new forwarding decision. A transport
+        // failure still needs the client's normal backoff.
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, String::new()).into_response();
+        if term_ended {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        }
+        return response;
+    };
+
+    // A full finalization settles every copy. A drop or a partial result
+    // describes only this leader's attempt.
+    if response.0 != StatusCode::OK {
+        return response.into_response();
+    }
+    let partial = match serde_json::from_str::<TxStatus>(&response.1) {
+        Ok(TxStatus::Dropped) => false,
+        Ok(TxStatus::PartiallyFinalized { .. }) => true,
+        _ => return response.into_response(),
+    };
+    let id = batch_id.await;
+    let mut prior = state
+        .interrupted
+        .lock()
+        .expect("batch history lock poisoned")
+        .peek(&id)
+        .cloned()
+        .unwrap_or_default();
+    prior.retain(|&other| other != index);
+    if prior.is_empty() {
+        return response.into_response();
+    }
+
+    // A partial POST only gives counts. Read its digest lists too so a payment
+    // observed at two leaders is counted once.
+    if partial {
+        prior.push(index);
+    }
+    tokio::time::timeout(
+        state.client_response_timeout,
+        reconcile_batch(state, id, prior),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map_or_else(|| (StatusCode::ACCEPTED, String::new()), status_response)
+    .into_response()
+}
+
+/// A former leader can keep an unproposed batch queued until its next term.
+/// Read its current status without submitting it again or waiting for a proposal.
+async fn reconcile_batch<St: Strategy>(
+    state: &AppState<St>,
+    id: blake3::Digest,
+    leaders: Vec<usize>,
+) -> Option<TxStatus> {
+    let mut reads = leaders
+        .into_iter()
+        .map(|index| async move {
+            let url = format!("{}/transactions/{id}", state.leaders[index].url);
+            let response = state.http.get(url).send().await.ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            response.json::<BatchStatus>().await.ok()
+        })
+        .collect::<FuturesUnordered<_>>();
+
+    // Every copy describes the same input. A digest is missing only if every
+    // partial report lists it as filtered. Preserve repeated input positions.
+    let mut partial: Option<(u64, usize, Vec<String>)> = None;
+    let mut uncertain = false;
+    while let Some(status) = reads.next().await {
+        match status {
+            Some(BatchStatus::Finalized { height }) => return Some(TxStatus::Finalized { height }),
+            Some(BatchStatus::Dropped) => {}
+            Some(BatchStatus::Accepted) | None => uncertain = true,
+            Some(BatchStatus::PartiallyFinalized {
+                height,
+                included,
+                filtered,
+            }) => {
+                if let Some((latest, _, missing)) = &mut partial {
+                    *latest = (*latest).max(height);
+                    let included = included.into_iter().collect::<ahash::AHashSet<_>>();
+                    missing.retain(|digest| !included.contains(digest));
+                    if missing.is_empty() {
+                        return Some(TxStatus::Finalized { height: *latest });
+                    }
+                } else {
+                    partial = Some((height, included.len() + filtered.len(), filtered));
+                }
+            }
         }
     }
+
+    // Without a definitive answer, the client cannot safely advance its wallet.
+    if uncertain {
+        return None;
+    }
+    Some(match partial {
+        Some((height, total, missing)) => TxStatus::PartiallyFinalized {
+            height,
+            included: (total - missing.len()) as u64,
+            filtered: missing.len() as u64,
+        },
+        None => TxStatus::Dropped,
+    })
 }
 
 async fn submit_to_public_leaders<St: Strategy>(
@@ -312,7 +507,7 @@ async fn submit_to_public_leaders<St: Strategy>(
         return (StatusCode::SERVICE_UNAVAILABLE, String::new());
     }
 
-    let view = *state.view_clock.current_view.borrow();
+    let view = *state.view_clock.current_round.borrow();
     let targets = next_leaders(&state.leaders, view, state.view_clock.term_length, fanout);
     let http = state.http.clone();
     let leader_response_timeout = state.leader_response_timeout;
@@ -444,65 +639,6 @@ fn finalized_response(status: TxStatus, evidence: Option<Vec<u8>>) -> RelayRespo
     )
 }
 
-async fn account<St: Strategy>(
-    State(state): State<AppState<St>>,
-    Path(public_key): Path<String>,
-) -> (StatusCode, String) {
-    let Some(bytes) = from_hex(&public_key) else {
-        return (StatusCode::BAD_REQUEST, String::new());
-    };
-    if bytes.len() != TransactionPublicKey::SIZE {
-        return (StatusCode::BAD_REQUEST, String::new());
-    }
-    let public_key = match TransactionPublicKey::decode(bytes) {
-        Ok(public_key) => public_key,
-        Err(_) => return (StatusCode::BAD_REQUEST, String::new()),
-    };
-
-    let Some(reader) = state.account_reader.get() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
-    };
-    let Some(account) = reader.get(public_key).await else {
-        return (StatusCode::NOT_FOUND, String::new());
-    };
-
-    (
-        StatusCode::OK,
-        serde_json::to_string(&AccountResponse::from(account))
-            .expect("account serialization cannot fail"),
-    )
-}
-
-#[derive(Serialize)]
-struct AccountResponse {
-    balance: u64,
-    nonce: NonceResponse,
-}
-
-#[derive(Serialize)]
-struct NonceResponse {
-    base: u64,
-    bitmap: u64,
-}
-
-impl From<Account> for AccountResponse {
-    fn from(account: Account) -> Self {
-        Self {
-            balance: account.balance,
-            nonce: NonceResponse::from(account.nonce),
-        }
-    }
-}
-
-impl From<Nonce> for NonceResponse {
-    fn from(nonce: Nonce) -> Self {
-        Self {
-            base: nonce.base,
-            bitmap: nonce.bitmap,
-        }
-    }
-}
-
 async fn health() -> StatusCode {
     StatusCode::OK
 }
@@ -551,22 +687,15 @@ async fn submit_background_to_leader(
     http: &reqwest::Client,
     leader: &Leader,
     body: Bytes,
-) -> (StatusCode, String) {
-    let response = match http
+) -> Option<RelayResponse> {
+    let response = http
         .post(format!("{}/transactions/background", leader.url))
         .header("content-type", "application/octet-stream")
         .body(body)
         .send()
         .await
-    {
-        Ok(response) => response,
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, String::new()),
-    };
-    let status = response.status();
-    response.text().await.map_or_else(
-        |_| (StatusCode::SERVICE_UNAVAILABLE, String::new()),
-        |body| (status, body),
-    )
+        .ok()?;
+    Some((response.status(), response.text().await.ok()?))
 }
 
 /// Returns the batch's transaction count, and the digest of its transaction when it holds
@@ -574,7 +703,7 @@ async fn submit_background_to_leader(
 fn decode_batch(
     body: &Bytes,
     max_batch_bytes: usize,
-) -> Result<(usize, Option<sha256::Digest>), StatusCode> {
+) -> Result<(usize, Option<blake3::Digest>), StatusCode> {
     if body.len() > max_request_bytes(max_batch_bytes) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -582,7 +711,7 @@ fn decode_batch(
         return Err(StatusCode::BAD_REQUEST);
     };
     let cfg = (RangeCfg::new(1..=max_transactions), ());
-    let transactions = Vec::<SignedTransaction<sha256::Sha256>>::decode_cfg(body.clone(), &cfg)
+    let transactions = Vec::<SignedTransaction<Blake3>>::decode_cfg(body.clone(), &cfg)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let total_bytes = transactions
         .iter()
@@ -610,11 +739,7 @@ fn max_transaction_count(body_len: usize) -> Option<usize> {
 }
 
 const fn min_signed_transaction_bytes() -> usize {
-    constantinople_primitives::TransactionPublicKey::SIZE
-        + constantinople_primitives::TransactionPublicKey::SIZE
-        + 1
-        + 1
-        + constantinople_primitives::TransactionSignature::MIN_SIZE
+    SignedTransaction::<Blake3>::MIN_SIZE
 }
 
 fn requested_target_leader(headers: &HeaderMap) -> Option<String> {
@@ -664,24 +789,29 @@ fn normalize_leaders(leaders: Vec<RelayerLeaderConfig>) -> Vec<Leader> {
     leaders
 }
 
-/// Returns the index of the term containing the view after `observed_view`.
-const fn next_term(observed_view: u64, term_length: TermLength) -> u64 {
-    View::new(observed_view.saturating_add(1)).term_index(term_length)
+/// A view reset always starts a new term, even if its index repeats.
+const fn next_term(round: Round, term_length: TermLength) -> (Epoch, u64) {
+    (
+        round.epoch(),
+        View::new(round.view().get().saturating_add(1)).term_index(term_length),
+    )
 }
 
-/// Returns the leader of the term containing the view after `observed_view`,
-/// followed by the leaders of the terms after it, as the round-robin elector
-/// assigns them at epoch zero.
+/// Follow the same rotation as the unshuffled Simplex round-robin elector.
+const fn first_leader((epoch, term): (Epoch, u64), count: usize) -> usize {
+    (epoch.get().wrapping_add(term) % count as u64) as usize
+}
+
 fn next_leaders(
     leaders: &[Leader],
-    observed_view: u64,
+    round: Round,
     term_length: TermLength,
     fanout: usize,
 ) -> Vec<Leader> {
     if leaders.is_empty() {
         return Vec::new();
     }
-    let first = (next_term(observed_view, term_length) % leaders.len() as u64) as usize;
+    let first = first_leader(next_term(round, term_length), leaders.len());
     (0..fanout.min(leaders.len()))
         .map(|offset| leaders[(first + offset) % leaders.len()].clone())
         .collect()
@@ -696,18 +826,33 @@ fn leader_by_id<'a>(leaders: &'a [Leader], public_key: &str) -> Option<&'a Leade
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
     use commonware_codec::Encode as _;
     use commonware_consensus::{
         simplex::types::Nullification,
         types::{Epoch, Round},
     };
-    use commonware_cryptography::bls12381::{certificate::threshold::Certificate, primitives::ops};
+    use constantinople_primitives::{
+        epoch::PrivateKey,
+        fixtures::{Committee, wallet},
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     const DEFAULT_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
     const STABLE_TERM: TermLength = TermLength::new(std::num::NonZeroU32::new(1_000_000).unwrap());
+
+    async fn submit_transactions(
+        state: State<AppState<commonware_parallel::Sequential>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> RelayResponse {
+        let response = handle_submission(state, headers, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
 
     fn leader(key: &str) -> Leader {
         Leader {
@@ -724,19 +869,12 @@ mod tests {
             .collect()
     }
 
-    fn signed_transfer(seed: u64, nonce: u64) -> SignedTransaction<sha256::Sha256> {
-        use commonware_cryptography::Signer as _;
-        use constantinople_primitives::Transaction;
-
-        let sender = ed25519::SigningKey::from_seed(seed);
-        let recipient = ed25519::SigningKey::from_seed(seed + 1).public_key();
-        Transaction::new(
-            TransactionPublicKey::ed25519(sender.public_key()),
-            TransactionPublicKey::ed25519(recipient),
-            core::num::NonZeroU64::new(1).expect("non-zero"),
-            nonce,
-        )
-        .seal_and_sign(&sender, b"relayer-test", &mut sha256::Sha256::default())
+    fn signed_transfer(seed: u64, position: u64) -> SignedTransaction<Blake3> {
+        let sender = wallet(seed);
+        let recipient = wallet(seed + 1).public_key();
+        sender
+            .sign_reserved(position, recipient, core::num::NonZeroU64::MIN)
+            .unwrap()
     }
 
     async fn spawn_mock_leader(mock: Router) -> String {
@@ -768,6 +906,7 @@ mod tests {
         let (_, view_clock) = Observer::new(TermLength::ONE);
         AppState {
             leaders: Arc::new(leaders),
+            interrupted: Arc::new(Mutex::new(Cache::new(MAX_INTERRUPTED_BATCHES))),
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             account_reader: Arc::new(OnceLock::new()),
             inclusion_prover: None,
@@ -859,11 +998,31 @@ mod tests {
         )
     }
 
+    fn round(view: u64) -> Round {
+        Round::new(Epoch::zero(), View::new(view))
+    }
+
     fn nullification(view: u64) -> Activity {
-        Activity::Nullification(Nullification {
-            round: Round::new(Epoch::zero(), View::new(view)),
-            certificate: Certificate::new(ops::hash::<MinSig>(b"relayer-test", b"nullification")),
-        })
+        let committee = Committee::new(0);
+        let votes = committee
+            .signers
+            .iter()
+            .map(|signer| {
+                commonware_consensus::simplex::types::Nullify::sign::<blake3::Digest>(
+                    signer,
+                    round(view),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        Activity::Nullification(
+            Nullification::from_nullifies(
+                &committee.signers[0],
+                commonware_utils::non_empty![@&votes],
+                &commonware_parallel::Sequential,
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -892,7 +1051,7 @@ mod tests {
     fn targets_next_two_views() {
         let leaders = vec![leader("00"), leader("01"), leader("02"), leader("03")];
 
-        let targets = leader_keys(next_leaders(&leaders, 0, TermLength::ONE, 2));
+        let targets = leader_keys(next_leaders(&leaders, round(0), TermLength::ONE, 2));
 
         assert_eq!(targets, vec!["01", "02"]);
     }
@@ -901,7 +1060,7 @@ mod tests {
     fn targets_cap_fanout_at_network_size() {
         let leaders = vec![leader("00"), leader("01"), leader("02")];
 
-        let targets = leader_keys(next_leaders(&leaders, 1, TermLength::ONE, 4));
+        let targets = leader_keys(next_leaders(&leaders, round(1), TermLength::ONE, 4));
 
         assert_eq!(targets, vec!["02", "00", "01"]);
     }
@@ -919,8 +1078,12 @@ mod tests {
                             .clone()
                     })
                     .collect::<Vec<_>>();
-                let targets =
-                    leader_keys(next_leaders(&leaders, view as u64, TermLength::ONE, fanout));
+                let targets = leader_keys(next_leaders(
+                    &leaders,
+                    round(view as u64),
+                    TermLength::ONE,
+                    fanout,
+                ));
                 assert_eq!(targets, expected, "view {view}, fanout {fanout}");
             }
         }
@@ -932,13 +1095,13 @@ mod tests {
 
         for view in [0, 1, 500_000, 999_999] {
             assert_eq!(
-                leader_keys(next_leaders(&leaders, view, STABLE_TERM, 2)),
+                leader_keys(next_leaders(&leaders, round(view), STABLE_TERM, 2)),
                 vec!["01", "02"],
                 "view {view}"
             );
         }
         assert_eq!(
-            leader_keys(next_leaders(&leaders, 1_000_000, STABLE_TERM, 2)),
+            leader_keys(next_leaders(&leaders, round(1_000_000), STABLE_TERM, 2)),
             vec!["02", "00"]
         );
     }
@@ -952,12 +1115,12 @@ mod tests {
         use commonware_cryptography::Signer as _;
         use commonware_formatting::hex;
         use commonware_utils::{TryCollect as _, ordered::Set};
-        type Scheme = constantinople_engine::ThresholdScheme<ed25519::VerifyingKey, MinSig>;
+        type Scheme = constantinople_primitives::epoch::VoteScheme;
 
         let keys = (0..5)
-            .map(|seed| ed25519::SigningKey::from_seed(seed).public_key())
+            .map(|seed| PrivateKey::from_seed(seed).public_key())
             .collect::<Vec<_>>();
-        let participants: Set<ed25519::VerifyingKey> = keys.iter().cloned().try_collect().unwrap();
+        let participants: Set<Identity> = keys.iter().cloned().try_collect().unwrap();
         let leaders = normalize_leaders(
             keys.iter()
                 .map(|key| RelayerLeaderConfig {
@@ -968,12 +1131,12 @@ mod tests {
         );
         let term_length = TermLength::new(std::num::NonZeroU32::new(3).unwrap());
         let configs = [
-            (TermLength::ONE, RoundRobin::<sha256::Sha256>::default()),
+            (TermLength::ONE, RoundRobin::<Blake3>::default()),
             (
                 term_length,
                 RoundRobin::default().with_term(
                     term_length,
-                    Duration::from_secs(1),
+                    commonware_utils::NZDuration!(Duration::from_secs(1)),
                     ViewDelta::new(0),
                 ),
             ),
@@ -981,10 +1144,13 @@ mod tests {
 
         for (term_length, config) in configs {
             let elector = ElectorConfig::<Scheme>::build(config, &participants);
-            for view in 0..20 {
-                let elected = elector.elect(Round::new(Epoch::zero(), View::new(view + 1)), ());
+            for (epoch, view) in
+                (0..3).flat_map(|epoch| (0..20).map(move |view| (Epoch::new(epoch), view)))
+            {
+                let elected = elector.elect(Round::new(epoch, View::new(view + 1)), ());
                 assert_eq!(
-                    next_leaders(&leaders, view, term_length, 1)[0].public_key,
+                    next_leaders(&leaders, Round::new(epoch, View::new(view)), term_length, 1)[0]
+                        .public_key,
                     hex(&participants[usize::from(elected)].encode()),
                     "term length {term_length}, view {view}"
                 );
@@ -999,7 +1165,7 @@ mod tests {
         for (term_length, expected) in [(TermLength::ONE, "01"), (STABLE_TERM, "02")] {
             let (mut observer, view_clock) = Observer::new(term_length);
             let _ = observer.report(nullification(3));
-            let view = *view_clock.current_view.borrow();
+            let view = *view_clock.current_round.borrow();
 
             assert_eq!(
                 leader_keys(next_leaders(&leaders, view, term_length, 1)),
@@ -1125,11 +1291,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capacity_and_transport_failures_keep_the_normal_backoff() {
+        // One leader supplies its own hint. The other closes without a reply.
+        let full = Router::new().route(
+            "/transactions/background",
+            post(|| async { (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "0")]) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let interrupted = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+        });
+
+        // Only the relayer knows whether the term changed during the wait.
+        for url in [spawn_mock_leader(full).await, interrupted] {
+            let mut state = test_state(
+                vec![mock_leader("00", url)],
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            );
+            state.view_clock = Observer::new(STABLE_TERM).1;
+            let response = handle_submission(State(state), pinned_headers(), Bytes::new()).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(RETRY_AFTER));
+        }
+    }
+
+    #[tokio::test]
     async fn pinned_batch_is_released_when_its_term_ends() {
         for nullify in [true, false] {
             let (mut leaders, requests) = counted_leaders(3, "/transactions/background").await;
             let received = Arc::new(Notify::new());
-            let held = held_background_router(received.clone(), Arc::new(Notify::new()));
+            let held = held_background_router(received.clone(), Arc::new(Notify::new())).route(
+                "/transactions/{id}",
+                get(|| async { status_response(TxStatus::Dropped) }),
+            );
             leaders[1] = mock_leader("01", spawn_mock_leader(held).await);
             let mut state = test_state(
                 leaders,
@@ -1140,7 +1336,7 @@ mod tests {
             state.view_clock = view_clock.clone();
             let body = Bytes::from_static(b"not a codec batch");
 
-            let submission = tokio::spawn(submit_transactions(
+            let submission = tokio::spawn(handle_submission(
                 State(state.clone()),
                 pinned_headers(),
                 body.clone(),
@@ -1151,13 +1347,16 @@ mod tests {
             if nullify {
                 let _ = observer.report(nullification(3));
             } else {
-                view_clock.current_view.send_replace(STABLE_TERM.get());
+                view_clock
+                    .current_round
+                    .send_replace(round(STABLE_TERM.get()));
             }
             let response = tokio::time::timeout(Duration::from_secs(1), submission)
                 .await
                 .expect("leaving the term should release the pinned batch")
                 .expect("submission task should not panic");
-            assert_eq!(response, (StatusCode::SERVICE_UNAVAILABLE, String::new()));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[RETRY_AFTER], "0");
 
             let response = submit_transactions(State(state), pinned_headers(), body).await;
 
@@ -1168,6 +1367,236 @@ mod tests {
                 "nullify {nullify}"
             );
         }
+    }
+
+    #[test]
+    fn background_lookahead_stops_at_the_last_voting_epoch() {
+        // Genesis takes the first height of epoch zero. The last of the
+        // four checkpoints has no proposals of its own.
+        let clock = Observer::new(STABLE_TERM).1.with_schedule(12, 4);
+        assert!(!clock.can_reach_boundary(round(242)));
+        assert!(clock.can_reach_boundary(round(243)));
+        let at = |epoch, view| Round::new(Epoch::new(epoch), View::new(view));
+        assert!(!clock.can_reach_boundary(at(1, 243)));
+        assert!(clock.can_reach_boundary(at(1, 244)));
+        assert!(!clock.can_reach_boundary(at(2, 244)));
+
+        // A skipped term breaks the correspondence between views and heights.
+        assert!(!clock.can_reach_boundary(round(STABLE_TERM.get())));
+        let short = TermLength::new(std::num::NonZeroU32::new(16).unwrap());
+        assert!(
+            !Observer::new(short)
+                .1
+                .with_schedule(12, 4)
+                .can_reach_boundary(round(244))
+        );
+        for views in [0, EPOCH_LENGTH, u64::MAX] {
+            assert!(
+                !clock
+                    .clone()
+                    .with_schedule(views, 4)
+                    .can_reach_boundary(round(244))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_batch_survives_the_change_to_its_leader() {
+        // Hold the incoming leader's reply across the change of epoch.
+        let (mut leaders, requests) = counted_leaders(3, "/transactions/background").await;
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let held = held_background_router(received.clone(), release.clone());
+        leaders[2] = mock_leader("02", spawn_mock_leader(held).await);
+        let mut state = test_state(
+            leaders,
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+        );
+        state.view_clock = Observer::new(STABLE_TERM).1.with_schedule(12, 3);
+        let rounds = state.view_clock.current_round.clone();
+
+        // The last request outside the window goes to the current leader.
+        rounds.send_replace(round(242));
+        let body = Bytes::from_static(b"current");
+        let response = submit_transactions(State(state.clone()), pinned_headers(), body).await;
+        assert_eq!(response, status_response(TxStatus::Dropped));
+        assert_eq!(request_counts(&requests), vec![0, 1, 0]);
+
+        // The next request reaches the successor before the epoch changes.
+        rounds.send_replace(round(243));
+        let body = Bytes::from_static(b"next");
+        let mut request = Box::pin(submit_transactions(State(state), pinned_headers(), body));
+        tokio::select! {
+            _ = received.notified() => {}
+            _ = &mut request => panic!("queued batch returned before the leader replied"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("batch never reached the next leader"),
+        }
+
+        // Poll with the new term visible before making the HTTP response ready.
+        rounds.send_replace(Round::new(Epoch::new(1), View::new(1)));
+        assert!(futures::poll!(&mut request).is_pending());
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("the successor's reply should resolve the batch");
+        assert_eq!(response, status_response(TxStatus::Finalized { height: 3 }));
+    }
+
+    #[test]
+    fn interrupted_batch_reuses_storage_without_stale_leaders() {
+        let mut history = InterruptedBatches::new(NZUsize!(1));
+        let old = Blake3::hash(&[b"old"]);
+        let new = Blake3::hash(&[b"new"]);
+
+        // Several attempts at the same leader require only one status read.
+        for leader in [1, 1, 2] {
+            record_interruption(&mut history, old, leader);
+        }
+        assert_eq!(history.peek(&old).unwrap(), &[1, 2]);
+
+        // A new batch reuses the only slot.
+        record_interruption(&mut history, new, 3);
+        assert!(history.peek(&old).is_none());
+        assert_eq!(history.peek(&new).unwrap(), &[3]);
+    }
+
+    /// Each earlier leader receives the same signed batch and loses its reply
+    /// at an epoch boundary. The last attempt reaches leader zero.
+    async fn retry_after_handoffs(
+        earlier: Vec<Option<BatchStatus>>,
+        last: TxStatus,
+        details: Option<BatchStatus>,
+    ) -> RelayResponse {
+        let body = vec![
+            signed_transfer(1, 0),
+            signed_transfer(2, 0),
+            signed_transfer(3, 0),
+        ]
+        .encode();
+        let path = format!("/transactions/{}", Blake3::hash(&[&body]));
+        let received = Arc::new(Notify::new());
+        let mut leaders = Vec::new();
+        for (index, report) in std::iter::once(details).chain(earlier).enumerate() {
+            let mut router = if index == 0 {
+                Router::new().route(
+                    "/transactions/background",
+                    post(move || async move { status_response(last) }),
+                )
+            } else {
+                held_background_router(received.clone(), Arc::new(Notify::new()))
+            };
+            if let Some(report) = report {
+                router = router.route(
+                    &path,
+                    get(move || std::future::ready(axum::Json(report.clone()))),
+                );
+            }
+            leaders.push(mock_leader(
+                &format!("{index:02x}"),
+                spawn_mock_leader(router).await,
+            ));
+        }
+
+        // Interrupt each forward only once that leader has received the request.
+        let mut state = test_state(
+            leaders,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        );
+        state.view_clock = Observer::new(STABLE_TERM).1;
+        let record_others = |range: std::ops::Range<usize>| {
+            let mut history = state.interrupted.lock().unwrap();
+            for i in range {
+                let id = Blake3::hash(&[&i.to_le_bytes()]);
+                record_interruption(&mut history, id, 1);
+            }
+        };
+
+        // Start the handoff with a full history of unrelated batches.
+        let limit = MAX_INTERRUPTED_BATCHES.get();
+        record_others(0..limit);
+        for epoch in 1..state.leaders.len() {
+            let wait = tokio::spawn(submit_transactions(
+                State(state.clone()),
+                pinned_headers(),
+                body.clone(),
+            ));
+            tokio::time::timeout(Duration::from_secs(1), received.notified())
+                .await
+                .unwrap();
+            state
+                .view_clock
+                .current_round
+                .send_replace(Round::new(Epoch::new(epoch as u64), View::zero()));
+            assert_eq!(wait.await.unwrap().0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // The first interrupted stream can be the last to retry.
+        record_others(limit..limit + 511);
+
+        // An unrelated body must still get the last leader's own result.
+        let other = vec![
+            signed_transfer(4, 0),
+            signed_transfer(5, 0),
+            signed_transfer(6, 0),
+        ]
+        .encode();
+        let response = submit_transactions(State(state.clone()), pinned_headers(), other).await;
+        assert_eq!(response, status_response(last));
+        submit_transactions(State(state), pinned_headers(), body).await
+    }
+
+    #[tokio::test]
+    async fn pinned_retry_honors_the_previous_leaders_finalization() {
+        let original = Some(BatchStatus::Finalized { height: 501 });
+        for earlier in [
+            vec![original.clone()],
+            vec![original, Some(BatchStatus::Dropped)],
+        ] {
+            let response = retry_after_handoffs(earlier, TxStatus::Dropped, None).await;
+            assert_eq!(
+                response,
+                status_response(TxStatus::Finalized { height: 501 })
+            );
+        }
+
+        // An earlier copy may still finalize after the retry was dropped.
+        for report in [Some(BatchStatus::Accepted), None] {
+            let earlier = vec![report, Some(BatchStatus::Dropped)];
+            let response = retry_after_handoffs(earlier, TxStatus::Dropped, None).await;
+            assert_eq!(response.0, StatusCode::ACCEPTED);
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_retry_combines_partial_reports_by_digest() {
+        let [a, b, c] = std::array::from_fn(|i| {
+            signed_transfer(i as u64 + 1, 0)
+                .message_digest()
+                .to_string()
+        });
+        let ab = BatchStatus::PartiallyFinalized {
+            height: 7,
+            included: vec![a.clone(), b.clone()],
+            filtered: vec![c.clone()],
+        };
+        let bc = BatchStatus::PartiallyFinalized {
+            height: 8,
+            included: vec![b, c],
+            filtered: vec![a],
+        };
+        let last = TxStatus::PartiallyFinalized {
+            height: 8,
+            included: 2,
+            filtered: 1,
+        };
+
+        // A+B and B+C cover three payments. Two reports of B+C still miss A.
+        let response = retry_after_handoffs(vec![Some(ab)], last, Some(bc.clone())).await;
+        assert_eq!(response, status_response(TxStatus::Finalized { height: 8 }));
+        let response = retry_after_handoffs(vec![Some(bc.clone())], last, Some(bc)).await;
+        assert_eq!(response, status_response(last));
     }
 
     #[tokio::test]
@@ -1190,7 +1619,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), received.notified())
             .await
             .expect("the named leader should receive the batch");
-        view_clock.current_view.send_replace(5);
+        view_clock.current_round.send_replace(round(5));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut submission)
                 .await
@@ -1232,14 +1661,14 @@ mod tests {
     /// Answers every request with fixed evidence and records what it was asked.
     struct TestProver {
         evidence: Option<Vec<u8>>,
-        requests: std::sync::Mutex<Vec<(u64, sha256::Digest)>>,
+        requests: std::sync::Mutex<Vec<(u64, blake3::Digest)>>,
     }
 
     impl InclusionProver for TestProver {
         fn prove(
             &self,
             height: u64,
-            digest: sha256::Digest,
+            digest: blake3::Digest,
         ) -> futures::future::BoxFuture<'_, Option<Vec<u8>>> {
             self.requests.lock().unwrap().push((height, digest));
             Box::pin(std::future::ready(self.evidence.clone()))
@@ -1599,7 +2028,7 @@ mod tests {
                 Duration::from_millis(400),
             );
             let body = (0..4)
-                .map(|nonce| signed_transfer(1, nonce))
+                .map(|position| signed_transfer(1, position))
                 .collect::<Vec<_>>()
                 .encode();
 

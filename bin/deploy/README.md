@@ -2,15 +2,15 @@
 
 `constantinople-deploy` generates deployment artifacts for local and remote Constantinople clusters.
 
-At least four validators are required for erasure coding. The consensus maximum
-is 16 MiB for a complete encoded block, independent of validator count.
+Use 4 to 1,024 primary validators. The consensus maximum
+is 31 MiB for a complete encoded block, independent of validator count.
 `--max-propose-bytes` sets the local encoded block budget, including framing.
 It defaults to 8 MiB. Deployment generation and validator startup reject budgets
-above 16 MiB or too small for an empty block with the largest supported header.
-The deployment script sets this budget to 16 MiB. Transaction selection and
+above 31 MiB or too small for an empty block with the largest supported header.
+The deployment script defaults to 16 MiB for rotating leaders and 8 MiB for stable leaders. Transaction selection and
 submission admission reserve space for block encoding overhead.
 
-Shard decoding derives its raw shard limit from the shared 16 MiB block cap and
+Shard decoding derives its raw shard limit from the shared 31 MiB block cap and
 the agreed validator count. A smaller local proposal budget does not restrict
 receiving valid peer blocks. Network messages remain capped at 32 MiB.
 
@@ -43,6 +43,25 @@ block encoding and staging use the runtime's shared blocking pool. Store
 requests run on async workers, including transport encoding and compression.
 Leave CPU headroom for both pools. Thread counts do not pin threads to
 particular cores.
+
+## Epochs and signing keys
+
+Each deployment generates fresh SLH-DSA identities and separate voting seeds.
+The public schedule registers each primary's WOTS+C roots in voter order.
+SLH-DSA authenticates the handshake. WOTS+C authenticates the ordered stream.
+Payloads travel in cleartext. Use a trusted network for private data.
+
+`--epochs` sets the number of voting epochs (default 64). The leader posts the
+next super root every 256 heights, starting at height 255. The final registration
+lets the last epoch commit to a successor. Voting stops after the configured
+epochs. Size the schedule for the run and generate a fresh bundle for a new
+network. Keep each voting seed private and paired with its data directory.
+Cloning a primary or rolling its journals back can reuse one-time keys.
+
+The explorer needs only `simplex-verification-material.hex` from this bundle.
+It contains the 44-byte genesis checkpoint as hex. Distribute it through a
+trusted channel. Use fresh storage for every new genesis. The indexer must
+stay inside the validators' block retention window to backfill after downtime.
 
 ## Local Deployment
 
@@ -113,11 +132,18 @@ accounts.
 and remote deployments. It defaults to the validator count and must be positive.
 Set it explicitly to keep offered load constant when changing the validator count.
 
-Add `--spammer-accounts-jitter J` (default `0`, no jitter) to randomize each submitter's
-batch size as `accounts + rand(0..=floor(accounts * J))`, where `J` must be in `0..=1`.
-With `J>0` blocks no longer pin to a flat `accounts`-per-block size, which gives the indexer histogram (see
-[Local Deployment with Indexer + Explorer](#local-deployment-with-indexer--explorer)) a
-visibly varying throughput stream:
+A batch defaults to one payment per account. Set `--spammer-batch-size N`
+(spammer `--batch-size`, YAML `batch_size`) to change the payment count
+independently of the number of wallets. With 800 accounts and 1,600 payments,
+each wallet signs twice. Both transfers use fresh signing positions and have
+separate history entries, but they share an account write in the same block.
+Report both counts when comparing throughput.
+
+The generator's `--spammer-accounts-jitter J` adds a random number of payments
+between zero and `floor(N * J)`, where `J` is in `0..=1` and defaults to zero.
+The `deploy.sh` wrapper uses 0.1 jitter unless you set an exact batch size.
+To vary the batch sizes feeding the
+[indexer and explorer](#local-deployment-with-indexer--explorer), try the following command.
 
 ```sh
 cargo run --bin constantinople-deploy -- generate \
@@ -127,19 +153,19 @@ cargo run --bin constantinople-deploy -- generate \
 ```
 
 Add `--spammer-presigned-batches N` (default `16`) to keep more fully signed batches ready
-locally per submitter. The spammer still submits only one batch at a time to each target leader.
+locally per submitter. Each submitter waits for its current batch to resolve before sending another.
 `--spammer-accounts` configures accounts per submitter, so the generated total is
 `spammer_accounts * relayer_submitters`.
 Add `--spammer-rayon-threads N` (default `2`) to set the spammer's parallel
 signing thread count in generated local commands and remote `spammer.yaml`.
 
-By default, the spammer selects and logs a fresh account seed whenever the
-process starts. This avoids restarting at nonce zero for accounts used by a
-previous run. Pass `--spammer-seed-offset N` to the deployment generator or
-`--seed-offset N` to the spammer binary when a reproducible account set is
-required. In YAML, set `seed_offset` explicitly. Reusing a seed
-after transactions have been accepted recreates the old accounts and is not
-restart-safe.
+Each submitter starts with a fresh ring of eight-slot wallets. It signs
+ahead but submits one batch at a time. A fully finalized batch lets it
+advance the same wallets. A drop, partial finalization or permanent error
+discards the queued batches and starts a new ring. Transient failures retry
+the same bytes. `--spammer-seed-offset`
+(spammer `--seed-offset`, YAML `seed_offset`) makes batch-size jitter
+reproducible. Wallet keys always come from fresh randomness.
 
 You can also run the spammer manually against an existing local cluster:
 
@@ -188,14 +214,21 @@ for interactive traffic and has no global limit on outstanding forwarding tasks.
 
 When `--spammer` is set, the generated spammer command uses `--relayer-url`,
 `--relayer-submitters <validators>`, and `--relayer-targets <primary-keys>`.
-Each relayed submitter pins an exact primary validator target and uses its
-background queue. Each stream waits for a terminal result before submitting its
-next batch. Transient failures retry the same encoded batch with backoff, so a
-lost response does not advance the stream's nonces prematurely.
+Each submitter names a primary validator and uses the background queue. For
+single-view terms the relayer forwards to that validator. For longer terms it
+follows the current leader. When the first term spans the epoch and its
+optimistic window reaches the boundary, the relayer starts sending new batches
+to the next scheduled leader. A batch already there can wait through the handoff.
+
+If a term change skips or ends the chosen turn, the relayer can signal
+`Retry-After: 0` on a 503. Streams spread those first retries over
+the next 500 ms. Other transient failures use exponential backoff. Retries send
+the same signed bytes so a lost response never requires signing a position twice.
+
 Pinned requests have a connection timeout but no finalization deadline. A stream
-waits while its leader is stalled or foreground traffic keeps its batch queued.
-Size the spammer below the background queue's drain rate. Capacity drops advance
-to the next batch immediately and still incur ingress verification work.
+advances its ring only when the whole batch finalizes. Leave room in the background
+queue for a batch from each stream. Temporary capacity refusals trigger retries.
+A batch too large for the empty lane is dropped and the stream replaces its ring.
 
 ### Local Deployment with Indexer + Explorer
 
@@ -384,8 +417,8 @@ of the next two views.
 When `--spammer` is used, `spammer.yaml` includes `relayer_url` pointing at
 the relayer secondary and `relayer_submitters: <validators>`. Each relayed
 submitter pins an exact primary validator target and requests single-leader
-routing, so concurrent streams feed different primaries without creating stale
-duplicate nonce copies.
+routing, so concurrent streams feed different primaries without forwarding
+the same batch to several leaders.
 
 Build the deployable binaries before creating the deployment. The aggregate
 targets are the usual deploy path and include the validator, spammer, and
@@ -603,13 +636,9 @@ all use this origin.
 
 ## Secondary Validators
 
-Secondary validators join the P2P network and observe consensus, but do **not** participate in
-consensus. They receive an ed25519 identity during setup but **no DKG share**, so they cannot sign
-consensus messages. They are registered through the `p2p::discovery` secondary peer set, which
-every node (primary and secondary) tracks identically.
-
-Secondaries do **not** run the mempool HTTP webserver — since they cannot propose blocks, they
-have no need to ingest transactions. Submit transactions to a primary validator instead.
+Secondaries authenticate with SLH-DSA and observe Simplex using the public
+voting schedule. Only primaries receive a voting seed. A secondary runs the
+indexer or the relayer and has no mempool of its own.
 
 Use `--indexer` and `--relayer` to include the supported secondary roles in
 either local or remote bundles:
@@ -645,11 +674,9 @@ flags.
 
 Notes:
 
-- Every node in the deployment (primary and secondary) must agree on the full primary+secondary
-  set. The deploy tool emits identical lists into every YAML to guarantee this. Editing one
-  config in isolation will break `discovery`.
-- The DKG polynomial is sized to the primary count only — adding secondaries does not change
-  consensus quorum thresholds.
+- Every node uses the same identity lists and static peer addresses.
+- Only registered primaries count toward quorum. Adding a secondary leaves
+  the voting super root unchanged.
 
 ## Runtime Interfaces
 

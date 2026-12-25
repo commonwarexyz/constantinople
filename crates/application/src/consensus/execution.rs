@@ -1,33 +1,30 @@
 //! Execution and commitment checks for consensus blocks.
 //!
-//! This module drives the transfer settlement in [`crate::executor`] against the state database.
-//! It prepares block bodies, stages the accounts a body touches, settles the body's transfers with
-//! [`commonware_glue::transfers`], appends transaction-history entries, and returns the merkleized
-//! commitments that consensus proposes, verifies, or applies.
+//! The proposer picks transfers in order and records their history indices as
+//! it goes. Verification and certified replay settle whole bodies in batches.
 //!
-//! A body settles against block-start state. Nonces and spends are sender-local, and credits from
-//! the block cannot fund its spends, so which accounts a body changes, and how, follows from its
-//! transfers before any account is read. Verification therefore plans the body, reads every
-//! account it touches once, and settles the whole body or rejects it.
+//! A sender spends only its starting balance and advances its own signing slots.
+//! The transfers identify every affected account before any read. Verification plans the
+//! body, reads each account once, then settles the entire body or rejects it.
 //!
-//! After settlement, a reverse walk of the accepted body assigns each transaction its sender
-//! and recipient indices from the final account counts. History append and state merkleization
-//! then run concurrently. Indexing uses the settled accounts without further database access.
+//! For a complete body, a reverse walk after settlement recovers the sender and recipient
+//! indices from the final account counts. Both paths append history entries in block order
+//! while merkleizing state, without further database reads.
 //!
-//! Account state is read with one awaited QMDB `stage` call. It returns the starting accounts and
-//! a staged batch that retains each key's resolved location, so merkleizing the settled slots skips
+//! The first QMDB `stage` call returns the starting accounts for the first set of keys and
+//! a batch that refills can expand. The batch retains each resolved location, so merkleization skips
 //! key re-resolution. A plan's key order is unspecified and can differ between plans of the same
 //! body. The staged merkleize resolves each slot to its key, so the state root depends only on each
 //! key's final value and not on that order.
 //!
-//! A body that cannot settle (a refused nonce, a debit beyond a starting balance, or a final
-//! balance or history count past `u64::MAX`) is rejected whole, with no partial state to reconcile.
+//! A stale position, an unaffordable debit or an overflowing balance or history count
+//! rejects the whole body.
 //! Different plans may report a different offending account and reason, so a rejection only
 //! marks the body invalid. Transaction-history entries append in block order, so their commitment
 //! reflects that order.
 //!
-//! Proposing, verifying, and applying certified blocks all use this same transition.
-//! `execute_proposal` builds a proposal best effort with a [`Selection`]. Malformed candidates are
+//! Proposal, verification and certified replay must agree on both commitments.
+//! `execute_proposal` builds a proposal best effort with a selection. Malformed candidates are
 //! dropped, and the rest apply one at a time in block order against block-start state, dropping
 //! each candidate that cannot settle with those accepted before it. The block tops up from the
 //! mempool toward the proposal budget, and an empty selection still proposes an empty block so an
@@ -47,69 +44,51 @@
 //! workers.
 
 use super::{
-    INVALID_TRANSACTION_FLOOR, MALFORMED_TRANSACTION, Result, STATIC_INVALID_TRANSACTION,
+    MALFORMED_TRANSACTION, Result as Validation, STATIC_INVALID_TRANSACTION,
     body::PreparedBody,
     db::{self, StateBatch, StateSlots, StateStaged, TransactionBatch, apply_transaction_entries},
-    history, reject_verify,
+    history, invalid, reject_verify,
 };
-use crate::executor::{self, PreparedTransfer, TransferAccount};
+use crate::executor::{self, PreparedTransfer, Selection, TransferAccount};
 use commonware_codec::EncodeSize;
 use commonware_consensus::types::Round;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_glue::{
-    stateful::db::Merkleized as _,
-    transfers::{Account, Change, Plan, Selection, Transfer},
+    stateful::{ExecutionError, db::Merkleized as _},
+    transfers::Plan,
 };
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, Metrics, Storage, telemetry::traces::TracedExt as _};
-use commonware_storage::{
-    merkle::Family,
-    mmr,
-    qmdb::{Error as QmdbError, chain::Bounds},
-    translator::EightCap,
-};
+use commonware_runtime::{Clock, Metrics, Spawner, Storage, telemetry::traces::TracedExt as _};
+use commonware_storage::{merkle::Family, mmr, qmdb::chain::Bounds, translator::EightCap};
 use commonware_utils::non_empty_range;
 use constantinople_mempool::TransactionSource;
-use constantinople_primitives::{AccountKey, Header, LazySignedTransaction, SignedTransaction};
-use futures::future::{Either, ready};
-use std::{future::Future, sync::Arc, time::Duration};
+use constantinople_primitives::{
+    AccountKey, BlockBody, Header, LazySignedTransaction, SignedTransaction,
+    TransactionHistoryEntry,
+};
+use futures::future::BoxFuture;
+use std::{
+    collections::VecDeque,
+    future::Future,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use tracing::{Instrument as _, info_span};
 
 pub(super) struct ProposalExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
     pub(super) block: BlockExecution<E, H, S>,
-    pub(super) body: Arc<Vec<LazySignedTransaction<H>>>,
-    /// The encoded size of `body`.
-    pub(super) body_size: usize,
-}
-
-/// A proposal candidate's transfer, message digest and encoded size, or `None` if it does not
-/// decode or prepare.
-///
-/// A candidate that does not prepare changes no account, so selection applies it without effect
-/// and the proposer leaves it out of the body.
-struct Candidate<D>(Option<(PreparedTransfer, D, usize)>);
-
-impl<D> Transfer for Candidate<D> {
-    type Key = AccountKey;
-    type Account = TransferAccount;
-
-    fn changes(
-        &self,
-    ) -> impl Iterator<Item = (&AccountKey, Change<<TransferAccount as Account>::Effect>)> {
-        self.0
-            .iter()
-            .flat_map(|(transfer, _, _)| transfer.changes())
-    }
+    pub(super) body: BlockBody<H>,
 }
 
 pub(super) struct BlockExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -122,7 +101,7 @@ where
 
 impl<E, H, S> BlockExecution<E, H, S>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -131,19 +110,21 @@ where
     }
 }
 
+type ComputedState<E, H, S, R> = (StateStaged<E, H, EightCap, S>, Option<R>);
+
 /// Settles a body's transfers against the batch's block-start state.
 ///
 /// Plans the transfers, consumes the batch to stage every account the plan touches, and settles the
 /// plan into one slot per staged account. Returns the staged batch alongside `None` if the body
-/// cannot settle (the whole body is rejected).
+/// cannot settle. A failed read returns the storage error to the stateful actor.
 #[tracing::instrument(name = "application.execute.compute", level = "info", skip_all)]
 pub async fn compute<E, H, S>(
     batch: StateBatch<E, H, EightCap, S>,
     transfers: Arc<Vec<PreparedTransfer>>,
     strategy: &S,
-) -> (StateStaged<E, H, EightCap, S>, Option<StateSlots>)
+) -> Result<ComputedState<E, H, S, StateSlots>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -157,9 +138,9 @@ async fn compute_with<E, H, S, R>(
     transfers: Arc<Vec<PreparedTransfer>>,
     strategy: &S,
     finish: impl FnOnce(&[AccountKey], StateSlots) -> R + Send + 'static,
-) -> (StateStaged<E, H, EightCap, S>, Option<R>)
+) -> Result<ComputedState<E, H, S, R>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
     R: Send + 'static,
@@ -174,18 +155,30 @@ where
         })
         .await;
     let Ok(plan) = plan else {
-        return (stage_empty(batch).await, None);
+        return Ok((stage_empty(batch).await?, None));
     };
 
+    settle_with(batch, plan, strategy, finish).await
+}
+
+async fn settle_with<E, H, S, R>(
+    batch: StateBatch<E, H, EightCap, S>,
+    plan: Plan<AccountKey, TransferAccount>,
+    strategy: &S,
+    finish: impl FnOnce(&[AccountKey], StateSlots) -> R + Send + 'static,
+) -> Result<ComputedState<E, H, S, R>, ExecutionError>
+where
+    E: Storage + Clock + Metrics + Spawner,
+    H: Hasher,
+    S: Strategy,
+    R: Send + 'static,
+{
     // One staged QMDB read lets the storage layer sort and batch journal
     // positions, and each key's resolved location is reused when the staged
     // batch merkleizes.
-    let (reads, staged) = {
+    let (staged, reads) = {
         let keys: Vec<&AccountKey> = plan.keys().iter().collect();
-        batch
-            .stage(&keys)
-            .await
-            .expect("account state loading must succeed")
+        batch.stage(&keys).await?
     };
 
     // The starting accounts arrive in the plan's key order, so each settled
@@ -201,47 +194,42 @@ where
             })
         })
         .await;
-    (staged, slots)
+    Ok((staged, slots))
 }
 
 /// Stages a batch with no reads, for paths that reject or skip execution.
 pub(super) async fn stage_empty<E, H, S>(
     batch: StateBatch<E, H, EightCap, S>,
-) -> StateStaged<E, H, EightCap, S>
+) -> Result<StateStaged<E, H, EightCap, S>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
-    let (_, staged) = batch
-        .stage(&[])
-        .await
-        .expect("staging no reads must succeed");
-    staged
+    let (staged, _) = batch.stage(&[] as &[AccountKey]).await?;
+    Ok(staged)
 }
 
 pub fn prepare_signed<H, S>(
     strategy: &S,
     txs: &[SignedTransaction<H>],
-) -> Option<(Vec<PreparedTransfer>, Vec<H::Digest>)>
+) -> (Vec<PreparedTransfer>, Vec<H::Digest>)
 where
     H: Hasher,
     S: Strategy,
 {
     strategy
-        .try_map_collect_vec(txs, |tx| {
-            executor::prepare_transfer(tx)
-                .map(|transfer| (transfer, *tx.message_digest()))
-                .ok_or(())
+        .map_collect_vec(txs, |tx| {
+            (executor::prepare_transfer(tx), *tx.message_digest())
         })
-        .ok()
-        .map(|prepared| prepared.into_iter().unzip())
+        .into_iter()
+        .unzip()
 }
 
 pub(super) fn prepare_lazy<H, S>(
     strategy: &S,
     body: &[LazySignedTransaction<H>],
-) -> Result<(Vec<PreparedTransfer>, Vec<H::Digest>)>
+) -> Validation<(Vec<PreparedTransfer>, Vec<H::Digest>)>
 where
     H: Hasher,
     S: Strategy,
@@ -249,7 +237,7 @@ where
     strategy
         .try_map_collect_vec(body, |lazy| {
             let tx = lazy.get().ok_or(MALFORMED_TRANSACTION)?;
-            let transfer = executor::prepare_transfer(tx).ok_or(MALFORMED_TRANSACTION)?;
+            let transfer = executor::prepare_transfer(tx);
             Ok((transfer, *tx.message_digest()))
         })
         .map(|prepared| prepared.into_iter().unzip())
@@ -269,7 +257,7 @@ const BUILD_TIMEOUT: Duration = Duration::from_millis(50);
 /// candidate (the supplied selection first, then mempool refills) applies
 /// against block-start account state in block order, and a transaction that
 /// does not apply is dropped without dooming the proposal. A transaction fails
-/// to apply on a malformed encoding, a stale nonce (typically one that already
+/// to apply on a malformed encoding, a stale position (typically one that already
 /// landed in an ancestor block), an unaffordable value, or a credit overflow.
 /// The surviving body settles under all-or-nothing verification to the same
 /// slots.
@@ -284,8 +272,8 @@ const BUILD_TIMEOUT: Duration = Duration::from_millis(50);
 /// `stage` for the first round and `expand` after, in the selection's key
 /// order, so the staged slots line up with the selection's keys.
 ///
-/// After settlement, history entries take their indices from the final account
-/// counts and append in block order while state merkleization runs. An empty
+/// History entries take their indices before each accepted transfer advances
+/// the counts. They append concurrently with state merkleization. An empty
 /// selection proposes an empty block so an idle chain keeps making progress.
 ///
 /// The body shares the encoding buffers its candidates arrived with. When any
@@ -305,9 +293,9 @@ pub(super) async fn execute_proposal<E, C, P, H, S, I>(
     candidates: Vec<LazySignedTransaction<H>>,
     input: &mut I,
     skip_final_refill: bool,
-) -> ProposalExecution<E, H, S>
+) -> Result<ProposalExecution<E, H, S>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     H: Hasher,
@@ -316,14 +304,10 @@ where
 {
     let mut unstaged = Some(state_batch);
     let mut staged: Option<StateStaged<E, H, EightCap, S>> = None;
-    let mut selection: Selection<AccountKey, TransferAccount> = Selection::new();
+    let mut selection = Selection::default();
     let mut body: Vec<LazySignedTransaction<H>> = Vec::new();
-    let mut accepted: Vec<(PreparedTransfer, H::Digest)> = Vec::new();
+    let mut accepted = Vec::new();
     let mut included_bytes = 0usize;
-
-    // Each accepted transaction adds its length-prefixed encoding to the body's encoded size, so
-    // the block's size needs no pass over the body.
-    let mut framed_bytes = 0usize;
 
     // Every candidate a round receives is counted, so the finished body can tell whether it
     // kept them all.
@@ -338,38 +322,32 @@ where
         }
         offered += candidates.len();
 
-        // A proposer chooses its body, so candidates that fail to decode or
-        // prepare can be excluded. Keep one prepared candidate per transaction
-        // while recording first-touched accounts.
-        let prepare_span = info_span!(
-            "application.execute.prepare",
-            txs = candidates.len().traced()
-        );
-        let accounts_span =
-            info_span!("application.execute.accounts", keys = tracing::field::Empty);
+        // Index keys in input order. A malformed candidate has no reads.
         let work_size = candidates.len();
-        let (candidates_back, prepared, selection_back, touched) = strategy
-            .spawn(work_size, {
-                let accounts_span = accounts_span.clone();
-                let mut selection = selection;
-                move |s: S| {
-                    let prepared: Vec<Candidate<H::Digest>> = prepare_span.in_scope(|| {
-                        s.map_collect_vec(&candidates, |lazy| {
-                            Candidate(lazy.get().and_then(|tx| {
-                                executor::prepare_transfer(tx).map(|transfer| {
-                                    (transfer, *tx.message_digest(), tx.encode_size())
-                                })
-                            }))
-                        })
-                    });
-                    let touched = accounts_span.in_scope(|| selection.touch(&prepared));
-                    (candidates, prepared, selection, touched)
-                }
+        let prepare_span = info_span!("application.execute.prepare", txs = work_size.traced());
+        let (input_round, positions, indexed, touched) = strategy
+            .spawn(work_size, move |_: S| {
+                let _guard = prepare_span.enter();
+                let mut indexed = selection;
+                indexed.reserve(candidates.len());
+                let first = indexed.keys().len();
+                let positions = candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, lazy)| {
+                        if let Some(ahead) = candidates.get(i + 12) {
+                            ahead.prefetch();
+                        }
+                        let payment = lazy.get()?.value();
+                        Some(indexed.touch(payment.sender(), payment.recipient()))
+                    })
+                    .collect::<Vec<_>>();
+                let touched = first..indexed.keys().len();
+                (candidates, positions, indexed, touched)
             })
             .await;
-        candidates = candidates_back;
-        selection = selection_back;
-        accounts_span.record("keys", touched.len().traced());
+        candidates = input_round;
+        selection = indexed;
 
         // Load block-start values for accounts this round touches for the
         // first time; later rounds expand the same staged read space, whose
@@ -379,86 +357,89 @@ where
             async {
                 let keys: Vec<&AccountKey> = selection.keys()[touched.clone()].iter().collect();
                 let reads = if let Some(batch) = unstaged.take() {
-                    let (reads, next) = batch
-                        .stage(&keys)
-                        .await
-                        .expect("account state loading must succeed");
+                    let (next, reads) = batch.stage(&keys).await?;
                     staged = Some(next);
                     reads
                 } else {
-                    let (range, reads, next) = staged
+                    let (next, range, reads) = staged
                         .take()
                         .expect("staged batch exists after the first round")
                         .expand(&keys)
-                        .await
-                        .expect("account state loading must succeed");
+                        .await?;
                     debug_assert_eq!(range, touched);
                     staged = Some(next);
                     reads
                 };
-                selection.register(executor::starting_accounts(reads));
+                selection.register(reads);
+                Ok::<_, ExecutionError>(())
             }
             .instrument(stage_span)
-            .await;
+            .await?;
         }
 
-        // Apply in block order and fold the survivors into the body, all in
-        // one job so the split is attributed and the candidates move
-        // straight into the body.
+        // Keep the original order across refills and append only accepted entries.
         let select_span = info_span!(
             "application.execute.select",
-            txs = prepared.len().traced(),
+            txs = work_size.traced(),
             dropped = tracing::field::Empty,
         );
-        let work_size = prepared.len();
-        let (selection_back, body_back, accepted_back, included_delta, framed_delta, dropped_bytes) =
-            strategy
-                .spawn(work_size, {
-                    let span = select_span.clone();
-                    let mut selection = selection;
-                    let mut body = body;
-                    let mut accepted = accepted;
-                    move |_: S| {
-                        span.in_scope(|| {
-                            let applied = selection.apply(&prepared);
-                            let mut included = 0usize;
-                            let mut framed = 0usize;
-                            let mut dropped = 0usize;
-                            let mut candidates = candidates.into_iter();
-                            for (prepared, &kept) in prepared.iter().zip(&applied) {
-                                let transaction =
-                                    candidates.next().expect("one candidate per transaction");
-                                let Candidate(Some((transfer, digest, size))) = prepared else {
-                                    continue;
-                                };
-                                if kept {
-                                    included += size;
-                                    framed += size.encode_size() + size;
-                                    accepted.push((*transfer, *digest));
-                                    body.push(transaction);
-                                } else {
-                                    dropped += size;
-                                }
-                            }
-                            (selection, body, accepted, included, framed, dropped)
-                        })
-                    }
-                })
-                .await;
-        selection = selection_back;
-        body = body_back;
-        accepted = accepted_back;
-        included_bytes += included_delta;
-        framed_bytes += framed_delta;
-        select_span.record("dropped", dropped_bytes.traced());
+        let (selected, next_body, entries, included, dropped_bytes) = strategy
+            .spawn(work_size, move |_: S| {
+                let _guard = select_span.enter();
+                let mut positions = positions.into_iter();
+                let mut accepted = accepted;
+                let mut selected = selection;
+                let mut included = 0;
+                let mut dropped = 0;
+                let mut kept = candidates;
+                accepted.reserve(kept.len());
+                kept.retain(|lazy| {
+                    let Some(pair) = positions.next().expect("one position per candidate") else {
+                        return false;
+                    };
+                    let signed = lazy
+                        .get()
+                        .expect("an indexed transaction has already decoded");
+                    let payment = signed.value();
+                    let size = signed.encode_size();
+                    let Some((sender_index, recipient_index)) =
+                        selected.apply(pair, payment.value, &payment.key)
+                    else {
+                        dropped += size;
+                        return false;
+                    };
+                    accepted.push(TransactionHistoryEntry {
+                        digest: *signed.message_digest(),
+                        sender_index,
+                        recipient_index,
+                    });
+                    included += size;
+                    true
+                });
+                select_span.record("dropped", dropped.traced());
 
+                // Keep the first round's allocation and extend it on refills.
+                let mut body = body;
+                if body.is_empty() {
+                    body = kept;
+                } else {
+                    body.extend(kept);
+                }
+                (selected, body, accepted, included, dropped)
+            })
+            .await;
+        selection = selected;
+        body = next_body;
+        accepted = entries;
+        included_bytes += included;
+
+        // Finish each popped round, then check whether there is time for another.
         if clock.current() >= deadline {
             break;
         }
 
-        // The mempool serves whole batches while they fit the headroom it is told about, so a
-        // non-empty round that kept every candidate left less headroom than its next batch and
-        // another request would come back empty unless the pool was dry and refilled meanwhile.
+        // Entries pay for their own references. A clean round has already
+        // filled both lanes as far as that conservative budget allows.
         if skip_final_refill && dropped_bytes == 0 {
             break;
         }
@@ -476,68 +457,51 @@ where
     // batch, so stage one with no reads.
     let staged = match staged {
         Some(staged) => staged,
-        None => stage_empty(unstaged.take().expect("nothing was staged")).await,
+        None => stage_empty(unstaged.take().expect("nothing was staged")).await?,
     };
 
+    // The history append needs no state reads once the entries have indices.
+    let apply_span = info_span!("application.execute.apply", txs = accepted.len().traced());
+    let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
+        apply_span.in_scope(|| apply_transaction_entries(transaction_batch, &accepted))
+    });
+
+    // Emit one slot for every staged key, including keys whose candidates all failed.
     let settle_span = info_span!(
         "application.execute.settle",
         accounts = selection.keys().len().traced()
     );
-    let work_size = selection.keys().len();
-    let (slots, keys) = strategy
-        .spawn(work_size, move |s: S| {
-            settle_span.in_scope(|| {
-                let keys = selection.keys().to_vec();
-                let slots = executor::account_slots(selection.settle(&s));
-                (slots, keys)
-            })
+    let slots = strategy
+        .spawn(selection.keys().len(), move |_: S| {
+            settle_span.in_scope(|| selection.slots())
         })
         .await;
+    let transaction_count = body.len();
 
-    // History entries derive from the settled counts but are not needed by the state
-    // merkleize, so their derivation and append run beside it instead of ahead of it.
-    let apply_span = info_span!("application.execute.apply", txs = accepted.len().traced());
-    let counts = history::tx_counts(&slots);
-    let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
-        apply_span.in_scope(|| {
-            let entries = history::entries(accepted.into_iter(), &keys, &counts);
-            apply_transaction_entries(transaction_batch, &entries)
-        })
+    // Encode the selected payments while computing both roots. If selection
+    // dropped any candidates, detach their storage before retaining the block.
+    let pack_span = info_span!("application.execute.pack", txs = transaction_count.traced());
+    let body = strategy.spawn(transaction_count, move |_: S| {
+        let _guard = pack_span.enter();
+        let mut body = body;
+        if transaction_count != offered {
+            LazySignedTransaction::pack(&mut body);
+        }
+        BlockBody::from(body)
     });
 
-    let transaction_count = body.len();
-    let body_size = transaction_count.encode_size() + framed_bytes;
-
-    // A body that kept every candidate uses every byte of the buffers their encodings arrived
-    // in. A body that left candidates out would keep their encodings alive for as long as the
-    // block lives, so its transactions move into a buffer of their own. The merkleize does not
-    // read the body, so the move runs beside it.
-    let body = if transaction_count == offered {
-        Either::Left(ready(body))
-    } else {
-        let pack_span = info_span!("application.execute.pack", txs = transaction_count.traced());
-        Either::Right(strategy.spawn(transaction_count, move |_: S| {
-            pack_span.in_scope(|| {
-                let mut body = body;
-                LazySignedTransaction::pack(&mut body);
-                body
-            })
-        }))
-    };
     let block = finalize_child(
         staged,
         slots,
         transaction_batch,
         parent_floor,
         transaction_count,
-        "database merkleization must succeed",
     )
-    .await;
-    ProposalExecution {
+    .await?;
+    Ok(ProposalExecution {
         block,
-        body: Arc::new(body.await),
-        body_size,
-    }
+        body: body.await,
+    })
 }
 
 #[tracing::instrument(name = "application.execute", level = "info", skip_all)]
@@ -547,9 +511,9 @@ pub(super) async fn execute_body<E, H, S>(
     transaction_batch: TransactionBatch<E, H, S>,
     parent_floor: mmr::Location,
     body: PreparedBody<H>,
-) -> Result<BlockExecution<E, H, S>>
+) -> Result<BlockExecution<E, H, S>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
@@ -560,7 +524,8 @@ where
         .spawn(work_size, move |s| {
             prepare_span.in_scope(|| prepare_lazy(&s, body.as_ref().as_slice()))
         })
-        .await?;
+        .await
+        .map_err(invalid)?;
 
     let transaction_count = transfers.len();
     let transfers = Arc::new(transfers);
@@ -569,8 +534,8 @@ where
     let (staged, settled) = compute_with(state_batch, transfers, &strategy, move |keys, slots| {
         (slots, keys.to_vec())
     })
-    .await;
-    let (slots, keys) = settled.ok_or(STATIC_INVALID_TRANSACTION)?;
+    .await?;
+    let (slots, keys) = settled.ok_or_else(|| invalid(STATIC_INVALID_TRANSACTION))?;
 
     // History entries derive from the settled counts but are not needed by the state
     // merkleize, so their derivation and append run beside it instead of ahead of it.
@@ -578,20 +543,99 @@ where
     let counts = history::tx_counts(&slots);
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
         apply_span.in_scope(|| {
-            let entries = history::entries(accepted.iter().copied().zip(digests), &keys, &counts);
+            let entries = history::entries(accepted.iter().zip(digests), &keys, &counts);
             apply_transaction_entries(transaction_batch, &entries)
         })
     });
 
-    Ok(finalize_child(
+    finalize_child(
         staged,
         slots,
         transaction_batch,
         parent_floor,
         transaction_count,
-        "database merkleization during verification must succeed",
     )
-    .await)
+    .await
+}
+
+pub(super) struct Prepared<H: Hasher> {
+    transfers: Vec<PreparedTransfer>,
+    digests: Vec<H::Digest>,
+    plan: Plan<AccountKey, TransferAccount>,
+}
+
+struct Replay<H: Hasher> {
+    body: Weak<Vec<LazySignedTransaction<H>>>,
+    work: BoxFuture<'static, Validation<Prepared<H>>>,
+}
+
+/// Decoding and planning use the body alone. Account reads wait for the
+/// preceding block's state writes.
+#[derive(Default)]
+pub(super) struct Replays<H: Hasher>(Mutex<VecDeque<Replay<H>>>);
+
+impl<H: Hasher> Replays<H> {
+    fn prepare(
+        strategy: &impl Strategy,
+        body: PreparedBody<H>,
+    ) -> impl Future<Output = Validation<Prepared<H>>> + Send + 'static {
+        let span = info_span!("application.apply.prepare", txs = body.len().traced());
+        strategy.spawn(body.len(), move |s| {
+            let _span = span.entered();
+            let (transfers, digests) = prepare_lazy(&s, &body)?;
+            let plan = Plan::new(&transfers, &s).map_err(|_| STATIC_INVALID_TRANSACTION)?;
+            Ok(Prepared {
+                transfers,
+                digests,
+                plan,
+            })
+        })
+    }
+
+    pub(super) fn start(
+        &self,
+        strategy: &impl Strategy,
+        body: &PreparedBody<H>,
+        window: NonZeroUsize,
+    ) {
+        // An already decoded first transaction suggests verification is
+        // handling this body. Replay can still prepare it on demand.
+        if !body.first().is_some_and(LazySignedTransaction::is_pending) {
+            return;
+        }
+
+        // A verification can win the race, leaving its preparation unused.
+        let work = Box::pin(Self::prepare(strategy, body.clone()));
+        let mut queue = self.0.lock().expect("replay queue poisoned");
+        while queue.len() >= window.get() {
+            queue.pop_front();
+        }
+        queue.push_back(Replay {
+            body: Arc::downgrade(body),
+            work,
+        });
+    }
+
+    pub(super) async fn take(
+        &self,
+        strategy: &impl Strategy,
+        body: PreparedBody<H>,
+    ) -> Validation<Prepared<H>> {
+        // The header digest alone does not identify the encoded body. A weak
+        // reference identifies this allocation without keeping the body alive.
+        let queued = {
+            let mut queue = self.0.lock().expect("replay queue poisoned");
+            let id = Arc::downgrade(&body);
+            queue
+                .iter()
+                .position(|entry| entry.body.ptr_eq(&id))
+                .and_then(|i| queue.remove(i))
+        };
+        match queued {
+            Some(entry) => entry.work.await,
+            None => Self::prepare(strategy, body).await,
+        }
+    }
 }
 
 #[tracing::instrument(name = "application.apply.body", level = "info", skip_all)]
@@ -599,43 +643,35 @@ pub(super) async fn apply_prepared_body<E, H, S>(
     state_batch: StateBatch<E, H, EightCap, S>,
     transaction_batch: TransactionBatch<E, H, S>,
     transaction_floor: mmr::Location,
-    transfers: Vec<PreparedTransfer>,
-    digests: Vec<H::Digest>,
+    prepared: Prepared<H>,
     strategy: S,
-) -> Result<db::MerkleizedDatabases<E, H, S>>
+) -> Result<db::MerkleizedDatabases<E, H, S>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
-    let transfers = Arc::new(transfers);
-
-    let accepted = Arc::clone(&transfers);
-    let (staged, settled) = compute_with(state_batch, transfers, &strategy, move |keys, slots| {
+    let Prepared {
+        transfers: accepted,
+        digests,
+        plan,
+    } = prepared;
+    let (staged, settled) = settle_with(state_batch, plan, &strategy, |keys, slots| {
         (slots, keys.to_vec())
     })
-    .await;
-    let (slots, keys) = settled.ok_or(STATIC_INVALID_TRANSACTION)?;
+    .await?;
+    let (slots, keys) = settled.ok_or_else(|| invalid(STATIC_INVALID_TRANSACTION))?;
     let apply_span = info_span!("application.execute.apply", txs = accepted.len().traced());
     let counts = history::tx_counts(&slots);
     let transaction_batch = strategy.spawn(accepted.len(), move |_: S| {
         apply_span.in_scope(|| {
-            let entries = history::entries(accepted.iter().copied().zip(digests), &keys, &counts);
+            let entries = history::entries(accepted.iter().zip(digests), &keys, &counts);
             apply_transaction_entries(transaction_batch, &entries)
                 .with_inactivity_floor(transaction_floor)
         })
     });
 
-    // The replayed header supplies the transaction-history floor, and merkleize
-    // rejects a floor below the parent's or past this block's commit. Any other
-    // merkleize failure is a storage failure.
-    match db::finalize_execution(staged, slots, transaction_batch).await {
-        Ok(merkleized) => Ok(merkleized),
-        Err(QmdbError::FloorRegressed(..) | QmdbError::FloorBeyondSize(..)) => {
-            Err(INVALID_TRANSACTION_FLOOR)
-        }
-        Err(error) => panic!("database merkleization during replay must succeed: {error:?}"),
-    }
+    db::finalize_execution(staged, slots, transaction_batch).await
 }
 
 pub(super) fn commitments_match<E, C, P, H, S>(
@@ -643,7 +679,7 @@ pub(super) fn commitments_match<E, C, P, H, S>(
     execution: &BlockExecution<E, H, S>,
 ) -> bool
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     C: Digest,
     P: PublicKey,
     H: Hasher,
@@ -680,29 +716,26 @@ async fn finalize_child<E, H, S>(
     transaction_batch: impl Future<Output = TransactionBatch<E, H, S>>,
     parent_floor: mmr::Location,
     transaction_count: usize,
-    expect_message: &'static str,
-) -> BlockExecution<E, H, S>
+) -> Result<BlockExecution<E, H, S>, ExecutionError>
 where
-    E: Storage + Clock + Metrics,
+    E: Storage + Clock + Metrics + Spawner,
     H: Hasher,
     S: Strategy,
 {
     let transaction_batch =
         async move { transaction_batch.await.with_inactivity_floor(parent_floor) };
     let (state, transactions) =
-        db::finalize_execution(state_staged, state_slots, transaction_batch)
-            .await
-            .expect(expect_message);
+        db::finalize_execution(state_staged, state_slots, transaction_batch).await?;
     let state_sync_range = non_empty_range!(*state.sync_boundary(), *state.bounds().tip.size);
     let transactions_range = range_from_bounds(transactions.bounds());
 
-    BlockExecution {
+    Ok(BlockExecution {
         state,
         transactions,
         state_sync_range,
         transactions_range,
         transaction_count,
-    }
+    })
 }
 
 fn range_from_bounds<F, D>(bounds: &Bounds<F, D>) -> commonware_utils::range::NonEmptyRange<u64>
@@ -716,7 +749,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::range_from_bounds;
-    use commonware_cryptography::{Digest as _, sha256};
+    use commonware_cryptography::{Digest as _, blake3};
     use commonware_storage::{
         mmr,
         qmdb::chain::{Bounds, Commitment},
@@ -728,15 +761,15 @@ mod tests {
         let bounds = Bounds {
             base: Commitment {
                 size: mmr::Location::new(7),
-                root: sha256::Digest::EMPTY,
+                root: blake3::Digest::EMPTY,
             },
             db: Commitment {
                 size: mmr::Location::new(9),
-                root: sha256::Digest::EMPTY,
+                root: blake3::Digest::EMPTY,
             },
             tip: Commitment {
                 size: mmr::Location::new(15),
-                root: sha256::Digest::EMPTY,
+                root: blake3::Digest::EMPTY,
             },
             ancestors: Vec::new(),
             inactivity_floor: mmr::Location::new(11),
